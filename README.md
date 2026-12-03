@@ -108,6 +108,26 @@ command runs through a shell.
 - **Not used on purpose:** `pm2 jlist` and every command whose output can hold process environments or secrets
   (a test keeps the list of commands this group may run).
 
+### server updates and server logs
+
+```bash
+stonewave server updates [--json]                       # which updates wait, does the server need a reboot (installs nothing)
+stonewave server logs [<service>] [--since 1h] [--errors] [--json]   # the last log lines through journalctl, read only
+```
+
+**`server updates`** is not a second check: it is the `updates:*` and `reboot:*` findings of `doctor --health` (the same code), cut out as
+schema `stonewave.updates/1` with the age of the package lists, and a `commands` list with what an administrator would type
+(`sudo apt-get upgrade`, `sudo apt-get update`, `sudo reboot`). **Nothing is installed and nothing is run:** an update changes the server, and that is
+a click in Wave. The commands carry `"run_by_stonewave": false`. The exit code is 1 when a finding is `high` (security updates), else 0, like `doctor --health`.
+`doctor --health --json` keeps its schema; nothing there changed.
+
+**`server logs`** runs one command, `journalctl`, never through a shell and never with sudo, always in this shape:
+`--no-pager --output=short-iso --utc --lines=200 --since=-<n>min [--priority=err] [--unit=<name>]`. The service name (letters, digits, `_ . @ -`) and the time
+(`30m`, `1h`, `2d`, at most `7d`) are checked strictly; a call that does not have this shape is refused before it runs. It has the same deadline and output cap
+as the health checks, shows at most 200 lines, and replaces control characters. As a person at the server you may read what you may read anyway, so nothing is
+blacked out here. **Without the right** (not root, not in the group `systemd-journal` or `adm`) it says one sentence ("nicht lesbar", with the reason) and
+exits 0; it never asks for sudo. Schema `stonewave.logs/1`.
+
 ## Install
 
 For you, on your own computer (no root, no administrator rights; installs into your user folder, tells you about PATH, updates in place):
@@ -210,13 +230,13 @@ stonewave                      # on a terminal: the full-screen menu, starting o
 stonewave agents               # the same menu, opened on the page of the coding agents
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
-stonewave server check|health|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke
+stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only)
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
 
 The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
-summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
+summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, updates, logs, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
 **Flotte** (says in one sentence that it comes next), **Anmelden** (Enter signs you in), and **Werkzeug** (version, where the program lives, help, looking for updates).
 Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
@@ -349,8 +369,16 @@ user in a powerful group) it stops and says why; what ran is in place and runnin
 `revoke` stops the daemon and the agent sshd, ends the agent's sessions (only that user's processes), empties the
 trust list, and locks `stonewave-agent` (no shell, account expired). The audit log stays. `setup` opens it again.
 
-`stonewave agent-shell` is the forced command of the agent sshd. In this build it knows one operation, `health`,
-and refuses everything else (and logs both). `stonewave daemon` keeps the line to Wave (see
+`stonewave agent-shell` is the forced command of the agent sshd. In this build it knows two operations, `health` and
+`logs` (`logs` and `logs errors`, for the role `sw.logs`), and refuses everything else (and logs both, every call is one line in the audit log).
+`logs` returns the lines of **our own service only**: the units `stonewaved` and `stonewave-sshd` (through `journalctl`, same shape and limits as
+`server logs`, the last 24 hours) and the plain files in `/var/log/stonewave/`. The caller names nothing: another unit, a path, an option or a shell
+character is refused, and so is a certificate without the principal `sw.logs`. Obvious secrets (bearer tokens, JWTs, PEM blocks, `ssh-…` keys, long
+values after `key`, `secret` or `token`, values after `password`, `passwd`, `pwd`, the password in a URL) are blacked out before a line leaves the
+server. If the audit line cannot be written, no log lines are given. **With today's `setup` the agent user cannot read the journal** (it is in
+neither `systemd-journal` nor `adm`), so in practice only the files in `/var/log/stonewave/` (today `audit.jsonl`) come back, and the answer says so in one
+line (`journal_note`). The role `sw.logs` counts only if the certificate carries it and the server's own list `/etc/stonewave/ssh/principals/stonewave-agent`
+still has it. `stonewave daemon` keeps the line to Wave (see
 [docs/relay-protocol.md](docs/relay-protocol.md)) and `/var/lib/stonewave/health.json` fresh. Without a server key it only
 keeps the local health report.
 
@@ -385,8 +413,9 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/main.rs` | arguments, commands |
 | `src/doctor.rs` | the read-only checks (account and relay reachable) |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
+| `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`) |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |
-| `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon` and `agent-shell`; the line to Wave; the server key, signing and frames; the health report |
+| `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon`; the line to Wave; the server key, signing and frames; the health report |
 | `src/status.rs` | `stonewave status` |
 | `src/b64.rs` | base64 without a dependency |
 | `src/term.rs` | terminal abilities, buffered output, raw mode, keys, recording |

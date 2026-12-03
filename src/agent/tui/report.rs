@@ -189,6 +189,185 @@ pub fn health(lines: &[String]) -> Option<Report> {
     })
 }
 
+/// How long ago, in plain German.
+fn days_ago(days: u64) -> String {
+    match days {
+        0 => "heute".to_owned(),
+        1 => "gestern".to_owned(),
+        d => format!("vor {d} Tagen"),
+    }
+}
+
+/// `stonewave server updates --json` (schema `stonewave.updates/1`). The page shows what waits and what an administrator would type; the
+/// menu installs nothing.
+pub fn updates(lines: &[String]) -> Option<Report> {
+    let v = object(lines)?;
+    if v["schema"].as_str() != Some("stonewave.updates/1") {
+        return None;
+    }
+    let row = |mark, label: &str, detail: String| Row {
+        mark,
+        label: label.into(),
+        detail,
+    };
+    let u = &v["updates"]["data"];
+    let mut rows = Vec::new();
+    match (u["security"].as_u64(), u["total"].as_u64()) {
+        (Some(sec), Some(total)) => {
+            rows.push(if sec == 0 {
+                row(Mark::Ok, "Sicherheits-Updates", "keine offen".into())
+            } else {
+                let names: Vec<String> = u["security_packages"]
+                    .as_array()
+                    .map(|a| a.iter().take(3).map(text).collect())
+                    .unwrap_or_default();
+                let more = if sec > 3 { " …" } else { "" };
+                row(
+                    Mark::Bad,
+                    "Sicherheits-Updates",
+                    format!("{sec} offen: {}{more}", names.join(", ")),
+                )
+            });
+            rows.push(if total > sec {
+                row(Mark::Info, "Weitere Updates", format!("{}", total - sec))
+            } else {
+                row(Mark::Ok, "Weitere Updates", "keine".into())
+            });
+        }
+        _ => rows.push(row(Mark::Open, "Updates", "nicht geprüft".into())),
+    }
+    rows.push(match u["lists_age_days"].as_u64() {
+        Some(d) if d > 7 => row(
+            Mark::Warn,
+            "Paketlisten",
+            format!("zuletzt {} (zu alt)", days_ago(d)),
+        ),
+        Some(d) => row(Mark::Ok, "Paketlisten", format!("zuletzt {}", days_ago(d))),
+        None => row(Mark::Open, "Paketlisten", "Alter nicht geprüft".into()),
+    });
+    let r = &v["reboot"]["data"];
+    rows.push(match r["required"].as_bool() {
+        Some(true) => {
+            let pk: Vec<String> = r["packages"]
+                .as_array()
+                .map(|a| a.iter().take(3).map(text).collect())
+                .unwrap_or_default();
+            let what = if pk.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", pk.join(", "))
+            };
+            row(Mark::Warn, "Neustart", format!("nötig{what}"))
+        }
+        Some(false) => row(Mark::Ok, "Neustart", "nicht nötig".into()),
+        None => row(Mark::Open, "Neustart", "nicht geprüft".into()),
+    });
+    let cmds = v["commands"].as_array().map_or(&[][..], Vec::as_slice);
+    for c in cmds {
+        rows.push(row(
+            Mark::Info,
+            "Befehl für den Admin",
+            format!("{}  ({})", text(&c["command"]), text(&c["why_de"])),
+        ));
+    }
+    let verdict = if cmds.is_empty() {
+        "Nichts zu tun. Das Menü spielt nie Updates ein.".to_owned()
+    } else {
+        "Das Menü spielt nichts ein. Die Befehle oben führt ein Administrator aus.".to_owned()
+    };
+    Some(Report {
+        title: "Updates dieses Servers".into(),
+        rows,
+        verdict,
+        scroll: 0,
+    })
+}
+
+/// One journal line (`2026-12-03T10:02:11+0000 host unit[1]: text`) as a time and the rest.
+fn log_row(line: &str, mark: Mark) -> Row {
+    let clean: String = crate::agent::key::scrub(line)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    let mut it = clean.splitn(3, ' ');
+    let (a, _host, rest) = (it.next(), it.next(), it.next());
+    match (a, rest) {
+        (Some(ts), Some(rest)) if ts.len() >= 19 && ts.as_bytes()[10] == b'T' => Row {
+            mark,
+            label: ts[11..19].to_owned(),
+            detail: rest.to_owned(),
+        },
+        _ => Row {
+            mark,
+            label: String::new(),
+            detail: clean,
+        },
+    }
+}
+
+/// `stonewave server logs --errors --since 1h --json` (schema `stonewave.logs/1`): the newest line first. A journal this user may not
+/// read is one sentence, not an error.
+pub fn logs(lines: &[String]) -> Option<Report> {
+    let v = object(lines)?;
+    if v["schema"].as_str() != Some("stonewave.logs/1") {
+        return None;
+    }
+    let src = v["sources"].as_array()?.first()?;
+    let errors = v["errors_only"].as_bool() == Some(true);
+    let since = text(&v["since"]);
+    let title = format!(
+        "Logs · {} · neueste zuerst · letzte {since}",
+        if errors { "Fehler" } else { "alle Zeilen" }
+    );
+    if src["readable"].as_bool() != Some(true) {
+        let why = text(&src["reason"]);
+        return Some(Report {
+            title,
+            rows: vec![Row {
+                mark: Mark::Open,
+                label: "Journal".into(),
+                detail: "nicht lesbar".into(),
+            }],
+            verdict: format!("{why} Mit `sudo stonewave server logs` geht es als root."),
+            scroll: 0,
+        });
+    }
+    let mark = if errors { Mark::Warn } else { Mark::Info };
+    let mut rows: Vec<Row> = src["lines"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .rev()
+        .filter_map(Value::as_str)
+        .map(|l| log_row(l, mark))
+        .collect();
+    let verdict = if rows.is_empty() {
+        rows.push(Row {
+            mark: Mark::Ok,
+            label: "Journal".into(),
+            detail: if errors {
+                format!("keine Fehler in den letzten {since}")
+            } else {
+                format!("keine Einträge in den letzten {since}")
+            },
+        });
+        "Alles ruhig.".to_owned()
+    } else {
+        format!(
+            "{} Zeilen. Im Terminal zeigt `stonewave server logs{}` dasselbe, auch für einen einzelnen Dienst.",
+            rows.len(),
+            if errors { " --errors" } else { "" }
+        )
+    };
+    Some(Report {
+        title,
+        rows,
+        verdict,
+        scroll: 0,
+    })
+}
+
 /// `stonewave status --json`.
 pub fn status(lines: &[String]) -> Option<Report> {
     let v = object(lines)?;
@@ -353,5 +532,53 @@ mod tests {
                 .iter()
                 .any(|x| x.detail.ends_with("1 vertrautes Gerät"))
         );
+    }
+
+    #[test]
+    fn updates_page_shows_what_waits_and_the_admin_commands() {
+        let json = r#"{"schema":"stonewave.updates/1","installs_nothing":true,
+          "updates":{"collection":"collected","data":{"total":5,"security":2,"security_packages":["openssl","curl"],"lists_age_days":10}},
+          "reboot":{"collection":"collected","data":{"required":true,"packages":["linux-image"]}},
+          "commands":[{"command":"sudo apt-get upgrade","why_de":"Spielt ein."}]}"#
+            .replace('\n', "");
+        let r = updates(&l(&json)).unwrap();
+        let marks: Vec<Mark> = r.rows.iter().map(|r| r.mark).collect();
+        assert_eq!(
+            marks,
+            [Mark::Bad, Mark::Info, Mark::Warn, Mark::Warn, Mark::Info]
+        );
+        assert_eq!(r.rows[0].detail, "2 offen: openssl, curl");
+        assert_eq!(r.rows[2].detail, "zuletzt vor 10 Tagen (zu alt)");
+        assert!(r.rows[3].detail.starts_with("nötig (linux-image"));
+        assert!(r.rows[4].detail.starts_with("sudo apt-get upgrade"));
+        assert!(r.verdict.contains("spielt nichts ein"));
+        let nothing = r#"{"schema":"stonewave.updates/1","updates":{"data":{"total":null,"security":null,"lists_age_days":null}},"reboot":{"data":{"required":null}},"commands":[]}"#;
+        let r = updates(&l(nothing)).unwrap();
+        assert_eq!(r.count(Mark::Open), 3);
+        assert!(r.verdict.contains("Nichts zu tun"));
+        assert!(updates(&l(r#"{"schema":"stonewave.health/1"}"#)).is_none());
+    }
+
+    #[test]
+    fn logs_page_shows_newest_first_or_one_sentence_why_not() {
+        let json = r#"{"schema":"stonewave.logs/1","since":"1h","errors_only":true,"sources":[{"readable":true,"lines":["2026-12-03T10:00:01+0000 h a[1]: old","2026-12-03T10:02:11+0000 h b[2]: new \u001b[31m"]}]}"#;
+        let r = logs(&l(json)).unwrap();
+        assert_eq!(r.rows[0].label, "10:02:11");
+        assert!(r.rows[0].detail.starts_with("b[2]: new"));
+        assert!(!r.rows[0].detail.contains('\u{1b}'));
+        assert_eq!(r.rows[1].label, "10:00:01");
+        assert_eq!(r.rows[0].mark, Mark::Warn);
+        let none = r#"{"schema":"stonewave.logs/1","since":"1h","errors_only":true,"sources":[{"readable":true,"lines":[]}]}"#;
+        let r = logs(&l(none)).unwrap();
+        assert_eq!(r.rows[0].mark, Mark::Ok);
+        assert!(r.rows[0].detail.contains("keine Fehler"));
+        let denied = r#"{"schema":"stonewave.logs/1","since":"1h","errors_only":true,"sources":[{"readable":false,"reason":"Dieser Benutzer darf das Journal nicht lesen."}]}"#;
+        let r = logs(&l(denied)).unwrap();
+        assert_eq!(r.rows[0].mark, Mark::Open);
+        assert!(
+            r.verdict.contains("darf das Journal nicht lesen")
+                && r.verdict.contains("sudo stonewave server logs")
+        );
+        assert!(logs(&l("stonewave: boom")).is_none());
     }
 }

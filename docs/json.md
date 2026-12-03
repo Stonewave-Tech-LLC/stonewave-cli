@@ -38,6 +38,8 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | Output | `schema` | One object, no colours, no secrets | Exit code | Follows the rule? |
 |---|---|---|---|---|
 | `doctor --health --json` | `stonewave.health/1` | yes | `1` for `high`/`critical`, else `0` | yes, this is the pattern |
+| `server updates --json` | `stonewave.updates/1` | yes | `1` when a finding is `high` (security updates), else `0` | yes |
+| `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` blacks out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`); `2` is a wrong command line | yes |
 | `status --json` | no | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed | partly: **no `schema` field yet** |
 | `doctor --json` | no | yes | `0` when no check failed, `1` otherwise | partly: **no `schema` field yet** |
 | `agent status --json` | no | yes | always `0`; "not connected" is `"connected": false` with a `reason` | partly: **no `schema` field yet** |
@@ -47,6 +49,10 @@ release. This page is the rule for **every new** `--json` output, and says hones
 
 `update --check --json` (`src/update.rs`): `current` and `latest` are `{version, commit}` (`latest` is `null` when the manifest could not be read), `update_available`, `relation` (`current`, `newer_available`, `ahead`, `other_build`: the same version from another commit, an own build; `update_available` is false then),
 `checked`, `error`, `target` and `replace_allowed` (false on a server install, where `install.sh` replaces). The command line `update --json` without `--check` is refused (2).
+
+`server updates --json` (`src/updates.rs`): `updates` and `reboot` each with `collection`, `data` and `not_collected` (the same `data` objects as the checks of the same name in `stonewave.health/1`), `findings` (the `updates:*` and `reboot:*` findings of `doctor --health`, word for word), `commands` (what an administrator would type; `run_by_stonewave` is always `false`), `installs_nothing: true` and `highest`.
+
+`server logs --json` (`src/logs.rs`): `scope` (`system`, `unit:<name>`, or `own-service` for the agent), `since`, `errors_only`, `max_lines`, `secrets_blacked_out` and `sources[]`, each with `id`, `kind` (`journal` or `file`), `readable`, `reason` (German sentence, when not readable), `note`, `line_count`, `redacted_lines` and `lines`. The agent gets the same object inside `{"ts":…,"logs":{…}}` from `agent-shell logs`.
 
 None of these three outputs is changed by the page you are reading: adding a `schema` field to them comes with its own change and its own review,
 because readers exist. Until then they stay as they are, and are described only in the README.

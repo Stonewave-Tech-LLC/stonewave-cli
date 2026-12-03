@@ -1179,6 +1179,18 @@ impl App {
                 Await::Report(ReportKind::Health),
                 "Die Gesundheit wird geprüft …",
             ),
+            ServerWhat::Updates => self.capture(
+                entry.title,
+                words(&["server", "updates", "--json"]),
+                Await::Report(ReportKind::Updates),
+                "Die Updates werden angesehen …",
+            ),
+            ServerWhat::Logs => self.capture(
+                entry.title,
+                words(&["server", "logs", "--errors", "--since", "1h", "--json"]),
+                Await::Report(ReportKind::Logs),
+                "Das Journal wird gelesen …",
+            ),
             ServerWhat::Status => self.capture(
                 entry.title,
                 words(&["status", "--json"]),
@@ -2176,7 +2188,7 @@ impl App {
                 }
                 Await::Report(kind) => match read_report(kind, &lines) {
                     Some(r) => {
-                        if kind != ReportKind::Status {
+                        if matches!(kind, ReportKind::Doctor | ReportKind::Health) {
                             self.server_note = super::start::count_note(
                                 r.count(report::Mark::Warn),
                                 r.count(report::Mark::Bad),
@@ -2515,6 +2527,8 @@ pub fn engine_rows() -> Vec<Engine> {
 pub enum ServerWhat {
     Check,
     Health,
+    Updates,
+    Logs,
     Status,
     Setup,
     Revoke,
@@ -2533,7 +2547,7 @@ pub struct ServerEntry {
 }
 
 /// The entries of the server area, in this order. Each starts a command that also exists typed.
-pub const SERVER_ENTRIES: [ServerEntry; 5] = [
+pub const SERVER_ENTRIES: [ServerEntry; 7] = [
     ServerEntry {
         what: ServerWhat::Check,
         label: crate::agent::words::SRV_CHECK,
@@ -2549,6 +2563,22 @@ pub const SERVER_ENTRIES: [ServerEntry; 5] = [
         typed: "health",
         needs_root: false,
         about: "Ist dieser Server gesund? Dienste, Updates, Platz, Platten, Ports. Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Updates,
+        label: crate::agent::words::SRV_UPDATES,
+        title: "Updates",
+        typed: "updates",
+        needs_root: false,
+        about: "Welche Updates warten, und braucht der Server einen Neustart? Es wird nichts eingespielt.",
+    },
+    ServerEntry {
+        what: ServerWhat::Logs,
+        label: crate::agent::words::SRV_LOGS,
+        title: "Logs",
+        typed: "logs",
+        needs_root: false,
+        about: "Die letzten Fehler der letzten Stunde. Es wird nur gelesen; was du nicht lesen darfst, bleibt zu.",
     },
     ServerEntry {
         what: ServerWhat::Status,
@@ -2596,6 +2626,8 @@ pub fn needs_root_lines(typed: &str) -> Vec<String> {
 pub enum ReportKind {
     Doctor,
     Health,
+    Updates,
+    Logs,
     Status,
 }
 
@@ -2603,6 +2635,8 @@ pub fn read_report(kind: ReportKind, lines: &[String]) -> Option<Report> {
     match kind {
         ReportKind::Doctor => report::doctor(lines),
         ReportKind::Health => report::health(lines),
+        ReportKind::Updates => report::updates(lines),
+        ReportKind::Logs => report::logs(lines),
         ReportKind::Status => report::status(lines),
     }
 }

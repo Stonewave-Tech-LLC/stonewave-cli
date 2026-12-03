@@ -886,6 +886,17 @@ fn connected(term: &mut Term, host: &Host) -> Result<()> {
     term.line(&kv(
         m,
         DETAIL,
+        "Logs",
+        w,
+        &format!(
+            "{}  {}",
+            m.fg(pal::CYAN, "stonewave server logs"),
+            m.fg(pal::GREY, "read only")
+        ),
+    ));
+    term.line(&kv(
+        m,
+        DETAIL,
         "Critical",
         w,
         &format!(

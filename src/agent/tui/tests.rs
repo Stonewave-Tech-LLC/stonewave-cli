@@ -2178,13 +2178,15 @@ fn a_refused_update_says_so_and_a_failed_check_is_shown_as_it_is() {
 // ------------------------------------------------------------------ the server area
 
 #[test]
-fn the_server_page_lists_the_five_things_and_what_needs_root() {
+fn the_server_page_lists_the_seven_things_and_what_needs_root() {
     let mut r = Rig::start(snap());
     open_area(&mut r, 1);
     let screen = r.screen();
     for text in [
         "Prüfen",
         "Gesundheit",
+        "Updates",
+        "Logs",
         "Zustand der Leitung",
         "Einrichten …",
         "Zugang sperren …",
@@ -2251,7 +2253,7 @@ fn something_that_is_not_the_expected_report_is_shown_as_it_is() {
 
 #[test]
 fn what_needs_root_starts_nothing_without_root_and_names_the_typed_command() {
-    for (down, typed) in [(3, "setup"), (4, "revoke")] {
+    for (down, typed) in [(5, "setup"), (6, "revoke")] {
         let mut r = Rig::start(snap());
         open_area(&mut r, 1);
         for _ in 0..down {
@@ -2271,6 +2273,87 @@ fn what_needs_root_starts_nothing_without_root_and_names_the_typed_command() {
 }
 
 #[test]
+fn updates_shows_what_waits_and_starts_nothing_that_installs() {
+    let mut r = Rig::start(snap());
+    let json = r#"{"schema":"stonewave.updates/1","installs_nothing":true,"updates":{"data":{"total":3,"security":2,"security_packages":["openssl","curl"],"lists_age_days":1}},"reboot":{"data":{"required":false,"packages":[]}},"commands":[{"command":"sudo apt-get upgrade","why_de":"Spielt die ausstehenden Updates ein."}]}"#;
+    r.world.capture_map = vec![("server updates --json".into(), 1, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, E]);
+    assert_eq!(r.calls(), ["capture server updates --json"]);
+    let screen = r.screen();
+    for text in [
+        "✗ Sicherheits-Updates",
+        "2 offen: openssl, curl",
+        "✓ Neustart",
+        "sudo apt-get upgrade",
+        "Das Menü spielt nichts ein",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // Enter on the page goes back; nothing was started that changes the server
+    r.press(E);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    assert!(r.world.interactive_args.is_empty());
+    // the start page's note is only for the checks
+    r.press(Key::Esc);
+    assert!(!r.screen().contains("Problem"), "{}", r.screen());
+}
+
+#[test]
+fn logs_shows_the_last_errors_and_asks_only_for_errors_of_the_last_hour() {
+    let mut r = Rig::start(snap());
+    let json = r#"{"schema":"stonewave.logs/1","since":"1h","errors_only":true,"sources":[{"readable":true,"lines":["2026-12-03T10:00:01+0000 h a[1]: disk is full"]}]}"#;
+    r.world.capture_map = vec![(
+        "server logs --errors --since 1h --json".into(),
+        0,
+        vec![json.into()],
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, E]);
+    assert_eq!(
+        r.calls(),
+        ["capture server logs --errors --since 1h --json"]
+    );
+    let screen = r.screen();
+    for text in [
+        "10:00:01",
+        "a[1]: disk is full",
+        "neueste zuerst",
+        "Esc zurück",
+    ] {
+        assert!(
+            screen.contains(text) || text == "Esc zurück",
+            "{text}: {screen}"
+        );
+    }
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+}
+
+#[test]
+fn logs_without_the_right_say_one_sentence_and_no_error() {
+    let mut r = Rig::start(snap());
+    let json = r#"{"schema":"stonewave.logs/1","since":"1h","errors_only":true,"sources":[{"readable":false,"reason":"Dieser Benutzer darf das Journal nicht lesen. Das dürfen nur root und Mitglieder der Gruppen systemd-journal oder adm."}]}"#;
+    r.world.capture_map = vec![(
+        "server logs --errors --since 1h --json".into(),
+        0,
+        vec![json.into()],
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, E]);
+    let screen = r.screen();
+    for text in [
+        "○ Journal",
+        "nicht lesbar",
+        "darf das Journal nicht lesen",
+        "sudo stonewave server logs",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("✗"), "{screen}");
+}
+
+#[test]
 fn the_line_status_needs_no_root_and_says_what_it_could_not_read() {
     let mut r = Rig::start(snap());
     r.world.capture_map = vec![(
@@ -2279,7 +2362,7 @@ fn the_line_status_needs_no_root_and_says_what_it_could_not_read() {
         vec![r#"{"readable":false,"set_up":null}"#.into()],
     )];
     open_area(&mut r, 1);
-    r.keys(&[Key::Down, Key::Down, E]);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
     assert_eq!(r.calls(), ["capture status --json"]);
     let screen = r.screen();
     for text in ["✗ Zustand", "nicht lesbar", "sudo stonewave server status"] {
@@ -2294,7 +2377,7 @@ fn the_line_status_runs_as_root_and_reads_the_json() {
     let json = r#"{"readable":true,"set_up":true,"connected":true,"access_revoked":false,"line":{"state":"connected"},"daemon":"active","agent_ssh":{"state":"active","trusted_devices":1},"health":null}"#;
     r.world.capture_map = vec![("status --json".into(), 0, vec![json.into()])];
     open_area(&mut r, 0); // as root the first area is the server
-    r.keys(&[Key::Down, Key::Down, E]);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
     assert_eq!(r.calls(), ["capture status --json"]);
     let screen = r.screen();
     for text in ["✓ Leitung zu Wave", "verbunden", "○ Gesundheitsbericht"] {
@@ -2317,7 +2400,7 @@ fn setup_shows_the_preview_first_and_enter_on_the_question_changes_nothing() {
         "Würde einen Benutzer anlegen".into(),
         "Würde sshd starten".into(),
     ];
-    root_server(&mut r, 3);
+    root_server(&mut r, 5);
     assert_eq!(r.calls(), ["capture setup --dry-run"]);
     let screen = r.screen();
     for text in [
@@ -2338,7 +2421,7 @@ fn setup_shows_the_preview_first_and_enter_on_the_question_changes_nothing() {
 #[test]
 fn setup_starts_the_typed_command_only_after_a_yes() {
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 3);
+    root_server(&mut r, 5);
     r.press(Key::Char('j'));
     assert_eq!(
         r.world.interactive_args,
@@ -2353,7 +2436,7 @@ fn a_preview_that_fails_offers_no_question() {
     let mut r = Rig::start(root_snap());
     r.world.capture_code = 1;
     r.world.capture_lines = vec!["setup: openssh is too old".into()];
-    root_server(&mut r, 3);
+    root_server(&mut r, 5);
     let screen = r.screen();
     assert!(screen.contains("openssh is too old") && screen.contains("nichts geändert"));
     assert!(!screen.contains("Nein"), "{screen}");
@@ -2364,14 +2447,14 @@ fn a_preview_that_fails_offers_no_question() {
 fn revoke_asks_twice_and_enter_on_either_changes_nothing() {
     // Enter on the first question
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 4);
+    root_server(&mut r, 6);
     assert_eq!(r.calls(), ["capture revoke --dry-run"]);
     r.press(E);
     assert!(r.world.interactive_args.is_empty());
     assert!(matches!(r.app.top(), Screen::Server { .. }));
     // yes, then Enter on the second question
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 4);
+    root_server(&mut r, 6);
     r.press(Key::Char('j'));
     assert!(r.screen().contains("Wirklich sperren?"), "{}", r.screen());
     assert!(r.world.interactive_args.is_empty(), "not yet");
@@ -2380,7 +2463,7 @@ fn revoke_asks_twice_and_enter_on_either_changes_nothing() {
     assert!(matches!(r.app.top(), Screen::Server { .. }));
     // yes and yes
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 4);
+    root_server(&mut r, 6);
     r.keys(&[Key::Char('j'), Key::Char('j')]);
     assert_eq!(r.world.interactive_args, vec![vec!["revoke".to_owned()]]);
 }

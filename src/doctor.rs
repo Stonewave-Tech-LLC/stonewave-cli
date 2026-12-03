@@ -59,6 +59,14 @@ pub struct Check {
     pub detail: String,
 }
 
+/// What a command printed, kept apart, with how it ended (`None`: killed or not a normal exit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 /// What doctor reads from the machine.
 pub trait Probe: Sync {
     fn read(&self, path: &str) -> Option<String>;
@@ -69,6 +77,15 @@ pub trait Probe: Sync {
     /// Same rules: no shell, no input, killed when the time is up.
     fn run_slow(&self, cmd: &str, args: &[&str]) -> Option<String> {
         self.run(cmd, args)
+    }
+    /// Like `run_slow`, but stdout, stderr and the exit code stay apart (the log reader must tell "no right" from "no entries").
+    /// Same rules: no shell, no input, killed when the time is up. A made-up server without its own answer gives the text of `run_slow`.
+    fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+        self.run_slow(cmd, args).map(|stdout| Ran {
+            code: Some(0),
+            stdout,
+            stderr: String::new(),
+        })
     }
     /// Opens and closes a TCP connection; returns how long it took.
     fn connect(&self, host: &str, port: u16) -> std::result::Result<Duration, String>;
@@ -96,6 +113,10 @@ impl Probe for System {
 
     fn run_slow(&self, cmd: &str, args: &[&str]) -> Option<String> {
         run_with_timeout(cmd, args, SLOW_COMMAND_TIMEOUT)
+    }
+
+    fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+        run_with_timeout_split(cmd, args, SLOW_COMMAND_TIMEOUT)
     }
 
     fn connect(&self, host: &str, port: u16) -> std::result::Result<Duration, String> {
@@ -182,6 +203,17 @@ fn drain<R: Read + Send + 'static>(mut pipe: R) -> Reader {
 /// The readers get the same deadline: when a grandchild keeps a pipe open after the command ended, what
 /// was read so far is returned instead of waiting for ever.
 fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let ran = run_with_timeout_split(cmd, args, timeout)?;
+    let text = if ran.stdout.trim().is_empty() {
+        ran.stderr
+    } else {
+        ran.stdout
+    };
+    Some(text.trim().to_owned())
+}
+
+/// The same, with stdout, stderr and the exit code kept apart.
+fn run_with_timeout_split(cmd: &str, args: &[&str], timeout: Duration) -> Option<Ran> {
     let mut child = Command::new(cmd)
         .args(args)
         .env("LC_ALL", "C")
@@ -193,9 +225,9 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<Strin
     let out = drain(child.stdout.take()?);
     let err = drain(child.stderr.take()?);
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -206,12 +238,13 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<Strin
                 return None;
             }
         }
-    }
+    };
     let deadline = started + timeout;
-    let out = out.finish(deadline);
-    let err = err.finish(deadline);
-    let text = if out.trim().is_empty() { err } else { out };
-    Some(text.trim().to_owned())
+    Some(Ran {
+        code: status.code(),
+        stdout: out.finish(deadline),
+        stderr: err.finish(deadline),
+    })
 }
 
 // ---------------------------------------------------------------- parsers

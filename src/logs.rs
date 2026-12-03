@@ -1,0 +1,1101 @@
+//! Logs, read only: `stonewave server logs` for the person at the server, and the same reader for `stonewave agent-shell logs`.
+//!
+//! * `journalctl` is the only command, never through a shell, never with sudo, never with an argument that came from outside as it was:
+//!   the unit name and the time are checked strictly and written into fixed argument shapes (see [`allowed_argv`]), and the call is refused
+//!   when it does not have one of those shapes. It runs with the deadline and the output cap of the health checks (`Probe::run_checked`).
+//! * Lines and time are limited ([`MAX_LINES`], [`MAX_SINCE_MINUTES`]); control characters are replaced.
+//! * What this user may not read is one German sentence ("nicht lesbar", with the reason), not an error.
+//! * For the agent, [`own_service`] reads **only** our own service: the units [`OWN_UNITS`] and the files in [`OWN_LOG_DIR`], with the
+//!   secrets blacked out ([`crate::redact`]) before a line is returned. The caller names nothing.
+
+use serde_json::{Value, json};
+
+use crate::doctor::{Probe, Ran};
+use crate::redact::Redactor;
+
+/// The schema name of the JSON. Changes that break readers get a new number.
+pub const SCHEMA: &str = "stonewave.logs/1";
+/// Most lines per source (the newest ones).
+pub const MAX_LINES: usize = 200;
+/// The longest line, in characters; the rest is cut.
+const MAX_LINE_CHARS: usize = 400;
+/// What `server logs` looks at without `--since`.
+pub const DEFAULT_SINCE: &str = "1h";
+/// The furthest back anyone may look: seven days.
+pub const MAX_SINCE_MINUTES: u64 = 7 * 24 * 60;
+/// What the agent gets (it names no time).
+pub const AGENT_SINCE: &str = "24h";
+/// The units of our own service: the daemon and the agent sshd of this CLI (see `setup`).
+pub const OWN_UNITS: [&str; 2] = ["stonewaved", "stonewave-sshd"];
+/// The folder of our own log files (the audit log lives here).
+pub const OWN_LOG_DIR: &str = "/var/log/stonewave";
+/// Files of that folder that are looked at, at most.
+const MAX_FILES: usize = 8;
+/// How much of the end of a file is read.
+const MAX_FILE_BYTES: u64 = 128 * 1024;
+
+// ---------------------------------------------------------------- what may be asked
+
+/// How far back, in whole minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Since {
+    minutes: u64,
+}
+
+impl Since {
+    /// `30m`, `1h`, `2d`: a number from 1, and one letter. At most seven days.
+    pub fn parse(text: &str) -> Result<Since, String> {
+        let bad = || {
+            format!(
+                "--since: \"{}\" is not a time (use 30m, 1h or 2d, up to 7d)",
+                shown(text)
+            )
+        };
+        // char-safe: the last character may be more than one byte
+        let Some(last) = text.chars().last() else {
+            return Err(bad());
+        };
+        let (digits, unit) = text.split_at(text.len() - last.len_utf8());
+        if digits.is_empty()
+            || digits.len() > 4
+            || digits.starts_with('0')
+            || !digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(bad());
+        }
+        let n: u64 = digits.parse().map_err(|_| bad())?;
+        let minutes = match unit {
+            "m" => n,
+            "h" => n * 60,
+            "d" => n * 24 * 60,
+            _ => return Err(bad()),
+        };
+        if minutes > MAX_SINCE_MINUTES {
+            return Err(bad());
+        }
+        Ok(Since { minutes })
+    }
+
+    pub fn minutes(self) -> u64 {
+        self.minutes
+    }
+
+    /// The argument for `journalctl`: a fixed shape, a number in it.
+    fn argument(self) -> String {
+        format!("--since=-{}min", self.minutes)
+    }
+
+    /// `30m`, `1h`, `2d`: the shortest honest way to write it.
+    pub fn label(self) -> String {
+        match self.minutes {
+            m if m % (24 * 60) == 0 => format!("{}d", m / (24 * 60)),
+            m if m % 60 == 0 => format!("{}h", m / 60),
+            m => format!("{m}m"),
+        }
+    }
+}
+
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(20)
+        .collect()
+}
+
+/// A unit name as the person typed it: letters, digits and `_ . @ -`, starting with a letter or digit, at most 64 characters. No pattern
+/// characters, no spaces, nothing that `journalctl` could take for an option.
+pub fn valid_unit(text: &str) -> Result<String, String> {
+    let ok = !text.is_empty()
+        && text.len() <= 64
+        && text
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '@' | '-'));
+    if ok {
+        Ok(text.to_owned())
+    } else {
+        Err(format!(
+            "\"{}\" is not a service name (letters, digits and _ . @ - only)",
+            shown(text)
+        ))
+    }
+}
+
+/// What is looked at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything this user may read.
+    System,
+    /// One unit (name checked by [`valid_unit`]).
+    Unit(String),
+}
+
+/// The arguments of the one `journalctl` call. Only this shape exists.
+fn journal_args(scope: &Scope, since: Since, errors: bool) -> Vec<String> {
+    let mut a = vec![
+        "--no-pager".to_owned(),
+        "--output=short-iso".to_owned(),
+        "--utc".to_owned(),
+        format!("--lines={MAX_LINES}"),
+        since.argument(),
+    ];
+    if errors {
+        a.push("--priority=err".to_owned());
+    }
+    if let Scope::Unit(u) = scope {
+        a.push(format!("--unit={u}"));
+    }
+    a
+}
+
+/// The allowlist for `journalctl`: exactly `--no-pager --output=short-iso --utc --lines=<n> --since=-<n>min [--priority=err]
+/// [--unit=<name>]`, in this order, with the numbers and the name in range. Anything else is refused before it runs.
+pub fn allowed_argv(args: &[String]) -> bool {
+    let n = |a: &str, prefix: &str, suffix: &str, max: u64| -> bool {
+        a.strip_prefix(prefix)
+            .and_then(|r| r.strip_suffix(suffix))
+            .is_some_and(|d| {
+                !d.is_empty()
+                    && d.len() <= 6
+                    && !d.starts_with('0')
+                    && d.chars().all(|c| c.is_ascii_digit())
+                    && d.parse::<u64>().is_ok_and(|v| (1..=max).contains(&v))
+            })
+    };
+    let [a0, a1, a2, a3, a4, rest @ ..] = args else {
+        return false;
+    };
+    if a0 != "--no-pager"
+        || a1 != "--output=short-iso"
+        || a2 != "--utc"
+        || !n(a3, "--lines=", "", MAX_LINES as u64)
+        || !n(a4, "--since=-", "min", MAX_SINCE_MINUTES)
+    {
+        return false;
+    }
+    let mut rest = rest;
+    if let [first, tail @ ..] = rest
+        && first == "--priority=err"
+    {
+        rest = tail;
+    }
+    match rest {
+        [] => true,
+        [unit] => unit
+            .strip_prefix("--unit=")
+            .is_some_and(|u| valid_unit(u).is_ok()),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- what comes back
+
+/// One place the lines came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// The unit or the file name.
+    pub id: String,
+    /// `"journal"` or `"file"`.
+    pub kind: &'static str,
+    pub readable: bool,
+    /// Why not, in one German sentence (when `readable` is false).
+    pub reason: Option<String>,
+    /// A remark about what was read (for example that only this user's own entries are visible).
+    pub note: Option<String>,
+    pub lines: Vec<String>,
+    /// How many lines had a secret blacked out.
+    pub redacted: usize,
+}
+
+impl Part {
+    fn unreadable(id: &str, kind: &'static str, reason: &str) -> Part {
+        Part {
+            id: id.to_owned(),
+            kind,
+            readable: false,
+            reason: Some(reason.to_owned()),
+            note: None,
+            lines: Vec::new(),
+            redacted: 0,
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "readable": self.readable,
+            "reason": self.reason,
+            "note": self.note,
+            "line_count": self.lines.len(),
+            "redacted_lines": self.redacted,
+            "lines": self.lines,
+        })
+    }
+}
+
+/// Control characters (line breaks, escape codes) and invisible direction marks become `?`; the line is cut. Text from the machine is data.
+pub fn sanitize(line: &str) -> String {
+    let mut out: String = line
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .take(MAX_LINE_CHARS + 1)
+        .collect();
+    if out.chars().count() > MAX_LINE_CHARS {
+        out = out.chars().take(MAX_LINE_CHARS).collect();
+        out.push('…');
+    }
+    out.trim_end().to_owned()
+}
+
+/// The newest [`MAX_LINES`] lines, redacted when asked, then cleaned. **Everything that was read is redacted first, then the window is
+/// cut**: a PEM block whose first line lies before the window is still seen as a block.
+fn finish(raw: Vec<&str>, redact: bool) -> (Vec<String>, usize) {
+    let mut r = Redactor::new();
+    let done: Vec<(String, bool)> = raw
+        .iter()
+        .map(|l| {
+            if redact {
+                r.line(l)
+            } else {
+                ((*l).to_owned(), false)
+            }
+        })
+        .collect();
+    let start = done.len().saturating_sub(MAX_LINES);
+    let hits = done[start..].iter().filter(|d| d.1).count();
+    let lines = done[start..].iter().map(|d| sanitize(&d.0)).collect();
+    (lines, hits)
+}
+
+const NOT_ALLOWED: &str = "Der Aufruf von journalctl hatte keine erlaubte Form (innerer Fehler).";
+const NO_JOURNALCTL: &str = "journalctl hat nicht geantwortet (es fehlt, oder es war zu langsam). Das Journal gibt es nur auf Linux mit systemd.";
+const NO_RIGHT: &str = "Dieser Benutzer darf das Journal nicht lesen. Das dürfen nur root und Mitglieder der Gruppen systemd-journal oder adm.";
+
+/// What `journalctl` printed, as a part: lines, or a sentence about why not.
+fn interpret(id: &str, ran: &Ran, scope: &Scope, redact: bool) -> Part {
+    let both = format!("{}\n{}", ran.stderr, ran.stdout).to_lowercase();
+    let hint =
+        both.contains("not seeing messages from other users") || both.contains("users in groups");
+    let denied = both.contains("insufficient permissions")
+        || both.contains("permission denied")
+        || both.contains("access denied")
+        || both.contains("not permitted");
+    let raw: Vec<&str> = ran
+        .stdout
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty() && !l.starts_with("-- "))
+        .collect();
+    if denied || (hint && (raw.is_empty() || matches!(scope, Scope::Unit(_)))) {
+        return Part::unreadable(id, "journal", NO_RIGHT);
+    }
+    if ran.code != Some(0) && raw.is_empty() {
+        let why = ran
+            .stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(sanitize)
+            .unwrap_or_default();
+        let reason = if why.is_empty() {
+            "journalctl hat mit einem Fehler geendet.".to_owned()
+        } else {
+            format!("journalctl meldet: {why}")
+        };
+        return Part::unreadable(id, "journal", &reason);
+    }
+    let (lines, redacted) = finish(raw, redact);
+    Part {
+        id: id.to_owned(),
+        kind: "journal",
+        readable: true,
+        reason: None,
+        note: hint
+            .then(|| "Es sind nur die eigenen Einträge dieses Benutzers sichtbar.".to_owned()),
+        lines,
+        redacted,
+    }
+}
+
+/// Reads the journal for one scope. Never sudo, never another command.
+pub fn read_journal(
+    p: &dyn Probe,
+    id: &str,
+    scope: &Scope,
+    since: Since,
+    errors: bool,
+    redact: bool,
+) -> Part {
+    let args = journal_args(scope, since, errors);
+    if !allowed_argv(&args) {
+        return Part::unreadable(id, "journal", NOT_ALLOWED);
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match p.run_checked("journalctl", &refs) {
+        Some(ran) => interpret(id, &ran, scope, redact),
+        None => Part::unreadable(id, "journal", NO_JOURNALCTL),
+    }
+}
+
+// ---------------------------------------------------------------- our own log files
+
+/// The files of [`OWN_LOG_DIR`], as far as they are safe to read. A made-up one stands in for tests.
+pub trait LogFiles {
+    /// The names of the files that may be read (plain files, no links, a plain name), sorted.
+    fn names(&self) -> Result<Vec<String>, String>;
+    /// The end of one of those files (at most [`MAX_FILE_BYTES`]; a first line cut in the middle is dropped).
+    fn tail(&self, name: &str) -> Result<String, String>;
+}
+
+/// A name that may be read: letters, digits and `_ . -`, not hidden, not packed.
+pub fn plain_log_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && ![".gz", ".xz", ".zst", ".bz2", ".tmp"]
+            .iter()
+            .any(|e| name.ends_with(e))
+}
+
+/// The real folder.
+pub struct RealFiles {
+    pub dir: &'static str,
+}
+
+impl LogFiles for RealFiles {
+    fn names(&self) -> Result<Vec<String>, String> {
+        let rd = std::fs::read_dir(self.dir).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                "Den Ordner gibt es auf diesem Server nicht.".to_owned()
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "Dieser Benutzer darf den Ordner nicht lesen.".to_owned()
+            }
+            _ => "Der Ordner lässt sich nicht lesen.".to_owned(),
+        })?;
+        let mut names: Vec<String> = rd
+            .flatten()
+            // `file_type` of a directory entry does not follow a link: a link is not a file here
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| plain_log_name(n))
+            .collect();
+        names.sort();
+        names.truncate(MAX_FILES);
+        Ok(names)
+    }
+
+    fn tail(&self, name: &str) -> Result<String, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        if !plain_log_name(name) {
+            return Err("Der Dateiname ist nicht erlaubt.".into());
+        }
+        let path = format!("{}/{name}", self.dir);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut f = opts.open(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                "Dieser Benutzer darf die Datei nicht lesen.".to_owned()
+            }
+            _ => "Die Datei lässt sich nicht öffnen.".to_owned(),
+        })?;
+        let meta = f
+            .metadata()
+            .map_err(|_| "Die Datei lässt sich nicht ansehen.".to_owned())?;
+        if !meta.is_file() {
+            return Err("Das ist keine einfache Datei.".into());
+        }
+        let cut = meta.len() > MAX_FILE_BYTES;
+        if cut {
+            f.seek(SeekFrom::Start(meta.len() - MAX_FILE_BYTES))
+                .map_err(|_| "Die Datei lässt sich nicht lesen.".to_owned())?;
+        }
+        let mut bytes = Vec::new();
+        f.take(MAX_FILE_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Die Datei lässt sich nicht lesen.".to_owned())?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(if cut {
+            text.split_once('\n')
+                .map_or(String::new(), |(_, r)| r.to_owned())
+        } else {
+            text
+        })
+    }
+}
+
+/// A line that looks like an error (for `errors` on a file that has no priorities).
+fn looks_like_error(line: &str) -> bool {
+    let l = line.to_lowercase();
+    [
+        "error", "fail", "fatal", "critical", "panic", "refused", "denied",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
+}
+
+/// The `"ts":<seconds>` of a JSON line, if it has one.
+fn line_ts(line: &str) -> Option<u64> {
+    let rest = &line[line.find("\"ts\":")? + 5..];
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// One part per file of [`OWN_LOG_DIR`]. Lines with a `"ts"` older than `since` are left out; lines without one cannot be dated and stay.
+pub fn read_files(
+    files: &dyn LogFiles,
+    dir_label: &str,
+    since: Since,
+    errors: bool,
+    now: u64,
+    redact: bool,
+) -> Vec<Part> {
+    let names = match files.names() {
+        Ok(n) => n,
+        Err(why) => return vec![Part::unreadable(dir_label, "file", &why)],
+    };
+    let oldest = now.saturating_sub(since.minutes() * 60);
+    names
+        .iter()
+        .map(|name| match files.tail(name) {
+            Err(why) => Part::unreadable(name, "file", &why),
+            Ok(text) => {
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter(|l| line_ts(l).is_none_or(|t| t >= oldest))
+                    .filter(|l| !errors || looks_like_error(l))
+                    .collect();
+                let (lines, redacted) = finish(kept, redact);
+                Part {
+                    id: name.clone(),
+                    kind: "file",
+                    readable: true,
+                    reason: None,
+                    note: None,
+                    lines,
+                    redacted,
+                }
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- the two readers
+
+/// `stonewave server logs`: one scope, as the person at the server may read it. Nothing is blacked out.
+pub fn local(p: &dyn Probe, scope: &Scope, since: Since, errors: bool) -> Vec<Part> {
+    let id = match scope {
+        Scope::System => "journal".to_owned(),
+        Scope::Unit(u) => u.clone(),
+    };
+    vec![read_journal(p, &id, scope, since, errors, false)]
+}
+
+/// `stonewave agent-shell logs [errors]`: our own service only, secrets blacked out, fixed limits. The caller names nothing.
+pub fn own_service(
+    p: &dyn Probe,
+    files: &dyn LogFiles,
+    errors: bool,
+    now: u64,
+) -> (Since, Vec<Part>) {
+    let since = Since::parse(AGENT_SINCE).expect("the agent's window is a valid time");
+    let mut parts: Vec<Part> = OWN_UNITS
+        .iter()
+        .map(|u| {
+            read_journal(
+                p,
+                &format!("{u}.service"),
+                &Scope::Unit((*u).to_owned()),
+                since,
+                errors,
+                true,
+            )
+        })
+        .collect();
+    parts.extend(read_files(files, OWN_LOG_DIR, since, errors, now, true));
+    (since, parts)
+}
+
+/// The report as one JSON value: [`SCHEMA`].
+pub fn to_json(
+    host: &str,
+    now: u64,
+    scope_name: &str,
+    since: Since,
+    errors: bool,
+    redacted: bool,
+    parts: &[Part],
+) -> Value {
+    json!({
+        "schema": SCHEMA,
+        "stonewave": crate::VERSION,
+        "host": crate::health_checks::clean(host),
+        "ts": now,
+        "scope": scope_name,
+        "since": since.label(),
+        "errors_only": errors,
+        "max_lines": MAX_LINES,
+        "secrets_blacked_out": redacted,
+        "journal_note": if redacted { journal_note(parts) } else { None },
+        "sources": parts.iter().map(Part::json).collect::<Vec<_>>(),
+    })
+}
+
+/// One line when a journal part could not be read, so nobody takes the files alone for the whole picture.
+pub fn journal_note(parts: &[Part]) -> Option<&'static str> {
+    parts
+        .iter()
+        .any(|p| p.kind == "journal" && !p.readable)
+        .then_some("Das Journal ist für diesen Benutzer nicht lesbar: Es kommen nur die Dateien in /var/log/stonewave/ zurück.")
+}
+
+/// Plain German text for the person at the server.
+pub fn to_text(scope_name: &str, since: Since, errors: bool, parts: &[Part]) -> String {
+    let mut out = format!(
+        "Logs · {scope_name} · letzte {}{}\n",
+        since.label(),
+        if errors { " · nur Fehler" } else { "" }
+    );
+    for part in parts {
+        if let Some(why) = &part.reason {
+            out.push_str(&format!("\nnicht lesbar: {why}\n"));
+            if part.reason.as_deref() == Some(NO_RIGHT) {
+                out.push_str("Mit `sudo stonewave server logs` geht es als root.\n");
+            }
+            continue;
+        }
+        if let Some(note) = &part.note {
+            out.push_str(&format!("\n{note}\n"));
+        }
+        if part.lines.is_empty() {
+            out.push_str(if errors {
+                "\nKeine Fehler in diesem Zeitraum.\n"
+            } else {
+                "\nKeine Einträge in diesem Zeitraum.\n"
+            });
+        } else {
+            out.push('\n');
+            for l in &part.lines {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A made-up server: `journalctl …` answers by its whole argument line; every call is recorded.
+    #[derive(Default)]
+    struct Fake {
+        answers: HashMap<String, Ran>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn answer(mut self, args_contain: &str, ran: Ran) -> Self {
+            self.answers.insert(args_contain.to_owned(), ran);
+            self
+        }
+    }
+
+    fn ok(text: &str) -> Ran {
+        Ran {
+            code: Some(0),
+            stdout: text.to_owned(),
+            stderr: String::new(),
+        }
+    }
+
+    impl Probe for Fake {
+        fn read(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+            let line = format!("{cmd} {}", args.join(" "));
+            self.calls.lock().unwrap().push(line.clone());
+            self.answers
+                .iter()
+                .find(|(k, _)| line.contains(k.as_str()))
+                .map(|(_, v)| v.clone())
+        }
+        fn connect(&self, _: &str, _: u16) -> std::result::Result<Duration, String> {
+            Err("no".into())
+        }
+        fn env(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    struct Files(Vec<(&'static str, String)>);
+
+    impl LogFiles for Files {
+        fn names(&self) -> Result<Vec<String>, String> {
+            Ok(self.0.iter().map(|f| f.0.to_owned()).collect())
+        }
+        fn tail(&self, name: &str) -> Result<String, String> {
+            self.0
+                .iter()
+                .find(|f| f.0 == name)
+                .map(|f| f.1.clone())
+                .ok_or_else(|| "weg".to_owned())
+        }
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn the_time_is_checked_strictly() {
+        assert_eq!(Since::parse("1h").unwrap().minutes(), 60);
+        assert_eq!(Since::parse("30m").unwrap().minutes(), 30);
+        assert_eq!(Since::parse("7d").unwrap().minutes(), 7 * 24 * 60);
+        assert_eq!(Since::parse("2d").unwrap().label(), "2d");
+        assert_eq!(Since::parse("90m").unwrap().label(), "90m");
+        for bad in [
+            "",
+            "h",
+            "0h",
+            "01h",
+            "8d",
+            "169h",
+            "10081m",
+            "1",
+            "1x",
+            "1 h",
+            "-1h",
+            "1h;id",
+            "1h\n",
+            "１h",
+            "99999h",
+            "1.5h",
+            "yesterday",
+            "1hour",
+            "--all",
+        ] {
+            assert!(Since::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_unit_name_is_plain_or_refused() {
+        for good in [
+            "nginx",
+            "nginx.service",
+            "stonewave-sshd",
+            "user@1000.service",
+            "a_b.c",
+        ] {
+            assert_eq!(valid_unit(good).unwrap(), good);
+        }
+        for bad in [
+            "",
+            "-p",
+            "--follow",
+            ".hidden",
+            "a b",
+            "a;b",
+            "a|b",
+            "a$(id)",
+            "a`id`",
+            "a*",
+            "a?",
+            "a[b]",
+            "a/b",
+            "../x",
+            "a\nb",
+            "a&b",
+            "ä",
+            &"x".repeat(65),
+        ] {
+            assert!(valid_unit(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_fixed_shapes_of_journalctl_are_allowed() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<String>>();
+        let base = [
+            "--no-pager",
+            "--output=short-iso",
+            "--utc",
+            "--lines=200",
+            "--since=-60min",
+        ];
+        assert!(allowed_argv(&s(&base)));
+        let mut with = base.to_vec();
+        with.push("--priority=err");
+        assert!(allowed_argv(&s(&with)));
+        with.push("--unit=nginx.service");
+        assert!(allowed_argv(&s(&with)));
+        // what is not a shape
+        for bad in [
+            s(&[]),
+            s(&base[..4]),
+            s(&[
+                "--no-pager",
+                "--output=export",
+                "--utc",
+                "--lines=200",
+                "--since=-60min",
+            ]),
+            s(&[
+                "--no-pager",
+                "--output=short-iso",
+                "--utc",
+                "--lines=201",
+                "--since=-60min",
+            ]),
+            s(&[
+                "--no-pager",
+                "--output=short-iso",
+                "--utc",
+                "--lines=200",
+                "--since=-10081min",
+            ]),
+            s(&[
+                "--no-pager",
+                "--output=short-iso",
+                "--utc",
+                "--lines=200",
+                "--since=-1min;id",
+            ]),
+            s(&[&base[..], &["--unit=-x"]].concat()),
+            s(&[&base[..], &["--unit=a b"]].concat()),
+            s(&[&base[..], &["--follow"]].concat()),
+            s(&[&base[..], &["--file=/etc/shadow"]].concat()),
+            s(&[&base[..], &["--directory=/x"]].concat()),
+            s(&[&base[..], &["--priority=err", "--priority=err"]].concat()),
+            s(&[&base[..], &["--unit=a", "--unit=b"]].concat()),
+            s(&[&base[..], &["--unit=a", "--priority=err"]].concat()),
+            s(&[&base[..], &["-u", "a"]].concat()),
+            s(&[&base[..], &["--grep=x"]].concat()),
+            s(&[&base[..], &["--output=json"]].concat()),
+        ] {
+            assert!(!allowed_argv(&bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_call_that_is_made_has_an_allowed_shape_and_nothing_else_is_run() {
+        let rec = Fake::default();
+        for scope in [Scope::System, Scope::Unit("nginx".into())] {
+            for errors in [false, true] {
+                for since in ["1m", "1h", "7d"] {
+                    let _ = read_journal(
+                        &rec,
+                        "x",
+                        &scope,
+                        Since::parse(since).unwrap(),
+                        errors,
+                        false,
+                    );
+                }
+            }
+        }
+        let _ = own_service(&rec, &Files(vec![]), true, NOW);
+        let calls = rec.calls.lock().unwrap().clone();
+        assert!(calls.len() >= 14, "{}", calls.len());
+        for c in &calls {
+            let words: Vec<String> = c.split(' ').map(str::to_owned).collect();
+            assert_eq!(words[0], "journalctl", "{c}");
+            assert!(allowed_argv(&words[1..]), "{c}");
+            assert!(!c.contains("sudo"), "{c}");
+        }
+    }
+
+    #[test]
+    fn no_other_source_file_runs_journalctl() {
+        // `journalctl` stands in this file only; the health checks must not run it (they have their own test), and nothing else may
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![dir];
+        let mut seen = 0;
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let production = text.split("#[cfg(test)]").next().unwrap();
+                    if production.contains("\"journalctl\"") {
+                        assert!(p.ends_with("logs.rs"), "{} runs journalctl", p.display());
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn lines_come_back_newest_last_cut_and_without_control_characters() {
+        let mut text = String::new();
+        for i in 0..250 {
+            text.push_str(&format!("2026-12-03T10:00:00+0000 h app[1]: line {i}\n"));
+        }
+        text.push_str(
+            "2026-12-03T10:01:00+0000 h app[1]: bad \u{1b}[31mred\u{1b}[0m \u{202e}x\r\n",
+        );
+        text.push_str(&format!(
+            "2026-12-03T10:02:00+0000 h app[1]: {}\n",
+            "y".repeat(1000)
+        ));
+        text.push_str("-- No entries --\n");
+        let fake = Fake::default().answer("--priority=err", ok(&text));
+        let part = read_journal(
+            &fake,
+            "journal",
+            &Scope::System,
+            Since::parse("1h").unwrap(),
+            true,
+            false,
+        );
+        assert!(part.readable);
+        assert_eq!(part.lines.len(), MAX_LINES);
+        assert!(part.lines.last().unwrap().ends_with('…'));
+        assert!(part.lines.last().unwrap().chars().count() <= MAX_LINE_CHARS + 1);
+        let all = part.lines.join("\n");
+        assert!(!all.contains('\u{1b}') && !all.contains('\u{202e}') && !all.contains('\r'));
+        assert!(all.contains("bad ?[31mred?[0m ?x"));
+        assert!(!all.contains("-- No entries"));
+        assert!(
+            !all.contains("line 0\n") && all.contains("line 249") || part.lines.len() == MAX_LINES
+        );
+    }
+
+    #[test]
+    fn a_user_without_the_right_gets_one_sentence_and_not_an_error() {
+        let hint = Ran {
+            code: Some(0),
+            stdout: "-- No entries --\n".into(),
+            stderr: "Hint: You are currently not seeing messages from other users and the system.\n      Users in groups 'adm', 'systemd-journal' can see all messages.\n".into(),
+        };
+        let denied = Ran {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "No journal files were opened due to insufficient permissions.\n".into(),
+        };
+        for ran in [hint.clone(), denied] {
+            let fake = Fake::default().answer("journalctl", ran);
+            let p = &local(
+                &fake,
+                &Scope::Unit("nginx".into()),
+                Since::parse("1h").unwrap(),
+                true,
+            )[0];
+            assert!(!p.readable);
+            assert!(
+                p.reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("darf das Journal nicht lesen")
+            );
+            let text = to_text(
+                "nginx",
+                Since::parse("1h").unwrap(),
+                true,
+                std::slice::from_ref(p),
+            );
+            assert!(
+                text.contains("nicht lesbar: Dieser Benutzer darf"),
+                "{text}"
+            );
+            assert!(text.contains("sudo stonewave server logs"));
+        }
+        // the hint with some own lines: readable, with the remark
+        let some = Ran {
+            stdout: "2026-12-03T10:00:00+0000 h me[1]: hello\n".into(),
+            ..hint
+        };
+        let fake = Fake::default().answer("journalctl", some);
+        let p = &local(&fake, &Scope::System, Since::parse("1h").unwrap(), false)[0];
+        assert!(p.readable && p.lines.len() == 1 && p.note.is_some());
+    }
+
+    #[test]
+    fn no_journalctl_and_no_entries_are_told_plainly() {
+        let none = Fake::default();
+        let p = &local(&none, &Scope::System, Since::parse("1h").unwrap(), false)[0];
+        assert!(!p.readable && p.reason.as_deref().unwrap().contains("journalctl"));
+        let empty = Fake::default().answer("journalctl", ok("-- No entries --"));
+        let p = &local(&empty, &Scope::System, Since::parse("1h").unwrap(), true)[0];
+        assert!(p.readable && p.lines.is_empty());
+        let t = to_text(
+            "journal",
+            Since::parse("1h").unwrap(),
+            true,
+            std::slice::from_ref(p),
+        );
+        assert!(t.contains("Keine Fehler in diesem Zeitraum."));
+        let failed = Fake::default().answer(
+            "journalctl",
+            Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "Failed to open: boom\u{1b}\n".into(),
+            },
+        );
+        let p = &local(&failed, &Scope::System, Since::parse("1h").unwrap(), false)[0];
+        assert!(!p.readable && p.reason.as_deref().unwrap().contains("boom?"));
+    }
+
+    #[test]
+    fn the_agent_reads_our_own_units_and_files_and_secrets_never_leave() {
+        let journal = "2026-12-03T10:00:00+0000 h stonewaved[1]: relay up\n\
+                       2026-12-03T10:00:01+0000 h stonewaved[1]: Authorization: Bearer abcDEF123456789xyzTOKEN\n\
+                       2026-12-03T10:00:02+0000 h stonewaved[1]: connect password=hunter2 failed\n";
+        let fake = Fake::default()
+            .answer("--unit=stonewaved", ok(journal))
+            .answer(
+                "--unit=stonewave-sshd",
+                ok("2026-12-03T10:00:03+0000 h sshd[2]: key=3f9a1c7e5b2d4f60a8c9e1b3d5f70a2c\n"),
+            );
+        let files = Files(vec![(
+            "audit.jsonl",
+            format!(
+                "{{\"ts\":{},\"event\":\"agent-command\",\"command\":\"old\",\"result\":\"refused\"}}\n{{\"ts\":{},\"event\":\"agent-command\",\"command\":\"api_key=0123456789abcdef0123456789abcdef\",\"result\":\"refused\"}}\nno date but error here\n",
+                NOW - 3 * 86_400,
+                NOW - 60
+            ),
+        )]);
+        let (since, parts) = own_service(&fake, &files, false, NOW);
+        assert_eq!(since.label(), "1d");
+        let calls = fake.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].contains("--unit=stonewaved") && calls[1].contains("--unit=stonewave-sshd")
+        );
+        let all = serde_json::to_string(&to_json(
+            "h",
+            NOW,
+            "own-service",
+            since,
+            false,
+            true,
+            &parts,
+        ))
+        .unwrap();
+        for secret in [
+            "abcDEF123456789xyzTOKEN",
+            "hunter2",
+            "3f9a1c7e5b2d4f60a8c9e1b3d5f70a2c",
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!all.contains(secret), "{secret} left in {all}");
+        }
+        assert!(all.contains("relay up"));
+        // the file: the old line is outside the window, the undated one stays
+        let file = parts.iter().find(|p| p.id == "audit.jsonl").unwrap();
+        assert_eq!(file.lines.len(), 2, "{:?}", file.lines);
+        assert!(file.redacted >= 1);
+        let unit = parts.iter().find(|p| p.id == "stonewaved.service").unwrap();
+        assert_eq!(unit.redacted, 2);
+        // errors only on a file keeps the lines that look like errors
+        let (_, parts) = own_service(&fake, &files, true, NOW);
+        let file = parts.iter().find(|p| p.id == "audit.jsonl").unwrap();
+        assert_eq!(file.lines.len(), 2);
+        assert!(calls.iter().all(|c| !c.contains("--priority")));
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(2)
+                .all(|c| c.contains("--priority=err"))
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_or_file_is_a_sentence_for_that_part() {
+        struct Gone;
+        impl LogFiles for Gone {
+            fn names(&self) -> Result<Vec<String>, String> {
+                Err("Den Ordner gibt es auf diesem Server nicht.".into())
+            }
+            fn tail(&self, _: &str) -> Result<String, String> {
+                Err("x".into())
+            }
+        }
+        let parts = read_files(
+            &Gone,
+            OWN_LOG_DIR,
+            Since::parse("1h").unwrap(),
+            false,
+            NOW,
+            true,
+        );
+        assert_eq!(parts.len(), 1);
+        assert!(!parts[0].readable && parts[0].id == OWN_LOG_DIR);
+        assert!(plain_log_name("audit.jsonl") && plain_log_name("daemon.log"));
+        for bad in ["", ".x", "a/b", "a b", "a.gz", "..", "a\n", "ä.log"] {
+            assert!(!plain_log_name(bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_real_folder_skips_links_and_other_folders_and_reads_only_the_end() {
+        let dir = std::env::temp_dir().join(format!("sw-logs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.log"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("old.log.gz"), "x").unwrap();
+        // a link to a file outside the folder
+        let other = std::env::temp_dir().join(format!("sw-logs-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&other);
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("secret.txt"), "TOP SECRET").unwrap();
+        std::os::unix::fs::symlink(other.join("secret.txt"), dir.join("link.log")).unwrap();
+        let big: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.join("big.log"), &big).unwrap();
+        let path: &'static str = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+        let files = RealFiles { dir: path };
+        assert_eq!(files.names().unwrap(), ["a.log", "big.log"]);
+        assert_eq!(files.tail("a.log").unwrap(), "one\ntwo\n");
+        // a name that is a link is refused even when asked for by name
+        assert!(files.tail("link.log").is_err());
+        assert!(files.tail("sub").is_err());
+        assert!(files.tail("../a.log").is_err());
+        let tail = files.tail("big.log").unwrap();
+        assert!(tail.len() as u64 <= MAX_FILE_BYTES);
+        assert!(tail.ends_with("line 39999\n") && tail.starts_with("line "));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+}

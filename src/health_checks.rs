@@ -19,7 +19,7 @@
 //! Everything it reads goes through [`Probe`], so every rule is tested against made-up servers. It never
 //! runs a command with input taken from the machine, except SMART device names, which must be
 //! `/dev/<letters and digits>` from `smartctl --scan` (see `smart`). It never reads process environments,
-//! file contents of services or log lines: `pm2 jlist`, `docker inspect` and the like are not used here.
+//! file contents of services or log lines (`stonewave server logs` has its own reader): `pm2 jlist`, `docker inspect` and the like are not used here.
 
 use std::collections::BTreeMap;
 
@@ -1299,7 +1299,7 @@ pub fn exit_code(areas: &[Area]) -> u8 {
     u8::from(highest(areas).is_some_and(|s| s >= Severity::High))
 }
 
-fn finding_json(f: &Finding) -> Value {
+pub fn finding_json(f: &Finding) -> Value {
     let mut source = json!({ f.source.kind: f.source.what });
     if let Some(l) = &f.source.lines {
         source["lines"] = json!(l);
