@@ -51,6 +51,8 @@ struct World {
     refuse_start: Option<&'static str>,
     /// The approval carries Wave's address.
     wave_url: bool,
+    /// The `host` the sign-in started with: renewal must repeat it as `device`.
+    device: RefCell<String>,
     /// The renewal token that is live now.
     rt_live: RefCell<String>,
     /// The session ended in the account (only the renewal token ends it).
@@ -88,6 +90,7 @@ impl World {
         World {
             valid: RefCell::new(TOKEN.to_owned()),
             rt_live: RefCell::new(RT1.to_owned()),
+            wave_url: true,
             with_refresh: true,
             ..World::default()
         }
@@ -131,6 +134,14 @@ impl World {
                         "the sign-in asks for a CLI token"
                     );
                     assert!(body_json.get("want").is_none());
+                    let h = body_json["host"].as_str().unwrap_or("");
+                    assert!(
+                        (3..=63).contains(&h.len())
+                            && h.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                        "device name: {h}"
+                    );
+                    *self.device.borrow_mut() = h.to_owned();
                     reply(200, serde_json::from_str(STARTED).unwrap())
                 }
                 ("POST", "/v1/device/token") => {
@@ -154,6 +165,9 @@ impl World {
                     reply(200, v)
                 }
                 ("POST", "/v1/auth/refresh") => {
+                    if body_json["device"] != self.device.borrow().as_str() {
+                        return reply(401, json!({"error": {"code": "device_mismatch"}}));
+                    }
                     if self.refuse_refresh
                         || *self.session_ended.borrow()
                         || body_json["refresh_token"] != self.rt_live.borrow().as_str()
@@ -910,7 +924,9 @@ fn every_account_refusal_while_signing_in_is_one_german_sentence() {
 
 #[test]
 fn without_a_wave_address_from_anywhere_the_sign_in_refuses_and_stores_nothing() {
-    let rig = Rig::new(World::new());
+    let mut w = World::new();
+    w.wave_url = false;
+    let rig = Rig::new(w);
     let mut o = rig.opts();
     o.wave = None;
     let mut ui = TestUi::new(&[]);
@@ -966,5 +982,72 @@ fn a_token_too_long_for_the_keychain_is_a_sentence_not_a_silent_drop() {
     assert_eq!(
         rig.vault.get(ACCESS).unwrap().unwrap().len(),
         crate::connect::MAX_CLI_TOKEN
+    );
+}
+
+#[test]
+fn the_device_name_is_the_same_plain_name_on_every_call() {
+    for (host, want) in [
+        ("DESKTOP-ABC1234", "desktop-abc1234"),
+        ("mac-1.local", "mac-1"),
+        ("box.example.com", "box"),
+        ("Müller-PC", "mller-pc"),
+        ("日本語", "cli-host"),
+        ("a", "a-cli"),
+        ("ab", "ab-cli"),
+        ("abc", "abc"),
+        ("-x-", "x-cli"),
+        ("", "cli-host"),
+        ("  Host_Name  ", "hostname"),
+    ] {
+        assert_eq!(device_name(host), want, "{host}");
+        assert_eq!(device_name(host), device_name(host));
+    }
+    let long = "a".repeat(100);
+    assert_eq!(device_name(&long).len(), 63);
+    for h in ["DESKTOP-ABC1234", "x", "é", &long, "a.b.c"] {
+        let n = device_name(h);
+        assert!(
+            (3..=63).contains(&n.len())
+                && n.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn the_sign_in_and_the_renewal_send_the_same_normalized_device() {
+    let rig = Rig::new(World::new());
+    // a host name the account would refuse as it is
+    let w = rig.world.clone();
+    let make = move |_: &Account| -> Box<dyn Http> { Box::new(Via(w.clone())) };
+    let exec = Fake::new(&[]);
+    let ctx = Ctx {
+        dirs: &rig.dirs,
+        exec: &exec,
+        http_for: &make,
+        host: "DESKTOP-ABC1234.corp.example",
+        os: "Windows",
+        timing: Timing::default(),
+    };
+    login(&ctx, &mut TestUi::new(&[]), &rig.vault, &rig.opts()).unwrap();
+    assert_eq!(rig.world.device.borrow().as_str(), "desktop-abc1234");
+    *rig.world.valid.borrow_mut() = "something-else-entirely-0000".into();
+    let me = Reader {
+        ctx: &ctx,
+        vault: &rig.vault,
+        opts: &rig.opts(),
+    }
+    .whoami(None);
+    assert!(me.is_ok(), "{me:?}");
+}
+
+#[test]
+fn a_server_without_a_wave_address_is_one_sentence() {
+    let s = account_sentence(&ConnectError::Server("wave_url_not_configured".into()));
+    assert_eq!(
+        s,
+        "Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet."
     );
 }

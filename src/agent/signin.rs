@@ -304,11 +304,34 @@ fn wave_address(o: &Opts, grant: Option<&str>) -> Result<Account, String> {
 fn account_sentence(e: &ConnectError) -> String {
     match e {
         ConnectError::Network(_) => "Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
+        ConnectError::Server(c) if c == "wave_url_not_configured" => "Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet.".into(),
         ConnectError::Server(c) if c == "invalid_request" => "Anmelden geht noch nicht: Das Konto bietet die Anmeldung für die CLI noch nicht an.".into(),
         ConnectError::Server(m) if m.contains("too many") => "Zu viele Versuche von dieser Adresse. Warte ein paar Minuten und versuche es noch einmal.".into(),
         ConnectError::Server(_) => "Das Konto hat das Anmelden abgelehnt. Versuche es später noch einmal.".into(),
         ConnectError::Protocol(_) | ConnectError::BadAddress(_) => "Das Konto hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
     }
+}
+
+/// The name of this computer as the account wants it: it becomes the `device` of the session, and renewal must repeat it exactly, so the rule
+/// is fixed and the same on every call: lower case, only the first label (before the first dot), only `[a-z0-9-]` (anything else, non-ASCII
+/// included, is dropped), no `-` at the ends, at most 63 characters, and at least 3: a shorter name gets `-cli` appended (and an empty one
+/// becomes `cli-host`).
+pub(crate) fn device_name(host: &str) -> String {
+    let first = host.trim().split('.').next().unwrap_or("");
+    let mut n: String = first
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .take(63)
+        .collect();
+    n = n.trim_matches('-').to_owned();
+    if n.is_empty() {
+        return "cli-host".to_owned();
+    }
+    if n.len() < 3 {
+        n.push_str("-cli");
+    }
+    n
 }
 
 fn stop(ui: &mut dyn Ui, what: &str, detail: &str) -> term::Result<Outcome> {
@@ -323,7 +346,7 @@ fn stop(ui: &mut dyn Ui, what: &str, detail: &str) -> term::Result<Outcome> {
 /// The device code sign-in, up to a session that Wave has confirmed. Nothing is stored here.
 fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Session, Outcome>> {
     let http = (ctx.http_for)(&o.account);
-    let started = match connect::start_cli(&*http, &o.account, ctx.host, ctx.os) {
+    let started = match connect::start_cli(&*http, &o.account, &device_name(ctx.host), ctx.os) {
         Ok(s) => s,
         Err(e) => {
             return Ok(Err(stop(ui, &account_sentence(&e), "")?));
@@ -547,7 +570,8 @@ fn renew(ctx: &Ctx<'_>, s: &mut Session, vault: Option<&dyn Vault>) -> Option<()
     let refresh = s.refresh.clone()?;
     let acct = Account::parse(&s.info.account).ok()?;
     let http = (ctx.http_for)(&acct);
-    let body = json!({ "refresh_token": refresh.secret(), "device": ctx.host }).to_string();
+    let body =
+        json!({ "refresh_token": refresh.secret(), "device": device_name(ctx.host) }).to_string();
     let r = http
         .send("POST", &acct.url("/v1/auth/refresh"), None, Some(&body))
         .ok()?;
