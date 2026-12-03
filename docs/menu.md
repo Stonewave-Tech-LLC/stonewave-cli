@@ -44,7 +44,7 @@ The first entry under the agents. Arrow keys and Enter, German screens, Esc goes
 
 1. **Kind**: Claude Code, Codex, Grok Build, or Gemini (gehostet). A program that is not installed here says so and how to install it; nothing goes on.
 2. **Name**: a suggestion made of the program and this computer ("Claude Code (box)"), changeable, 1 to 30 characters (Wave keeps 30). The name is
-   only **a suggestion for Wave's page** (`stonewave agent connect --name`, `want.agent_name` in the account); the person confirms the agent there. It
+   only **a suggestion for Wave's page** (`stonewave agent connect --name`); the person confirms the agent there. It
    is never a right, and the menu reads back what the agent is really called.
 3. **Sign in**: the wizard's sign-in step (see below), with the program and the name chosen. Enter starts `stonewave agent connect --engine <program>
    --name <name> --no-station --lang de`.
