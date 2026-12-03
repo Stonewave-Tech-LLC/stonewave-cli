@@ -2,10 +2,9 @@
 //! `stonewave agent-shell` (the forced command of the agent sshd).
 //!
 //! Neither can run an arbitrary command. The daemon keeps the line to Wave (see `tunnel.rs`) and reports
-//! health; `agent-shell` knows a fixed list of named operations (today only `health`) and refuses
+//! health; `agent-shell` (see `agent_shell.rs`) knows a fixed list of named operations (`health`, `logs`) and refuses
 //! everything else.
 
-use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -14,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::connect::Account;
 use crate::relay::{self, Paths};
 use crate::tunnel::{self, CurlTransport, EXIT_REVOKED, End, Settings};
-use crate::{doctor, health, setup};
+use crate::{doctor, health};
 
 pub const HEALTH_FILE: &str = "/var/lib/stonewave/health.json";
 pub const TUNNEL_FILE: &str = "/var/lib/stonewave/tunnel.json";
@@ -111,45 +110,7 @@ pub fn run_daemon() -> ExitCode {
     }
 }
 
-/// Appends one line to the audit log. Failing to log must not hide the answer, but is told on stderr.
-fn audit(event: &serde_json::Value) {
-    let line = format!("{event}\n");
-    let r = std::fs::OpenOptions::new()
-        .append(true)
-        .open(setup::AUDIT)
-        .and_then(|mut f| f.write_all(line.as_bytes()));
-    if let Err(e) = r {
-        eprintln!("stonewave agent-shell: audit log not written: {e}");
-    }
-}
-
-/// Operations the agent may ask for, by name. Everything else is refused (and logged).
+/// The forced command of the agent sshd (see `agent_shell.rs`).
 pub fn run_agent_shell() -> ExitCode {
-    let asked = std::env::var("SSH_ORIGINAL_COMMAND").unwrap_or_default();
-    let asked = asked.trim();
-    let result = match asked {
-        "health" => {
-            println!(r#"{{"ts":{},"health":{}}}"#, now_secs(), health_text());
-            "ok"
-        }
-        _ => {
-            eprintln!(
-                "stonewave agent-shell: operation not available (only `health` exists in this build)"
-            );
-            "refused"
-        }
-    };
-    audit(&serde_json::json!({
-        "ts": now_secs(),
-        "event": "agent-command",
-        "command": asked.chars().take(200).collect::<String>(),
-        "result": result,
-        "from": std::env::var("SSH_CONNECTION").unwrap_or_default().chars().take(80).collect::<String>(),
-        "certified": std::env::var("SSH_USER_AUTH").is_ok(),
-    }));
-    if result == "ok" {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(126)
-    }
+    crate::agent_shell::run()
 }

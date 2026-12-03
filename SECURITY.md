@@ -29,6 +29,15 @@ This tool will give software agents scoped access to servers, so we take reports
   and accepts certificates only, the daemon service and an audit log. It does not change the firewall and opens no port.
 - The daemon connects outbound only. Its requests are signed with this server's key, and it reports a short health summary
   (the `doctor` checks and a few numbers) once a minute.
+- `server updates` reads the same things as `doctor --health` (`apt list --upgradable`, the age of the package lists, the reboot-required file). It installs
+  nothing and runs no update; the commands an administrator would type are text.
+- `server logs` runs `journalctl`, no shell, no sudo, in one fixed argument shape (the service name and the time are checked before they are written into it, other
+  shapes are refused), with a deadline, an output cap, at most 200 lines and control characters replaced. It reads what the user running it may read.
+- **What the agent can read: logs of our own service only.** `agent-shell logs` (role `sw.logs`, checked from the certificate) returns the journal of the units
+  `stonewaved` and `stonewave-sshd` and the plain files in `/var/log/stonewave/` (no links, no other folders, the end of each file), the last 24 hours, at most 200
+  lines each. The agent names no unit, path or option: anything but exactly `logs` or `logs errors` is refused. Tokens, keys and passwords of obvious shapes are blacked
+  out before a line leaves the server (a net, not a guarantee: a secret in an unusual shape would pass). The audit log (`/var/log/stonewave/audit.jsonl`) gets one line for
+  every call, answered or refused; when it cannot be written, no log lines are returned. **Today, in practice:** `setup` gives the agent user no right to read the journal (no `systemd-journal` or `adm` group), so with the current `setup` only the plain files in `/var/log/stonewave/` (today `audit.jsonl`) come back; the answer says so in one line (`journal_note`). The role is counted only when the certificate carries `sw.logs` **and** the server's own list (`/etc/stonewave/ssh/principals/stonewave-agent`, written by `setup`) still has it: an admin who removes it there cuts logs for every certificate. `SSH_USER_AUTH` is the path of a file; it is read with a size cap, without following links, and only if it belongs to the agent user or root. Logs of other services and the system journal are not readable by the agent.
 - `revoke` (as root) stops the daemon and the agent SSH, empties the trust list and locks the agent user, also without
   internet. It keeps the audit log. If a step cannot finish, it says so and exits with an error.
 - `agent connect` signs in with a device code (`purpose: "agent"`), then asks Wave once for the agent's key

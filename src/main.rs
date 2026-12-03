@@ -1,6 +1,7 @@
 //! `stonewave`: the Stonewave CLI, early build. `stonewave --help` says which commands are real and which are demos; `README.md` has the details.
 
 mod agent;
+mod agent_shell;
 mod b64;
 mod banner;
 mod connect;
@@ -9,7 +10,9 @@ mod doctor;
 mod flow;
 mod health;
 mod health_checks;
+mod logs;
 mod realsys;
+mod redact;
 mod relay;
 mod setup;
 mod setup_flow;
@@ -19,6 +22,7 @@ mod term;
 mod tunnel;
 mod ui;
 mod update;
+mod updates;
 
 use std::process::ExitCode;
 
@@ -38,6 +42,10 @@ enum Command {
     Setup,
     Daemon,
     AgentShell,
+    /// `stonewave server updates`: which updates wait (read only).
+    ServerUpdates,
+    /// `stonewave server logs`: the last log lines (read only).
+    ServerLogs,
     Help,
     Version,
 }
@@ -70,6 +78,12 @@ struct Args {
     trust_files: Vec<String>,
     /// `--device <name>`: revoke: only this admin device.
     device: Option<String>,
+    /// `server logs <unit>`: one service (checked strictly in `logs`).
+    unit: Option<String>,
+    /// `--since <time>`: server logs: how far back (30m, 1h, 2d; up to 7d).
+    since: Option<String>,
+    /// `--errors`: server logs: only errors.
+    errors: bool,
 }
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
@@ -85,6 +99,8 @@ Commands:
                  doctor --health: is this server healthy? (failed units, updates, disk, RAID, SMART, ports; read only, no model)
   agents         The coding agents on this computer (the menu opens on that page); `stonewave` alone on a terminal opens the start page with all areas
   server         Other names for the server commands: check (doctor), health (doctor --health), status, setup, revoke; same options, same exit codes
+                 server updates: which updates wait and whether a reboot is needed (read only; installs nothing, shows the command an admin would type)
+                 server logs [<service>] [--since 1h] [--errors]: the last log lines through journalctl (read only, no sudo; up to 7d and 200 lines)
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo)
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo)
@@ -100,7 +116,9 @@ Commands:
 
 Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
-  --json         doctor, status: print one JSON object instead of the screen (for agents and scripts)
+  --since <time> server logs: how far back: 30m, 1h or 2d, up to 7d (default 1h)
+  --errors       server logs: only errors
+  --json         doctor, status, server updates, server logs: print one JSON object instead of the screen (for agents and scripts)
   --account <url>  connect: address of the account (or STONEWAVE_ACCOUNT_URL); https only
   --demo         connect, status: play the made-up screens, talk to nobody
   --relay <url>  connect: address of the Wave relay (or STONEWAVE_RELAY_URL); https only
@@ -144,6 +162,9 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
         yes: false,
         trust_files: Vec::new(),
         device: None,
+        unit: None,
+        since: None,
+        errors: false,
     };
     let mut command_set = false;
     let mut it = raw.into_iter();
@@ -173,6 +194,8 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--yes" => args.yes = true,
             "--trust-file" => args.trust_files.push(value("--trust-file")?),
             "--device" => args.device = Some(value("--device")?),
+            "--since" => args.since = Some(value("--since")?),
+            "--errors" => args.errors = true,
             "--autoplay" => args.term.autoplay = true,
             "--live" => args.term.force_live = true,
             "--record" => args.term.record = Some(value("--record")?.into()),
@@ -204,9 +227,15 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     "setup" => Command::Setup,
                     "daemon" => Command::Daemon,
                     "agent-shell" => Command::AgentShell,
+                    // only reached through `stonewave server updates|logs` (see `expand_server`)
+                    "server-updates" => Command::ServerUpdates,
+                    "server-logs" => Command::ServerLogs,
                     other => return Err(format!("unknown command {other}")),
                 };
                 command_set = true;
+            }
+            unit if args.command == Command::ServerLogs && args.unit.is_none() => {
+                args.unit = Some(unit.to_owned());
             }
             extra => return Err(format!("unexpected argument {extra}")),
         }
@@ -214,10 +243,20 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if args.json
         && !matches!(
             args.command,
-            Command::Doctor | Command::Status | Command::Help | Command::Version
+            Command::Doctor
+                | Command::Status
+                | Command::ServerUpdates
+                | Command::ServerLogs
+                | Command::Help
+                | Command::Version
         )
     {
-        return Err("--json only works with doctor and status".into());
+        return Err("--json only works with doctor, status, server updates and server logs".into());
+    }
+    if (args.unit.is_some() || args.since.is_some() || args.errors)
+        && args.command != Command::ServerLogs
+    {
+        return Err("a service name, --since and --errors only work with server logs".into());
     }
     if args.health && args.command != Command::Doctor {
         return Err("--health only works with doctor".into());
@@ -257,7 +296,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(args)
 }
 
-/// `stonewave server check|health|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
+/// `stonewave server check|health|updates|logs|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
 /// the words are rewritten before parsing, so options, checks and exit codes are exactly those of the old commands.
 fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
     if raw.first().map(String::as_str) != Some("server") {
@@ -271,12 +310,72 @@ fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = match rest.first().map(String::as_str) {
         Some("check") => vec!["doctor".into()],
         Some("health") => vec!["doctor".into(), "--health".into()],
+        Some("updates") => vec!["server-updates".into()],
+        Some("logs") => vec!["server-logs".into()],
         Some(c @ ("status" | "setup" | "revoke")) => vec![c.to_owned()],
         Some("-h" | "--help" | "help") => return Ok(vec!["--help".into()]),
-        _ => return Err("server needs one of: check, health, status, setup, revoke".into()),
+        _ => {
+            return Err(
+                "server needs one of: check, health, updates, logs, status, setup, revoke".into(),
+            );
+        }
     };
     out.extend(rest[1..].iter().cloned());
     Ok(out)
+}
+
+/// `stonewave server logs [<service>] [--since 1h] [--errors] [--json]`. Exit code 0 also when the journal may not be read: that is one
+/// sentence, not a failure. 2 is a wrong command line.
+fn server_logs(args: &Args) -> ExitCode {
+    let since = match logs::Since::parse(args.since.as_deref().unwrap_or(logs::DEFAULT_SINCE)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "stonewave: {e}
+Try `stonewave --help`."
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let scope = match args.unit.as_deref().map(logs::valid_unit) {
+        None => logs::Scope::System,
+        Some(Ok(u)) => logs::Scope::Unit(u),
+        Some(Err(e)) => {
+            eprintln!(
+                "stonewave: {e}
+Try `stonewave --help`."
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let parts = logs::local(&doctor::SYSTEM, &scope, since, args.errors);
+    let name = match &scope {
+        logs::Scope::System => "Journal".to_owned(),
+        logs::Scope::Unit(u) => u.clone(),
+    };
+    if args.json {
+        let host = flow::Host::detect(None, None, None);
+        let now = daemon::now_secs();
+        let scope_name = match &scope {
+            logs::Scope::System => "system".to_owned(),
+            logs::Scope::Unit(u) => format!("unit:{u}"),
+        };
+        println!(
+            "{}",
+            logs::to_json(
+                &host.name,
+                now,
+                &scope_name,
+                since,
+                args.errors,
+                false,
+                &parts
+            )
+        );
+    } else {
+        print!("{}", logs::to_text(&name, since, args.errors, &parts));
+    }
+    ExitCode::SUCCESS
 }
 
 fn env_url(name: &str) -> Option<String> {
@@ -431,6 +530,18 @@ Try `stonewave --help`."
                 ExitCode::from(1)
             };
         }
+        Command::ServerUpdates => {
+            let host = flow::Host::detect(args.host, args.os, args.user);
+            let now = daemon::now_secs();
+            let (root, areas) = health_checks::collect(&doctor::SYSTEM, now);
+            if args.json {
+                println!("{}", updates::to_json(&host.name, root, now, &areas));
+            } else {
+                print!("{}", updates::to_text(&host.name, &areas));
+            }
+            return ExitCode::from(updates::exit_code(&areas));
+        }
+        Command::ServerLogs => return server_logs(&args),
         Command::Status if args.json => return status::print_json(),
         Command::Daemon => return daemon::run_daemon(),
         Command::AgentShell => return daemon::run_agent_shell(),
@@ -522,7 +633,12 @@ Try `stonewave --help`."
         ),
         Command::Banner => flow::banner_only(&mut term),
         Command::Doctor => flow::doctor(&mut term, &host),
-        Command::Help | Command::Version | Command::Daemon | Command::AgentShell => {
+        Command::Help
+        | Command::Version
+        | Command::Daemon
+        | Command::AgentShell
+        | Command::ServerUpdates
+        | Command::ServerLogs => {
             unreachable!("handled above")
         }
     };

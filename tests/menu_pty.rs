@@ -795,3 +795,52 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
     assert!(start.contains("Agenten") && start.contains("nicht angemeldet"));
     assert!(pages[1].contains("Prüfen") && pages[1].contains("braucht root"));
 }
+
+#[test]
+fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
+    if is_root() {
+        eprintln!("skipped: as root the menu shows only the server area");
+        return;
+    }
+    let (home, bin) = rig();
+    let mut t = Pty::spawn(menu(&home, &bin, None), 36, 100);
+    t.expect("Was möchtest du tun?");
+    t.send(DOWN);
+    t.send(ENTER); // Server
+    t.expect("Gesundheit");
+    let area = shown(&mut t);
+    for row in ["Updates", "Logs"] {
+        assert!(area.contains(row), "{row} in {area}");
+    }
+    // Updates: the third entry; the page is made from the real command (on a machine without apt it says "nicht geprüft")
+    t.send(DOWN);
+    t.send(DOWN);
+    t.expect("stonewave server updates");
+    t.send(ENTER);
+    t.expect("Updates dieses Servers");
+    t.expect("Neustart");
+    let updates = shown(&mut t);
+    assert!(!updates.contains("Fehler:"), "{updates}");
+    // Enter on a result goes back one step (no dead end)
+    t.send(ENTER);
+    t.expect("stonewave server updates");
+    // Logs: the next entry; with the right it lists errors, without it says one sentence
+    t.send(DOWN);
+    t.expect("stonewave server logs");
+    t.send(ENTER);
+    t.expect("Logs · Fehler");
+    let logs = shown(&mut t);
+    assert!(
+        logs.contains("nicht lesbar") || logs.contains("Journal") || logs.contains(":"),
+        "{logs}"
+    );
+    t.send(ESC);
+    t.expect("stonewave server logs");
+    t.send(ESC);
+    t.expect("Was möchtest du tun?");
+    t.send("q");
+    assert_eq!(t.finish(), Some(0));
+    if std::env::var_os("STONEWAVE_PRINT_SCREENS").is_some() {
+        eprintln!("=== updates page ===\n{updates}\n=== logs page ===\n{logs}");
+    }
+}

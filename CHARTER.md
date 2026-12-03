@@ -38,11 +38,12 @@ through a light visual menu instead of typed commands, *"it has to be easy"*.
 | Sign in and company | `login`, `logout`, `whoami [--json]`, `company show [--json]` | `src/agent/signin.rs`, `src/agent/vault.rs` (the keychain) |
 | Menu | `stonewave`, `--plain`, `banner` | `src/agent/tui/`, `src/banner.rs`, `src/ui.rs` |
 | Agents | `agent connect / status / rotate / disconnect / run`, `agent station …` | `src/agent/` |
-| Servers | `doctor`, `connect`, `setup`, `revoke`, `status`, `daemon`, `agent-shell` | `src/doctor.rs`, `src/setup*.rs`, `src/relay.rs`, `src/tunnel*`, `src/daemon.rs` |
+| Servers | `doctor`, `server updates`, `server logs`, `connect`, `setup`, `revoke`, `status`, `daemon`, `agent-shell` | `src/doctor.rs`, `src/setup*.rs`, `src/relay.rs`, `src/tunnel*`, `src/daemon.rs` |
 | Install and release | one-line installers, release bundle, `stonewave update` | `install/`, `scripts/`, `docs/install.md`, `docs/release.md` |
 
 One start page for all areas exists (`stonewave`), and signing in and the company page work (the token lives only in the keychain). Planned: the fleet (read only; its page says what is missing today),
-creating agents including hosted ones, server updates and logs.
+creating agents including hosted ones.
+`stonewave server updates` and `server logs` exist (read only; the agent reads the logs of our own service only).
 `stonewave update [--check] [--json]` exists (also under Werkzeug).
 
 ## Shields: what a PR must pass before it is merged
@@ -85,4 +86,4 @@ creating agents including hosted ones, server updates and logs.
 2. **Honest texts:** help and demos only claim what is real, `--plain` in German like the full-screen menu,
    `docs/json.md` for the `--json` rule.
 3. **One menu for everything:** one start page for all areas, with the server area complete.
-4. **Then:** sign in, company and fleet (read only); creating agents (own and hosted); server updates and logs.
+4. **Then:** sign in, company and fleet (read only); creating agents (own and hosted).

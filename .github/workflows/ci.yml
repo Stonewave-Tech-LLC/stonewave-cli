@@ -124,6 +124,45 @@ jobs:
           ./target/release/stonewave doctor --health --json > health.json || echo "doctor --health exit code: $?"
           python3 -m json.tool health.json
           python3 -c 'import json,sys; d=json.load(open("health.json")); s=d.get("schema"); print("schema:", s); sys.exit(0 if s == "stonewave.health/1" else 1)'
+      - name: server updates on a real Linux system (read only, installs nothing)
+        run: |
+          # Same findings as doctor --health, cut out as stonewave.updates/1; nothing is installed.
+          ./target/release/stonewave server updates --json > updates.json || echo "server updates exit code: $?"
+          python3 -m json.tool updates.json
+          python3 - <<'PY'
+          import json, sys
+          u = json.load(open("updates.json")); h = json.load(open("health.json"))
+          print("schema:", u.get("schema"), "· installs_nothing:", u.get("installs_nothing"))
+          want = [f for c in h["checks"] if c["id"] in ("updates", "reboot") for f in c["findings"]]
+          print("findings here:", [f["key"] for f in u["findings"]])
+          print("findings in doctor --health:", [f["key"] for f in want])
+          print("updates.data:", u["updates"]["data"])
+          print("reboot.data:", u["reboot"]["data"])
+          ok = u.get("schema") == "stonewave.updates/1" and u.get("installs_nothing") is True and u["findings"] == want
+          ok = ok and all(c["run_by_stonewave"] is False for c in u["commands"])
+          sys.exit(0 if ok else 1)
+          PY
+          ./target/release/stonewave server updates || true
+      - name: server logs as a normal user (read only, no sudo)
+        run: |
+          ./target/release/stonewave server logs --errors --since 1h --json > logs.json
+          python3 -m json.tool logs.json
+          python3 - <<'PY'
+          import json, sys
+          v = json.load(open("logs.json")); s = v["sources"][0]
+          print("schema:", v["schema"], "· readable:", s["readable"], "· lines:", s["line_count"], "· reason:", s["reason"])
+          ok = v["schema"] == "stonewave.logs/1" and (s["readable"] or (s["reason"] or "").endswith("."))
+          sys.exit(0 if ok else 1)
+          PY
+          echo "--- as text, as this user"
+          ./target/release/stonewave server logs --errors --since 1h
+          echo "--- one service"
+          ./target/release/stonewave server logs ssh.service --errors --since 6h
+          echo "--- as a user without the right (nobody): one sentence, exit 0"
+          cp target/release/stonewave /tmp/stonewave-nobody && chmod 755 /tmp/stonewave-nobody
+          sudo -u nobody /tmp/stonewave-nobody server logs --errors --since 1h; echo "exit code: $?"
+          echo "--- a bad name or time is a wrong command line (2), nothing runs"
+          for a in "a;b" "--since=9d" "x*"; do ./target/release/stonewave server logs "$a"; echo "exit code: $?"; done || true
 
   # Installer tests. Not run on macOS for now: the sh test is Linux-only (GNU script/sha256sum).
   installers:

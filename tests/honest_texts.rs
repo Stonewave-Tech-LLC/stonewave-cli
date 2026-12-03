@@ -274,6 +274,8 @@ fn the_help_says_what_is_real_and_what_is_a_demo() {
         ],
     );
     assert!(!text_of(&d).contains("stonewave log"));
+    // ... but it may show the real one now (the command exists: `check_all` and the help test above run it)
+    assert!(text_of(&d).contains("stonewave server logs"));
 }
 
 // ------------------------------------------------------------------ the plain menu's language

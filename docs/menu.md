@@ -22,7 +22,7 @@ The terminal is always given back: on `q` and Ctrl-C, on SIGTERM and SIGHUP (a c
 ## What it never does
 
 The menu **only starts commands that exist**: `stonewave agent connect`, `agent status`, `agent disconnect`, `agent station run|status|pause|resume`,
-and, in the server area, `doctor [--health] --json`, `status --json`, `setup [--dry-run]` and `revoke [--dry-run]`,
+and, in the server area, `doctor [--health] --json`, `server updates --json`, `server logs --errors --since 1h --json`, `status --json`, `setup [--dry-run]` and `revoke [--dry-run]`,
 as separate processes with separate arguments (never through a shell). It does not bypass what they check: the limits, the folder checks, the lock and
 the restrictions of the wake command are all in `station run`, and the preview is that command's own `--dry-run`.
 
@@ -60,12 +60,14 @@ the server area (the agent commands refuse root anyway).
 
 ## The server area
 
-Five entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
+Seven entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
 
 | Entry | Starts | Typed | Needs root |
 |---|---|---|---|
 | Prüfen | `doctor --json` | `stonewave server check` | no |
 | Gesundheit | `doctor --health --json` | `stonewave server health` | no (some checks say so with ○) |
+| Updates | `server updates --json` | `stonewave server updates` | no |
+| Logs | `server logs --errors --since 1h --json` | `stonewave server logs` | no (without the right to read the journal it says one sentence: "nicht lesbar", with the reason, and the typed `sudo` command) |
 | Zustand der Leitung | `status --json` | `stonewave server status` | no (without root it says it cannot read the state and names the sudo command) |
 | Einrichten … | `setup --dry-run`, then (after "Ja") `setup` | `stonewave server setup` | yes |
 | Zugang sperren … | `revoke --dry-run`, then (after two "Ja") `revoke` | `stonewave server revoke` | yes |
@@ -79,6 +81,10 @@ label on the left, what it found on the right, one sentence of verdict below.
 - **sudo:** a command that needs root is not started without root. The menu does not call sudo; it shows the exact typed command
   (`sudo stonewave server setup`) and that `sudo stonewave` opens the whole menu as root.
 - A result that is not the expected JSON is shown as the command printed it.
+- **Updates** shows what waits (security updates, other updates, the age of the package lists, a pending reboot) and, as rows marked ●, the command an
+  administrator would type. **The menu installs nothing and starts nothing that changes the server**; Enter or Esc on the page goes back. **Logs** shows the
+  errors of the last hour, newest first (↑↓ scroll); with nothing to show it says "Alles ruhig."; without the right to read the journal it says one sentence and
+  the typed command with sudo. Both pages end with the typed command, so the same thing can be done in a terminal.
 
 ## The agents page
 
