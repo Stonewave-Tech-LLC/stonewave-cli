@@ -44,6 +44,7 @@ fn snap() -> Snapshot {
         host: "box".into(),
         server: super::start::ServerState::NotSetUp,
         sign_in: crate::agent::signin::State::NoKeychain,
+        fleet: crate::agent::signin::FleetState::Unknown,
     }
 }
 
@@ -82,6 +83,10 @@ struct Fake {
     profiles: Vec<Profile>,
     /// What `login` leaves behind when it works: the sign-in that the next snapshot shows.
     login_makes: Option<crate::agent::signin::Info>,
+    /// What the next read of the fleet answers (nothing set: the server does not have it yet).
+    fleet_answer: Option<Result<crate::agent::signin::FleetView, crate::agent::signin::FleetErr>>,
+    /// The links the menu asked to open.
+    opened: Vec<String>,
 }
 
 impl World for Fake {
@@ -201,6 +206,19 @@ impl World for Fake {
             s.agents.retain(|a| a.name != agent);
         }
         Ok(())
+    }
+
+    fn fleet(&mut self) -> Result<crate::agent::signin::FleetView, crate::agent::signin::FleetErr> {
+        self.log.push("fleet".into());
+        self.fleet_answer
+            .clone()
+            .unwrap_or(Err(crate::agent::signin::FleetErr::Unavailable))
+    }
+
+    fn open_link(&mut self, url: &str) -> bool {
+        self.log.push(format!("open {url}"));
+        self.opened.push(url.to_owned());
+        true
     }
 }
 
@@ -2064,10 +2082,10 @@ fn the_agents_page_starts_on_add_agent_and_esc_leads_back() {
 }
 
 #[test]
-fn without_a_keychain_company_and_sign_in_say_so_and_the_fleet_says_what_is_missing() {
+fn without_a_keychain_company_and_sign_in_say_so_and_the_fleet_says_so_too() {
     for (i, words) in [
         (2, "keinen Schlüsselbund"),
-        (3, "Kommt als Nächstes"),
+        (3, "keinen Schlüsselbund"),
         (4, "keinen Schlüsselbund"),
     ] {
         let mut r = Rig::start(snap());
@@ -2794,7 +2812,7 @@ fn the_plain_start_page_shows_the_sign_in_state_like_the_full_screen() {
     let signed_in = render_start(&signed_in_snap(), None, Lang::De);
     assert!(signed_in.contains("angemeldet · Acme GmbH"), "{signed_in}");
     assert!(signed_in.contains("Ada Beispiel"), "{signed_in}");
-    assert!(signed_in.contains("kommt bald"), "{signed_in}");
+    assert!(signed_in.contains("stonewave fleet"), "{signed_in}");
     let en = render_start(&signed_in_snap(), None, Lang::En);
     assert!(en.contains("signed in · Acme GmbH"), "{en}");
     assert!(!en.contains("angemeldet"), "{en}");
@@ -2808,4 +2826,203 @@ fn the_plain_start_page_shows_the_sign_in_state_like_the_full_screen() {
     // what the full screen says on its status line is what the plain page says
     let r = Rig::start(signed_in_snap());
     assert!(r.screen().contains("angemeldet · Acme GmbH"));
+}
+
+// ------------------------------------------------------------------ the fleet page
+
+fn fleet_view() -> crate::agent::signin::FleetView {
+    use crate::agent::signin::{Approval, FleetAgent, FleetView};
+    let agent = |name: &str, kind: &str, state: &str, work: Option<(&str, &str)>| FleetAgent {
+        id: name.to_lowercase(),
+        name: name.into(),
+        kind: kind.into(),
+        state: state.into(),
+        last_active_at: None,
+        last_session_at: Some("2026-12-03T09:00:00Z".into()),
+        working_on: work.map(|(r, l)| (r.into(), l.into())),
+    };
+    FleetView {
+        agents: vec![
+            agent(
+                "Maxwell",
+                "wave",
+                "working",
+                Some(("Vertrieb", "Angebot für Acme")),
+            ),
+            agent("Bob", "own", "idle", None),
+            agent("Hal", "hosted", "never", None),
+        ],
+        open: 2,
+        approvals: vec![
+            Approval {
+                id: "p-1".into(),
+                title: "Server neu starten".into(),
+                url: "https://wave.test/approvals/p-1".into(),
+            },
+            Approval {
+                id: "p-2".into(),
+                title: "Mail an Kunden".into(),
+                url: "https://elsewhere.example/p-2".into(),
+            },
+        ],
+        wave: "https://wave.test".into(),
+    }
+}
+
+/// The start page of a signed-in person whose fleet read gives `answer`; the cursor is on Flotte.
+fn fleet_rig(
+    answer: Result<crate::agent::signin::FleetView, crate::agent::signin::FleetErr>,
+) -> Rig {
+    let mut r = Rig::start(signed_in_snap());
+    r.world.fleet_answer = Some(answer);
+    r
+}
+
+#[test]
+fn the_start_page_says_how_the_fleet_is_in_one_line() {
+    use crate::agent::signin::{FleetErr, FleetState};
+    let mut r = fleet_rig(Ok(fleet_view()));
+    // right after opening: the fleet is read once
+    assert!(r.app.first_effects() == vec![Effect::FetchFleet]);
+    assert!(r.screen().contains("stonewave fleet"), "{}", r.screen());
+    let fx = r.app.first_effects();
+    run_effects(
+        &mut r.app,
+        &mut r.world,
+        &mut r.term,
+        ColorMode::None,
+        std::time::Instant::now(),
+        fx,
+    );
+    let s = r.screen();
+    assert!(s.contains("3 Agenten · 1 aktiv · 2 Freigaben offen"), "{s}");
+    // the server lacks the routes
+    let mut r = fleet_rig(Err(FleetErr::Unavailable));
+    let fx = r.app.first_effects();
+    run_effects(
+        &mut r.app,
+        &mut r.world,
+        &mut r.term,
+        ColorMode::None,
+        std::time::Instant::now(),
+        fx,
+    );
+    assert!(
+        r.screen().contains("noch nicht verfügbar"),
+        "{}",
+        r.screen()
+    );
+    assert_eq!(r.app.snap.fleet, FleetState::Unavailable);
+    // not signed in: no read at all
+    let r = Rig::start(signed_out_snap());
+    assert!(r.app.first_effects().is_empty() && !r.app.wants_fleet());
+    assert!(r.screen().contains("nicht angemeldet"));
+}
+
+#[test]
+fn the_fleet_page_lists_agents_and_approvals_and_enter_shows_the_link_and_opens_waves_own() {
+    let mut r = fleet_rig(Ok(fleet_view()));
+    open_area(&mut r, 3);
+    assert_eq!(r.calls(), ["fleet"]);
+    assert!(matches!(r.app.top(), Screen::Fleet { .. }));
+    let s = r.screen();
+    for want in [
+        "Maxwell (von Wave) · arbeitet",
+        "arbeitet gerade an „Angebot für Acme“ in Vertrieb",
+        "Bob (eigener) · ruht",
+        "Hal (gehostet) · noch nie aktiv",
+        "› Server neu starten",
+        "Mail an Kunden",
+        "Freigaben entscheidest du in Wave",
+        "Enter Link zeigen",
+    ] {
+        assert!(s.contains(want), "{want}: {s}");
+    }
+    // Enter: the link is shown, and Wave's own link is opened
+    r.press(E);
+    let s = r.screen();
+    assert!(s.contains("https://wave.test/approvals/p-1"), "{s}");
+    assert_eq!(r.world.opened, ["https://wave.test/approvals/p-1"]);
+    // a link that is not Wave's is shown, never opened
+    r.press(Key::Down).press(E);
+    assert!(r.screen().contains("https://elsewhere.example/p-2"));
+    assert_eq!(r.world.opened.len(), 1);
+    // nothing but reading happened: no command, no sign-in, no change
+    assert!(
+        r.calls()
+            .iter()
+            .all(|c| c == "fleet" || c.starts_with("open ")),
+        "{:?}",
+        r.calls()
+    );
+    // one step back at a time
+    r.press(Key::Esc);
+    assert!(is_start(&r));
+}
+
+#[test]
+fn the_fleet_page_is_read_again_by_the_tick_and_keeps_the_cursor_in_range() {
+    let mut r = fleet_rig(Ok(fleet_view()));
+    open_area(&mut r, 3);
+    r.press(Key::Down);
+    assert!(r.app.wants_fleet());
+    // the next read has only one approval: the cursor stays on a row that exists
+    let mut v = fleet_view();
+    v.approvals.truncate(1);
+    v.open = 1;
+    r.world.fleet_answer = Some(Ok(v));
+    run_effects(
+        &mut r.app,
+        &mut r.world,
+        &mut r.term,
+        ColorMode::None,
+        std::time::Instant::now(),
+        vec![Effect::FetchFleet],
+    );
+    match r.app.top() {
+        Screen::Fleet { cursor, .. } => assert_eq!(*cursor, 0),
+        other => panic!("{other:?}"),
+    }
+    assert!(!r.screen().contains("Mail an Kunden"));
+}
+
+#[test]
+fn the_fleet_page_on_a_server_without_the_routes_is_one_sentence_and_nothing_to_press() {
+    use crate::agent::signin::FleetErr;
+    let mut r = fleet_rig(Err(FleetErr::Unavailable));
+    open_area(&mut r, 3);
+    let s = r.screen();
+    assert!(
+        s.contains("Die Flotte ist auf diesem Wave-Server noch nicht verfügbar."),
+        "{s}"
+    );
+    assert!(
+        !s.contains('›') && !s.contains("404") && !s.contains("wrong_"),
+        "{s}"
+    );
+    r.press(E);
+    assert!(matches!(r.app.top(), Screen::Fleet { .. }));
+    r.press(Key::Esc);
+    assert!(is_start(&r));
+    // any other failure is its own sentence
+    let mut r = fleet_rig(Err(FleetErr::Other(
+        "Wave ist gerade nicht erreichbar.".into(),
+    )));
+    open_area(&mut r, 3);
+    assert!(r.screen().contains("Wave ist gerade nicht erreichbar."));
+    assert!(
+        r.screen().contains("gerade nicht lesbar") || matches!(r.app.top(), Screen::Fleet { .. })
+    );
+}
+
+#[test]
+fn the_fleet_page_without_a_sign_in_offers_the_sign_in_and_reads_nothing() {
+    let mut r = Rig::start(signed_out_snap());
+    r.press(Key::Up);
+    r.press(E);
+    let s = r.screen();
+    assert!(s.contains("Dafür musst du dich einmal anmelden"), "{s}");
+    assert!(r.calls().is_empty());
+    r.press(E);
+    assert_eq!(r.calls(), ["interactive login"]);
 }

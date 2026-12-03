@@ -1,7 +1,7 @@
 # The menu
 
 `stonewave` on a terminal opens a full-screen menu: one start page with six areas. It is the one place to connect a coding agent to Wave and to set up
-its station, to check and set up a server, and (soon) to see the company and its fleet. The text on the screens is German; this page and the code are English.
+its station, to check and set up a server, and to see the company and its fleet. The text on the screens is German; this page and the code are English.
 
 ```
 stonewave                       # the full-screen menu on the start page (a terminal is needed)
@@ -46,14 +46,14 @@ says "nicht angemeldet".
 | **Agenten** | `2 verbunden · Station läuft` | the agents page below |
 | **Server** | `dieser Rechner · nicht eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
 | **Firma** | `<Firma>` when signed in, else `nicht angemeldet` | signed in: runs `stonewave company show` and shows name, members, modules and units; not signed in: one sentence and Enter signs in |
-| **Flotte** | `kommt bald` (signed in) or `nicht angemeldet` | one sentence: it comes next; nothing to press |
+| **Flotte** | `6 Agenten · 2 aktiv · 1 Freigabe offen` (signed in; `stonewave fleet` until it was read, `noch nicht verfügbar` when the Wave server lacks the routes) or `nicht angemeldet` | signed in: the agents (name, kind, how they are as Wave says it, what they work on, last session) and the open approvals below them; the page is read again every few seconds. Up and Down choose an approval, **Enter shows its link** (and opens it in the browser when it is Wave's own); approvals are decided in Wave, never here. Not signed in: one sentence and Enter signs in. A server without the routes: one sentence, nothing to press. Nothing on this page changes anything (only `GET`) |
 | **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |
 | **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and **Nach Updates suchen**: it runs `stonewave update --check` and shows the answer; when there is a newer release it asks *Jetzt aktualisieren?* (*Nein* is the default) and only then starts `stonewave update` with the terminal handed over, so its checks and refusals are seen as they are |
 
 When nobody is signed in (and this computer has a keychain, and the menu does not run as root) the cursor of the start page already waits on **Anmelden**: signing in is
 one key, Enter. The menu steps aside while `stonewave login` has the terminal (the browser opens, the code and the four words stay on the screen) and comes
-straight back when it worked. On a computer without a keychain the Anmelden and Firma pages say so in one sentence and offer nothing; `stonewave whoami`
-and `stonewave company show` then sign in for that one call.
+straight back when it worked. On a computer without a keychain the Anmelden, Firma and Flotte pages say so in one sentence and offer nothing; `stonewave whoami`,
+`stonewave company show` and `stonewave fleet` then sign in for that one call.
 
 Esc on any of these pages is one step back to the start page; `q` on the start page (or "Beenden") ends the menu. **As root** the start page shows only
 the server area (the agent commands refuse root anyway).

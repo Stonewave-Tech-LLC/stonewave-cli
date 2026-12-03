@@ -237,7 +237,7 @@ stonewave agent station run --agent <name>             # wake the agent when a p
 
 The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
 summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, updates, logs, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
-**Flotte** (says in one sentence that it comes next), **Anmelden** (Enter signs you in), and **Werkzeug** (version, where the program lives, help, looking for updates).
+**Flotte** (the agents of the company, how they are, and the open approvals; read only), **Anmelden** (Enter signs you in), and **Werkzeug** (version, where the program lives, help, looking for updates).
 Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
 `--plain`, with `TERM=dumb` or on a terminal smaller than 50x16, the plain menu is used, in which a script cannot trip over a question. It speaks German like the menu; `stonewave --plain --lang en` gives English.
@@ -247,12 +247,13 @@ The **station** keeps one long session per room for the agent and continues it o
 has no shell and no web, one MCP server (Wave), its own working folder and limits for time, turns, cost and count. Slice 1 supports Claude Code.
 Everything about it, including what was and was not tested: [docs/station.md](docs/station.md).
 
-## login, whoami, company: sign in once and see your company
+## login, whoami, company, fleet: sign in once and see your company and its fleet
 
 ```bash
 stonewave login                        # the browser opens, the four words stay on the screen, you confirm there
 stonewave whoami [--json]              # who you are, which company, until when  (stonewave.whoami/1)
 stonewave company show [--json]        # name, members, modules and units of the company  (stonewave.company/1)
+stonewave fleet [--json]               # the agents you may see and the open approvals, read only  (stonewave.fleet/1)
 stonewave logout                       # delete the sign-in here and end it in the account
 ```
 
@@ -265,6 +266,8 @@ Manager, macOS Keychain, the Secret Service on Linux; see [SECURITY.md](SECURITY
 Where there is no keychain nothing is kept: `login` says so, and `whoami` and `company show` sign you in for that one call (on a terminal).
 `STONEWAVE_KEYCHAIN=off` does the same on purpose. What Wave refuses (not signed in any more, not a member) is one German sentence on stderr and exit code 1,
 never a code. `--account <url>` and `--wave <url>` (or `STONEWAVE_ACCOUNT_URL`, `STONEWAVE_WAVE_URL`) point to another account or Wave.
+
+`fleet` reads two routes of Wave, both with `GET` only: the agents (name, kind `wave`, `own` or `hosted`, the presence Wave computed, the last session, what it works on right now) and the open approvals (how many, their titles and the link into Wave). The CLI shows the presence as Wave delivers it. **Approvals are never decided here**: the link leads into Wave, where the card is. In the menu the page **Flotte** shows the same and reads it again every few seconds; Enter on an approval shows its link and opens it in the browser when it is Wave's own. A Wave server that does not have these routes yet answers with one sentence (`Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.`), never a code. There is no emergency stop in the CLI yet.
 
 ## agent: connect a coding agent to Wave
 
@@ -422,7 +425,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/style.rs`, `src/ui.rs`, `src/banner.rs` | colours, building blocks, banner and wave animation |
 | `src/connect.rs` | the real device code sign-in: account address, curl transport, protocol, wait loop |
 | `src/agent/` | `stonewave agent ...`: Wave API calls, the key and its files, engine entries, Codex block, wake service, commands |
-| `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`: the sign-in, Wave's read routes, and the keychain the token lives in |
+| `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`, `fleet`: the sign-in, Wave's read routes, and the keychain the token lives in |
 | `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
 | `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |

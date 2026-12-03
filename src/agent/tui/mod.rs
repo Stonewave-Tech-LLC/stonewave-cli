@@ -63,6 +63,10 @@ pub trait World {
     fn service_control(&mut self, agent: &str, what: &str) -> Result<(), String>;
     fn remove_service(&mut self, agent: &str) -> Result<(), String>;
     fn forget(&mut self, agent: &str) -> Result<(), String>;
+    /// Reads the fleet from Wave (read only: two GETs).
+    fn fleet(&mut self) -> Result<super::signin::FleetView, super::signin::FleetErr>;
+    /// Opens a link in the browser; false when that was not possible (the link is on the screen anyway).
+    fn open_link(&mut self, url: &str) -> bool;
 }
 
 /// The terminal. Tests replace it with a script of keys.
@@ -127,6 +131,11 @@ fn run_effects(
                 Event::Done(world.remove_service(&agent).map(|()| Vec::new()))
             }
             Effect::Forget { agent } => Event::Done(world.forget(&agent).map(|()| Vec::new())),
+            Effect::FetchFleet => Event::Fleet(world.fleet()),
+            Effect::OpenLink { url } => {
+                world.open_link(&url);
+                continue;
+            }
         };
         queue.extend(app.on_event(ev));
     }
@@ -148,6 +157,7 @@ pub fn run_loop(
 ) {
     let started = Instant::now();
     let mut intro = animate.then_some(started);
+    let mut first = true;
     while !app.quit {
         app.crest = intro.map(|t0| {
             let t = (t0.elapsed().as_secs_f32() / INTRO.as_secs_f32()).min(1.0);
@@ -159,6 +169,15 @@ pub fn run_loop(
             app.crest = None;
         }
         draw(app, con, mode, started);
+        // right after the first picture: how the fleet is, for the start page
+        if first {
+            first = false;
+            let fx = app.first_effects();
+            if !fx.is_empty() {
+                run_effects(app, world, con, mode, started, fx);
+                continue;
+            }
+        }
         let wait = if intro.is_some() || app.busy.is_some() {
             FRAME
         } else {
@@ -172,8 +191,15 @@ pub fn run_loop(
                 run_effects(app, world, con, mode, started, fx);
             }
             // nothing was pressed for a while: a station may have started or stopped meanwhile, so the lists are read again
-            None if intro.is_none() && app.busy.is_none() && app.shows_agents() => {
-                run_effects(app, world, con, mode, started, vec![Effect::Refresh]);
+            None if intro.is_none()
+                && app.busy.is_none()
+                && (app.shows_agents() || app.wants_fleet()) =>
+            {
+                let mut fx = vec![Effect::Refresh];
+                if app.wants_fleet() {
+                    fx.push(Effect::FetchFleet);
+                }
+                run_effects(app, world, con, mode, started, fx);
             }
             Some(None) | None => {}
         }
@@ -561,6 +587,14 @@ impl World for Real {
         Profile::remove(&self.dirs, agent);
         Ok(())
     }
+
+    fn fleet(&mut self) -> Result<super::signin::FleetView, super::signin::FleetErr> {
+        super::signin::read_fleet(&self.dirs)
+    }
+
+    fn open_link(&mut self, url: &str) -> bool {
+        super::signin::open_in_browser(&self.dirs, url)
+    }
 }
 
 /// The coding agents that are installed here, with their versions.
@@ -651,6 +685,7 @@ pub fn snapshot(
             crate::status::Access::Denied => start::ServerState::Unreadable,
         },
         sign_in: sign_in_state(),
+        fleet: super::signin::FleetState::Unknown,
     }
 }
 

@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
+use super::fleet::FleetAgent;
 use super::*;
 use crate::agent::dirs::{Dirs, Os};
 use crate::agent::exec::fake::Fake;
@@ -47,6 +48,8 @@ struct World {
     no_cli_routes: bool,
     /// An older Wave server that knows the routes' paths but not the CLI's role: `403 wrong_role`.
     wrong_role: bool,
+    /// Only the fleet routes are missing (404); `me` and `company` exist.
+    no_fleet: bool,
     /// The account refuses the renewal.
     refuse_refresh: bool,
     /// The account does not answer.
@@ -265,6 +268,30 @@ impl World {
                     "token": {"expires_at": "2099-01-01T00:00:00Z"}
                 }),
             ),
+            "/v1/cli/agents" | "/v1/cli/approvals" if self.no_fleet => {
+                reply(404, json!({"error": "not_found"}))
+            }
+            "/v1/cli/agents" => reply(
+                200,
+                json!({"items": [
+                    {"id": "a-1", "name": "Maxwell", "kind": "wave",
+                     "presence": {"state": "working", "last_active_at": "2026-12-03T10:00:00Z"},
+                     "last_session_at": "2026-12-03T09:00:00Z",
+                     "working_on": {"room_name": "Vertrieb", "label": "Angebot für Acme"}},
+                    {"id": "a-2", "name": "Bob", "kind": "own",
+                     "presence": {"state": "idle", "last_active_at": "2026-12-01T10:00:00Z"},
+                     "last_session_at": null, "working_on": null},
+                    {"id": "a-3", "name": "Hal", "kind": "hosted",
+                     "presence": {"state": "never", "last_active_at": null},
+                     "last_session_at": null, "working_on": null}
+                ]}),
+            ),
+            "/v1/cli/approvals" => reply(
+                200,
+                json!({"open": 2, "items": [
+                    {"id": "p-1", "title": "Server neu starten", "url": "https://wave.test/approvals/p-1"}
+                ]}),
+            ),
             "/v1/cli/company" => reply(
                 200,
                 json!({
@@ -344,6 +371,31 @@ impl Rig {
             }
             .whoami(None)
         })
+    }
+
+    fn fleet(&self) -> Result<FleetView, FleetErr> {
+        self.with(|ctx| {
+            Reader {
+                ctx,
+                vault: &self.vault,
+                opts: &self.opts(),
+            }
+            .fleet(None)
+        })
+    }
+
+    /// A rig that is signed in without the sign-in dance (the routes under test refuse in their own ways).
+    fn signed_in(world: World) -> Rig {
+        let ok = Rig::new(World::new());
+        ok.login(&mut TestUi::new(&[]));
+        let rig = Rig::new(world);
+        for (k, v) in [
+            (INFO, ok.vault.get(INFO).unwrap().unwrap()),
+            (ACCESS, TOKEN.to_owned()),
+        ] {
+            rig.vault.set(k, &v).unwrap();
+        }
+        rig
     }
 
     fn company(&self) -> Result<CompanyView, String> {
@@ -1207,4 +1259,141 @@ fn an_older_wave_server_says_not_yet_available() {
         );
         assert!(rig.vault.names().is_empty(), "{what}");
     }
+}
+
+// ------------------------------------------------------------------ the fleet
+
+#[test]
+fn fleet_shows_agents_presence_as_wave_delivered_and_the_open_approvals() {
+    let rig = Rig::signed_in(World::new());
+    let f = rig.fleet().unwrap();
+    assert_eq!(f.summary(true), "3 Agenten · 1 aktiv · 2 Freigaben offen");
+    assert_eq!(f.summary(false), "3 agents · 1 active · 2 approvals open");
+    let j: Value = serde_json::from_str(&fleet_json(&f)).unwrap();
+    assert_eq!(j["schema"], "stonewave.fleet/1");
+    assert_eq!(j["agents"][0]["name"], "Maxwell");
+    assert_eq!(j["agents"][0]["kind"], "wave");
+    assert_eq!(j["agents"][0]["presence"]["state"], "working");
+    assert_eq!(j["agents"][0]["working_on"]["label"], "Angebot für Acme");
+    assert_eq!(j["agents"][1]["presence"]["state"], "idle");
+    assert!(j["agents"][1]["working_on"].is_null());
+    assert!(j["agents"][2]["presence"]["last_active_at"].is_null());
+    assert_eq!(j["approvals"]["open"], 2);
+    assert_eq!(j["approvals"]["items"][0]["title"], "Server neu starten");
+    assert_eq!(
+        j["approvals"]["items"][0]["url"],
+        "https://wave.test/approvals/p-1"
+    );
+    let t = fleet_text(&f);
+    for want in [
+        "Maxwell (von Wave) · arbeitet · arbeitet gerade an „Angebot für Acme“ in Vertrieb",
+        "Bob (eigener) · ruht",
+        "Hal (gehostet) · noch nie aktiv",
+        "Server neu starten",
+        "entschieden wird in Wave",
+    ] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    assert_no_secret("fleet text", &t);
+    assert_no_secret("fleet json", &fleet_json(&f));
+}
+
+#[test]
+fn fleet_sends_only_get_requests() {
+    let rig = Rig::signed_in(World::new());
+    rig.fleet().unwrap();
+    let log = rig.world.log.borrow();
+    let wave: Vec<_> = log
+        .iter()
+        .filter(|(_, u, _, _)| u.starts_with("https://wave.test"))
+        .collect();
+    assert_eq!(wave.len(), 2, "agents and approvals, nothing else");
+    for (m, u, _, _) in wave {
+        assert_eq!(m, "GET", "{u}");
+    }
+}
+
+#[test]
+fn a_server_without_the_fleet_routes_says_so_in_one_sentence_each_way_it_can_refuse() {
+    let mut refusals: Vec<(&str, World)> = Vec::new();
+    let mut w = World::new();
+    w.no_fleet = true;
+    refusals.push(("404", w));
+    let mut w = World::new();
+    w.wrong_channel = true;
+    refusals.push(("401 wrong_channel", w));
+    let mut w = World::new();
+    w.wrong_role = true;
+    refusals.push(("403 wrong_role", w));
+    for (what, w) in refusals {
+        let rig = Rig::signed_in(w);
+        let e = rig.fleet().unwrap_err();
+        assert_eq!(e, FleetErr::Unavailable, "{what}");
+        let s = e.sentence();
+        assert_eq!(
+            s,
+            "Die Flotte ist auf diesem Wave-Server noch nicht verfügbar."
+        );
+        for code in [
+            "404",
+            "401",
+            "403",
+            "wrong_channel",
+            "wrong_role",
+            "not_found",
+        ] {
+            assert!(!s.contains(code), "{what}: {s}");
+        }
+    }
+}
+
+#[test]
+fn other_refusals_stay_their_own_sentence_and_nothing_is_asked_without_a_sign_in() {
+    let mut w = World::new();
+    w.not_a_member = true;
+    let e = Rig::signed_in(w).fleet().unwrap_err();
+    assert!(
+        matches!(&e, FleetErr::Other(s) if s.contains("kein Mitglied")),
+        "{e:?}"
+    );
+    let rig = Rig::new(World::new());
+    let e = rig.fleet().unwrap_err();
+    assert_eq!(
+        e,
+        FleetErr::Other("Du bist nicht angemeldet. `stonewave login` meldet dich an.".into())
+    );
+    assert!(rig.world.requests().is_empty());
+}
+
+#[test]
+fn an_unknown_presence_or_kind_is_shown_without_a_code_and_a_foreign_link_is_not_opened() {
+    let a = FleetAgent {
+        id: "x".into(),
+        name: "Neu".into(),
+        kind: "robot".into(),
+        state: "sleeping".into(),
+        last_active_at: None,
+        last_session_at: None,
+        working_on: None,
+    };
+    let l = agent_line(&a);
+    assert!(!l.contains("robot") && !l.contains("sleeping"), "{l}");
+    let f = FleetView {
+        agents: vec![],
+        open: 0,
+        approvals: vec![],
+        wave: "https://wave.test".into(),
+    };
+    assert!(f.link_is_waves("https://wave.test/approvals/1"));
+    assert!(!f.link_is_waves("https://wave.test.evil.example/a"));
+    assert!(!f.link_is_waves("https://evil.example/https://wave.test/a"));
+    assert_eq!(f.summary(true), "keine Agenten · keine Freigabe offen");
+}
+
+#[test]
+fn the_fleet_command_line_words() {
+    assert!(parse(&["fleet".into()]).is_ok());
+    assert!(parse(&["fleet".into(), "--json".into()]).unwrap().json);
+    assert!(parse(&["fleet".into(), "stop".into()]).is_err());
+    assert!(parse(&["login".into(), "--json".into()]).is_err());
 }

@@ -6,7 +6,7 @@
 
 use super::model::Snapshot;
 use crate::agent::menu::Lang;
-use crate::agent::signin::State;
+use crate::agent::signin::{FleetState, State};
 use crate::agent::words as w;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +109,7 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
             _ => signed_out(s, de),
         },
         Area::Fleet => match &s.sign_in {
-            State::SignedIn(_) => if de { "kommt bald" } else { "coming soon" }.to_owned(),
+            State::SignedIn(_) => fleet_summary(&s.fleet, de),
             _ => signed_out(s, de),
         },
         Area::SignIn => match &s.sign_in {
@@ -117,6 +117,19 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
             _ => signed_out(s, de),
         },
         Area::Tool => format!("Version {}", crate::VERSION),
+    }
+}
+
+/// The fleet's line: how many agents, how many active, how many approvals open; or why there is none.
+fn fleet_summary(f: &FleetState, de: bool) -> String {
+    match (f, de) {
+        (FleetState::Loaded(v), _) => v.summary(de),
+        // not read yet (the plain page never reads): the typed command is the way
+        (FleetState::Unknown, _) => "stonewave fleet".to_owned(),
+        (FleetState::Unavailable, true) => w::FLEET_NOT_YET_SHORT.to_owned(),
+        (FleetState::Unavailable, false) => "not available yet".to_owned(),
+        (FleetState::Failed(_), true) => "gerade nicht lesbar".to_owned(),
+        (FleetState::Failed(_), false) => "cannot be read right now".to_owned(),
     }
 }
 

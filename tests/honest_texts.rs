@@ -226,7 +226,7 @@ fn the_help_says_what_is_real_and_what_is_a_demo() {
     assert!(!t.contains("the rest is a demo"), "{t}");
     for real in [
         "doctor", "connect", "setup", "revoke", "status", "daemon", "agent", "agents", "login",
-        "logout", "whoami", "company",
+        "logout", "whoami", "company", "fleet",
     ] {
         assert!(
             t.lines().any(|l| l.starts_with("Real") && l.contains(real)),

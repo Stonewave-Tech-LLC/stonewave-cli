@@ -18,7 +18,7 @@ use super::report::{Mark, Report};
 use super::service::{self, ServiceState};
 use super::start::{self, Area};
 use crate::agent::menu::Lang;
-use crate::agent::signin::State;
+use crate::agent::signin::{FleetState, State, agent_line};
 
 /// Below this the menu does not draw (it says so instead).
 pub const MIN_WIDTH: usize = 50;
@@ -353,6 +353,7 @@ fn screen_body(app: &App, p: &P, rows: usize) -> (Vec<String>, &'static str) {
         Screen::Server { cursor } => server_screen(app, p, *cursor),
         Screen::Info(area) => info_screen(app, p, *area),
         Screen::Account { cursor } => account_screen(app, p, *cursor),
+        Screen::Fleet { cursor, link } => fleet_screen(app, p, *cursor, link.as_deref(), rows),
         Screen::Tool { cursor } => tool_screen(app, p, *cursor),
         Screen::Report(r) => report_screen(p, r, rows),
         Screen::Main { cursor } => main_screen(app, p, *cursor, rows),
@@ -608,14 +609,75 @@ fn info_screen(app: &App, p: &P, area: Area) -> (Vec<String>, &'static str) {
             o.extend(p.paragraph(words::SIGN_IN_PROMPT));
             hint = "Enter anmelden · Esc zurück";
         }
-        Area::Fleet => {
-            o.extend(p.paragraph(words::FLEET_SOON));
+        Area::Fleet if keychain => {
+            o.extend(p.paragraph(words::FLEET_SIGN_IN));
             o.push(String::new());
-            o.extend(p.paragraph(words::FLEET_MISSING));
+            o.extend(p.paragraph(words::SIGN_IN_PROMPT));
+            hint = "Enter anmelden · Esc zurück";
         }
         _ => o.extend(p.paragraph(words::NO_KEYCHAIN)),
     }
     (o, hint)
+}
+
+fn fleet_screen(
+    app: &App,
+    p: &P,
+    cursor: usize,
+    link: Option<&str>,
+    rows: usize,
+) -> (Vec<String>, &'static str) {
+    let mut o = vec![p.heading(words::AREA_FLEET), String::new()];
+    match &app.snap.fleet {
+        FleetState::Unknown => o.extend(p.paragraph(words::FLEET_LOADING)),
+        FleetState::Unavailable => o.extend(p.paragraph(words::FLEET_NOT_YET)),
+        FleetState::Failed(s) => o.extend(p.paragraph(s)),
+        FleetState::Loaded(f) => {
+            o.push(p.grey(&f.summary(true)));
+            o.push(String::new());
+            // the agents first, as many as fit; the approvals below stay in view
+            let approvals = f.approvals.len().min(6);
+            let room = rows.saturating_sub(o.len() + approvals + 9).max(3);
+            if f.agents.is_empty() {
+                o.push(p.grey("Noch keine Agenten."));
+            }
+            for a in f.agents.iter().take(room) {
+                o.push(p.plain(&clip(&agent_line(a), p.w)));
+            }
+            if f.agents.len() > room {
+                o.push(p.grey(&format!("… und {} weitere", f.agents.len() - room)));
+            }
+            if f.open > 0 || !f.approvals.is_empty() {
+                o.push(String::new());
+                o.push(p.grey("Offene Freigaben"));
+                for i in window(f.approvals.len(), cursor, approvals.max(1)) {
+                    o.push(p.row(i == cursor, &f.approvals[i].title));
+                }
+                if f.open as usize > f.approvals.len() {
+                    o.push(p.grey(&format!(
+                        "… {} weitere stehen in Wave",
+                        f.open as usize - f.approvals.len()
+                    )));
+                }
+                o.push(String::new());
+                if let Some(l) = link {
+                    o.extend(p.note("Diesen Link öffnest du in Wave:"));
+                    o.push(p.plain(&clip(l, p.w)));
+                } else {
+                    o.extend(p.note(words::FLEET_APPROVALS_IN_WAVE));
+                }
+            }
+        }
+    }
+    let can_pick = matches!(&app.snap.fleet, FleetState::Loaded(f) if !f.approvals.is_empty());
+    (
+        o,
+        if can_pick {
+            "↑↓ wählen · Enter Link zeigen · Esc zurück"
+        } else {
+            "Esc zurück"
+        },
+    )
 }
 
 fn account_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
