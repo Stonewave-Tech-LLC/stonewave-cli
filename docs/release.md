@@ -55,7 +55,7 @@ runs the builds it can run here to see that they say what the manifest says.
   to Windows as extra material for building the chain, so it works on a machine that is offline and has never seen the authority (they are only candidates: every
   link must still be signed by the one above, up to a root in the machine's own store).
 - **macOS:** the team id: `codesign -dv --verbose=4 stonewave | grep TeamIdentifier`. Ours is **`TV5R62BGRZ`** ("Developer ID Application: Stonewave Tech LLC",
-  hardened runtime, timestamped, notarized): `STONEWAVE_MAC_TEAM_ID=TV5R62BGRZ`. Like the Windows pin it goes in when the bundle is made, not into the repository.
+  hardened runtime, timestamped, notarized): `STONEWAVE_MAC_TEAM_ID=TV5R62BGRZ`. Like the Windows pin it is written into the installers when the bundle is made; `stonewave update` has the same public values as defaults in `src/update.rs`, replaceable at build time with `STONEWAVE_MAC_TEAM_ID` and `STONEWAVE_WIN_CA_THUMBPRINTS`.
 
 **Known pin values (0.2.0 and the Azure signing in use):** `STONEWAVE_MAC_TEAM_ID=TV5R62BGRZ`, `STONEWAVE_WIN_CA_THUMBPRINTS=8E750F459DAF9A79D6370DB747AD2226866AD818`.
 
@@ -66,6 +66,8 @@ runs the installer's own functions on the file and prints what Windows says (mus
 timestamp keeps it valid), the exact subject and whether it equals the one in the template, the certificate's validity, the chain with the position of each
 certificate and whether the installer would accept the pin (`RESULT: ok`) or refuse. Run it on the file that goes into the bundle **and** on a program freshly
 signed with the current Azure account, and compare the subject string and the authority's thumbprint with the values above.
+
+Run the program's own update against the same folder, with a copy of an older build (never the installed one): `STONEWAVE_UPDATE_TEST_DIR=out ./stonewave update --check`, then `update` (it must say **aktuell**, or replace the copy after the same checks). `stonewave update` has the pins built in, from the public values listed above (the authority's thumbprint, the team id); `STONEWAVE_WIN_CA_THUMBPRINTS` and `STONEWAVE_MAC_TEAM_ID` at build time replace them when the authority or the team changes, and the installer template is the one source of the Windows check (the program embeds its functions).
 
 Run the installers' own check against the folder on each system the release is for. It does everything the installer does except installing:
 
@@ -108,7 +110,7 @@ scripts/test-user-install.sh [path-to-a-linux-build-made-with-STONEWAVE_COMMIT=c
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-user-install.ps1             # Windows PowerShell 5.1: ps1 installer
 ```
 
-Test-only settings, never for a release: `STONEWAVE_BUNDLE_TEST=1` allows `STONEWAVE_BUNDLE_COMMIT` and `STONEWAVE_ALLOW_DIRTY` in `release-bundle.sh`
+Test-only settings, never for a release: `STONEWAVE_UPDATE_TEST_DIR` makes `stonewave update` read `latest/manifest.txt` and `<version>/<file>` from a folder instead of stonewavetech.com (every check stays on; it is not in the help; the tests and the gate below use it), `STONEWAVE_BUNDLE_TEST=1` allows `STONEWAVE_BUNDLE_COMMIT` and `STONEWAVE_ALLOW_DIRTY` in `release-bundle.sh`
 (the bundle then carries a `TEST-BUNDLE-NOT-FOR-PUBLISHING` file; without the switch both are refused), and `STONEWAVE_INSTALL_SOURCED=1` makes
 `install.sh` only define its functions and end with status 0 without installing anything.
 

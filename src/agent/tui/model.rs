@@ -257,6 +257,10 @@ pub enum Await {
     RevokePreview,
     /// A real change of the server ran with the terminal; this is said afterwards.
     ServerRan(&'static str),
+    /// `update --check` is running; when there is something newer, the question follows.
+    UpdateCheck,
+    /// `update` ran with the terminal; this is said afterwards.
+    UpdateRan,
 }
 
 // ------------------------------------------------------------------ screens
@@ -991,16 +995,50 @@ impl App {
         }
         let cursor = App::move_cursor(cursor, TOOL_ENTRIES, key);
         self.stack.push(Screen::Tool { cursor });
-        if key == Key::Enter {
-            // the one entry: the help text of the typed command
+        if key != Key::Enter {
+            return vec![];
+        }
+        if cursor == 1 {
+            // only looks: `stonewave update --check` (exit 1 = there is something newer); the question comes after the answer
             return self.capture(
-                "Hilfe",
-                vec!["--help".into()],
-                Await::Show("Hilfe".into()),
-                "Einen Moment …",
+                "Updates",
+                vec!["update".into(), "--check".into()],
+                Await::UpdateCheck,
+                "Es wird nach Updates gesucht …",
             );
         }
-        vec![]
+        // the help text of the typed command
+        self.capture(
+            "Hilfe",
+            vec!["--help".into()],
+            Await::Show("Hilfe".into()),
+            "Einen Moment …",
+        )
+    }
+
+    /// The answer of `update --check`: 0 = nothing newer (said as it is), 1 = something newer (then the question, with Nein as the default).
+    fn after_update_check(&mut self, code: i32, mut lines: Vec<String>) {
+        if code == 1 && !self.snap.root {
+            lines.push(String::new());
+            lines.push("Soll das Menü `stonewave update` jetzt starten? Der Befehl prüft die Datei, ersetzt das Programm erst danach und lässt dabei alles beim Alten, wenn eine Prüfung scheitert.".into());
+            self.confirm(
+                "Jetzt aktualisieren?".into(),
+                lines,
+                Effect::Interactive {
+                    args: vec!["update".into()],
+                },
+                Await::UpdateRan,
+            );
+            return;
+        }
+        if lines.is_empty() {
+            lines.push(format!("Das Programm hat nichts ausgegeben (Code {code})."));
+        }
+        self.stack.push(Screen::Output {
+            title: "Updates".into(),
+            lines,
+            scroll: 0,
+        });
     }
 
     fn key_report(&mut self, mut r: Report, key: Key) -> Vec<Effect> {
@@ -2063,6 +2101,7 @@ impl App {
                         });
                     }
                 },
+                Await::UpdateCheck => self.after_update_check(code, lines),
                 Await::SetupPreview => self.ask_after_preview(ServerWhat::Setup, code, lines),
                 Await::RevokePreview => self.ask_after_preview(ServerWhat::Revoke, code, lines),
                 Await::Told(msg) => {
@@ -2112,6 +2151,20 @@ impl App {
                                 ),
                             ));
                         }
+                    }
+                    return vec![Effect::Refresh];
+                }
+                Await::UpdateRan => {
+                    if code == 0 {
+                        self.say(
+                            Level::Ok,
+                            "Die neue Version ist da. Beende das Menü und starte das Programm neu.",
+                        );
+                    } else {
+                        self.say(
+                            Level::Warn,
+                            "Das Aktualisieren ist nicht gelungen; es steht im Terminal darüber. Das alte Programm ist noch da.",
+                        );
                     }
                     return vec![Effect::Refresh];
                 }
@@ -2416,7 +2469,7 @@ pub const SERVER_ENTRIES: [ServerEntry; 5] = [
 ];
 
 /// How many entries the tool page offers.
-pub const TOOL_ENTRIES: usize = 1;
+pub const TOOL_ENTRIES: usize = 2;
 
 /// What the menu says instead of starting something that needs root.
 pub fn needs_root_lines(typed: &str) -> Vec<String> {

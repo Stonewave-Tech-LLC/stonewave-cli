@@ -124,6 +124,18 @@ LLC and the macOS build against our Developer ID, and they run the program once 
 the same HTTPS site as the program: that protects against a damaged or swapped download, not against someone who controls the site. Options,
 what is checked per system and how to uninstall: [docs/install.md](docs/install.md). How a release is made: [docs/release.md](docs/release.md).
 
+### Update
+
+```bash
+stonewave update --check          # only look: "aktuell" or "neu: x.y.z" (exit 0 or 1; --json: stonewave.update/1)
+stonewave update                  # fetch, check and replace this program
+```
+
+`stonewave update` reads `latest/manifest.txt` from the same fixed address as the installers and makes the same checks (size and SHA-256, the Authenticode
+signature or the Developer ID, then one run with `--version`); only then it replaces itself, and never with an older version. Every refusal ends with
+"Nichts wurde installiert.". On a server install (root, `/usr/local/bin`) only `--check` works: `install.sh` replaces there. The menu does the
+same under **Werkzeug**, "Nach Updates suchen", and asks before it replaces anything. Details: [docs/install.md](docs/install.md#update-from-the-program).
+
 ### On a server (as root, pinned checksum)
 
 When a server release exists, Wave shows a command like this one, with the real checksum:
@@ -205,7 +217,7 @@ stonewave agent station run --agent <name>             # wake the agent when a p
 
 The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
 summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, line status, set up, revoke), **Firma**,
-**Flotte** and **Anmelden** (they say in one sentence what they will do and what is missing), and **Werkzeug** (version, where the program lives, help).
+**Flotte** and **Anmelden** (they say in one sentence what they will do and what is missing), and **Werkzeug** (version, where the program lives, help, looking for updates).
 Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
 `--plain`, with `TERM=dumb` or on a terminal smaller than 50x16, the plain menu is used, in which a script cannot trip over a question. It speaks German like the menu; `stonewave --plain --lang en` gives English.

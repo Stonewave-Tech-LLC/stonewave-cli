@@ -613,10 +613,9 @@ fn tool_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
     o.push(p.kv("Liegt in", &s.exe));
     o.push(String::new());
     o.push(p.row(cursor == 0, "Hilfe anzeigen"));
+    o.push(p.row(cursor == 1, "Nach Updates suchen"));
     o.push(String::new());
-    o.push(p.row_off(
-        "Update: kommt später. Bis dahin installierst du die neue Version so wie die erste.",
-    ));
+    o.extend(p.note("Als Befehl: stonewave update --check"));
     (o, "Enter öffnen · Esc zurück")
 }
 

@@ -17,6 +17,24 @@ Then run `stonewave` (the menu) in a new terminal. `stonewave --version` says th
 
 Run the same command again to update. It never goes back to an older release unless you ask for one by number.
 
+## Update from the program
+
+`stonewave update --check` only looks and says **aktuell** or **neu: x.y.z** (exit code 0, or 1 when there is a newer release; `--json` prints
+`stonewave.update/1`, see [json.md](json.md)). `stonewave update` does what the installer does, from inside the program: it reads
+`https://stonewavetech.com/cli/latest/manifest.txt`, downloads the file for this system next to the program, and refuses (and says **Nichts wurde
+installiert.**) when the size or SHA-256 differ from the manifest, when the Windows signature is not the company's (valid, exact subject, issued under
+the pinned Microsoft authority; Windows PowerShell checks it with the installer's own functions) or the macOS file is not signed with our Developer ID
+(`codesign`, pinned team), when the new program does not say what the manifest says to `--version`, or when the release is older than the program
+you have. On Linux the only check is the SHA-256 over HTTPS, with the limit named above. The program is replaced in one step (Windows: the running
+`.exe` is renamed to `stonewave.exe.old-<number>` first and removed the next time). On a **server** install (root, `/usr/local/bin`) only `--check`
+works; `install.sh` replaces there. The menu has the same under **Werkzeug**, "Nach Updates suchen", and asks *Jetzt aktualisieren?* with *Nein* as the default.
+
+The same version from another commit is an own build: `--check` says "Eigener Build ..." (exit 0, `relation: other_build`) and `update` refuses (exit 3); replace such a build with the installer.
+
+### `STONEWAVE_UPDATE_TEST_DIR` (for tests)
+
+This environment variable makes `stonewave update` read `latest/manifest.txt` and `<version>/<file>` from a folder instead of stonewavetech.com. It exists for the tests and the release gate, is not in the help, and works in release builds too. It skips the HTTPS origin, so on Linux (where the checksum from that origin is the only protection) the folder is trusted as much as the site would be; on Windows and macOS the size, checksum and signature checks stay on, so a folder cannot bring a file that is not signed by the company. Do not set it for a real update.
+
 ## What the installer does
 
 Both installers are short on purpose, so you can read them before running them (`curl --proto '=https' --tlsv1.2 -fsSL https://stonewavetech.com/cli/install.sh | less`).

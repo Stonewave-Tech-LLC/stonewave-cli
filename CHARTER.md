@@ -38,10 +38,11 @@ through a light visual menu instead of typed commands, *"it has to be easy"*.
 | Menu | `stonewave`, `--plain`, `banner` | `src/agent/tui/`, `src/banner.rs`, `src/ui.rs` |
 | Agents | `agent connect / status / rotate / disconnect / run`, `agent station …` | `src/agent/` |
 | Servers | `doctor`, `connect`, `setup`, `revoke`, `status`, `daemon`, `agent-shell` | `src/doctor.rs`, `src/setup*.rs`, `src/relay.rs`, `src/tunnel*`, `src/daemon.rs` |
-| Install and release | one-line installers, release bundle | `install/`, `scripts/`, `docs/install.md`, `docs/release.md` |
+| Install and release | one-line installers, release bundle, `stonewave update` | `install/`, `scripts/`, `docs/install.md`, `docs/release.md` |
 
 One start page for all areas exists (`stonewave`). Planned: sign in, company and fleet (read only; their pages say what is missing today),
-creating agents including hosted ones, server updates and logs, `stonewave update`.
+creating agents including hosted ones, server updates and logs.
+`stonewave update [--check] [--json]` exists (also under Werkzeug).
 
 ## Shields: what a PR must pass before it is merged
 
@@ -83,5 +84,4 @@ creating agents including hosted ones, server updates and logs, `stonewave updat
 2. **Honest texts:** help and demos only claim what is real, `--plain` in German like the full-screen menu,
    `docs/json.md` for the `--json` rule.
 3. **One menu for everything:** one start page for all areas, with the server area complete.
-4. **Then:** sign in, company and fleet (read only); creating agents (own and hosted); server updates and logs;
-   `stonewave update`.
+4. **Then:** sign in, company and fleet (read only); creating agents (own and hosted); server updates and logs.

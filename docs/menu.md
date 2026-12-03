@@ -47,7 +47,7 @@ sign-in it says "nicht angemeldet".
 | **Firma** | `nicht angemeldet` | one sentence about what it will show and what is missing; nothing to press |
 | **Flotte** | `nicht angemeldet` | the same |
 | **Anmelden** | `nicht angemeldet` | the same |
-| **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and a hint that "Update" comes later |
+| **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and **Nach Updates suchen**: it runs `stonewave update --check` and shows the answer; when there is a newer release it asks *Jetzt aktualisieren?* (*Nein* is the default) and only then starts `stonewave update` with the terminal handed over, so its checks and refusals are seen as they are |
 
 Esc on any of these pages is one step back to the start page; `q` on the start page (or "Beenden") ends the menu. **As root** the start page shows only
 the server area (the agent commands refuse root anyway).
