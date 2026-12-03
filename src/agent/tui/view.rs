@@ -4,6 +4,7 @@
 use crate::agent::dirs::Os;
 use crate::agent::engine::Engine;
 use crate::agent::key::is_invisible;
+use crate::agent::words;
 use crate::banner;
 use crate::style::{ColorMode, pal};
 use crate::ui::{MARGIN, wave_spinner};
@@ -174,8 +175,8 @@ impl P {
 fn key_text(a: &AgentRow) -> String {
     use super::model::KeyState;
     match &a.key {
-        KeyState::File => "Schlüsseldatei".into(),
-        KeyState::FileMissing => "Schlüsseldatei FEHLT".into(),
+        KeyState::File => words::KEY_FILE.into(),
+        KeyState::FileMissing => words::KEY_FILE_MISSING.into(),
         KeyState::Env { name, set_here } => {
             format!(
                 "Umgebung {name}{}",
@@ -197,13 +198,13 @@ fn station_text(a: &AgentRow) -> &'static str {
             "läuft"
         }
     } else if a.paused {
-        "pausiert"
+        words::STATION_PAUSED
     } else if matches!(a.service, ServiceState::Installed { active: true }) {
         "Dienst aktiv"
     } else if a.profile.is_some() {
         "gestoppt"
     } else {
-        "keine Station"
+        words::NO_STATION
     }
 }
 
@@ -226,11 +227,11 @@ pub fn status_lines(s: &Snapshot) -> Vec<String> {
             "  {:<12} {}",
             e.engine.label(),
             if e.found {
-                e.version
-                    .as_ref()
-                    .map_or("gefunden".to_owned(), |v| format!("gefunden ({v})"))
+                e.version.as_ref().map_or(words::FOUND.to_owned(), |v| {
+                    format!("{} ({v})", words::FOUND)
+                })
             } else {
-                "nicht gefunden".into()
+                words::NOT_FOUND.into()
             }
         ));
     }
@@ -368,15 +369,13 @@ fn window(len: usize, cursor: usize, rows: usize) -> std::ops::Range<usize> {
 fn main_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'static str) {
     let s = &app.snap;
     if s.root {
-        let mut o = vec![p.heading("Du bist als root angemeldet")];
-        o.extend(p.paragraph("Agenten werden unter deinem normalen Benutzer verbunden, damit ihr Schlüssel nicht root gehört. Beende das Menü und starte `stonewave` ohne sudo."));
+        let mut o = vec![p.heading(words::ROOT_HEADING)];
+        o.extend(p.paragraph(words::ROOT_AGENTS));
         o.push(String::new());
-        o.extend(p.paragraph(
-            "Um diesen SERVER mit Wave zu verbinden (Modul Systems), nimm: sudo stonewave connect",
-        ));
+        o.extend(p.paragraph(words::ROOT_SERVER));
         return (o, "q beenden");
     }
-    let mut o = vec![p.heading("Agenten auf diesem Computer")];
+    let mut o = vec![p.heading(words::MAIN_HEADING)];
     let mut entries: Vec<(bool, String)> = Vec::new();
     for a in &s.agents {
         entries.push((
@@ -391,12 +390,12 @@ fn main_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'
         ));
     }
     if s.agents.is_empty() {
-        o.push(p.grey("Noch kein Agent verbunden."));
+        o.push(p.grey(words::NO_AGENT));
     }
-    entries.push((false, "Agent hinzufügen …".into()));
-    entries.push((false, "Agent verbinden …".into()));
-    entries.push((false, "Status".into()));
-    entries.push((false, "Beenden".into()));
+    entries.push((false, words::ADD_AGENT.into()));
+    entries.push((false, words::CONNECT_AGENT.into()));
+    entries.push((false, words::STATUS.into()));
+    entries.push((false, words::QUIT.into()));
     let room = rows.saturating_sub(3);
     for i in window(entries.len(), cursor, room) {
         if i == s.agents.len() {
@@ -417,10 +416,11 @@ fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
             for (i, k) in KINDS.iter().enumerate() {
                 let state = match k {
                     Kind::Engine(e) => match app.snap.engine(*e) {
-                        Some(r) if r.found => r
-                            .version
-                            .as_ref()
-                            .map_or("gefunden".to_owned(), |v| format!("gefunden ({v})")),
+                        Some(r) if r.found => {
+                            r.version.as_ref().map_or(words::FOUND.to_owned(), |v| {
+                                format!("{} ({v})", words::FOUND)
+                            })
+                        }
                         _ => format!("nicht gefunden · {}", install_hint(*e)),
                     },
                     Kind::GeminiHosted => "läuft in Wave · hier noch nicht möglich".to_owned(),
@@ -750,10 +750,9 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
                 let found = app.snap.engine(e);
                 let ok = engine_choosable(e, w.mode);
                 let state = match found {
-                    Some(r) if r.found => r
-                        .version
-                        .as_ref()
-                        .map_or("gefunden".to_owned(), |v| format!("gefunden ({v})")),
+                    Some(r) if r.found => r.version.as_ref().map_or(words::FOUND.to_owned(), |v| {
+                        format!("{} ({v})", words::FOUND)
+                    }),
                     _ => format!("nicht gefunden · {}", install_hint(e)),
                 };
                 let text = format!(

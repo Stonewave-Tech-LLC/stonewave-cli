@@ -36,6 +36,7 @@ pub mod tui;
 pub mod ui;
 pub mod wave;
 pub mod winproc;
+pub mod words;
 
 #[cfg(test)]
 mod e2e_tests;

@@ -320,7 +320,7 @@ fn plain_output_never_meets_a_menu() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && text.contains("coding agents on this computer"),
+        out.status.success() && text.contains("Agenten auf diesem Computer"),
         "{text}"
     );
     assert!(!text.contains("\x1b[?1049h"));
@@ -331,14 +331,14 @@ fn plain_output_never_meets_a_menu() {
     assert_eq!(t.finish(), Some(0));
     let all = t.everything();
     assert!(
-        all.contains("coding agents on this computer") && !all.contains("\x1b[?1049h"),
+        all.contains("Agenten auf diesem Computer") && !all.contains("\x1b[?1049h"),
         "{all}"
     );
     // a terminal that cannot do it: the plain menu answers q
     let mut c = menu(&home, &bin, None);
     c.env("TERM", "dumb");
     let mut t = Pty::spawn(c, 40, 100);
-    t.expect("coding agents on this computer");
+    t.expect("Agenten auf diesem Computer");
     t.send("q\n");
     assert_eq!(t.finish(), Some(0));
     assert!(!t.everything().contains("\x1b[?1049h"));
@@ -348,7 +348,7 @@ fn plain_output_never_meets_a_menu() {
 fn a_small_terminal_gets_the_plain_menu_instead_of_a_broken_screen() {
     let (home, bin) = rig();
     let mut t = Pty::spawn(menu(&home, &bin, None), 10, 40);
-    t.expect("coding agents on this computer");
+    t.expect("Agenten auf diesem Computer");
     t.send("q\n");
     assert_eq!(t.finish(), Some(0));
     assert!(!t.everything().contains("\x1b[?1049h"));

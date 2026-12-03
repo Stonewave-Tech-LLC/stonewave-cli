@@ -1,9 +1,4 @@
-//! `stonewave`: the Stonewave server CLI, early build.
-//!
-//! `doctor` is real and read only: it checks whether this server can be
-//! connected to Wave. `connect` really signs in with a device code at the
-//! Stonewave account (and changes nothing on the machine yet); `connect --demo`,
-//! `setup` and `revoke` change the server (with sudo; `--dry-run` only looks). `status` and `connect --demo` are demos of the look that talk to nobody. See `README.md`.
+//! `stonewave`: the Stonewave CLI, early build. `stonewave --help` says which commands are real and which are demos; `README.md` has the details.
 
 mod agent;
 mod b64;
@@ -76,6 +71,11 @@ struct Args {
     device: Option<String>,
 }
 
+/// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
+const HELP_STATUS: &str = "\
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, agent …, agents
+Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
+
 const HELP: &str = "\
 Usage: stonewave [command] [options]
 
@@ -87,8 +87,9 @@ Commands:
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo)
   status         The line to Wave, the agent SSH and the last health report (--demo: made-up screens)
-  banner         Play the banner
-  agent          Connect a coding agent on this machine to Wave: `stonewave agent --help` (connect, status, rotate, disconnect, run)
+  daemon         The daemon on a connected server (the service starts it; you rarely type it)
+  banner         Play the banner (a demo: nothing is contacted, nothing changes)
+  agent          Connect a coding agent on this machine to Wave: `stonewave agent --help` (connect, status, rotate, disconnect, run, station)
 
 Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
@@ -105,6 +106,8 @@ Options:
   --host <name>  Demo: host name to show
   --os <name>    Demo: OS to show
   --user <name>  Demo: user to show
+  --plain        agents: one plain screen with the same lists as the menu, nothing is asked (for scripts and agents)
+  --lang <de|en> agents --plain: the language of that screen (default de, like the menu)
   -h, --help     This help
   -V, --version  Version
 
@@ -251,6 +254,51 @@ fn env_url(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// What `stonewave [--plain] [--lang de|en] [agents]` asks for: the menu. None for any other words.
+#[derive(Debug, PartialEq, Eq)]
+struct MenuRequest {
+    plain: bool,
+    lang: Option<agent::menu::Lang>,
+    agents: bool,
+}
+
+fn menu_request(raw: &[String]) -> Result<Option<MenuRequest>, String> {
+    let mut plain = false;
+    let mut lang = None;
+    let mut lang_error = None;
+    let mut words: Vec<&str> = Vec::new();
+    let mut it = raw.iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = match a.split_once('=') {
+            Some(("--lang", v)) => ("--lang", Some(v.to_owned())),
+            _ => (a.as_str(), None),
+        };
+        match flag {
+            "--plain" => plain = true,
+            "--lang" => match inline.or_else(|| it.next().cloned()) {
+                None => lang_error = Some("--lang needs a value".to_owned()),
+                Some(v) => match agent::menu::Lang::parse(&v) {
+                    Some(l) => lang = Some(l),
+                    None => lang_error = Some("--lang: de or en".to_owned()),
+                },
+            },
+            _ => words.push(a.as_str()),
+        }
+    }
+    let agents = words == ["agents"];
+    if !(words.is_empty() || agents) {
+        return Ok(None);
+    }
+    match lang_error {
+        Some(e) => Err(e),
+        None => Ok(Some(MenuRequest {
+            plain,
+            lang,
+            agents,
+        })),
+    }
+}
+
 fn main() -> ExitCode {
     // `stonewave agent ...` has its own words and options
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -258,29 +306,33 @@ fn main() -> ExitCode {
         return agent::main(&raw[1..]);
     }
     // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
-    {
-        use crossterm::tty::IsTty;
-        let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
-        let plain = raw.iter().any(|a| a == "--plain");
-        let words: Vec<&str> = raw
-            .iter()
-            .map(String::as_str)
-            .filter(|a| *a != "--plain")
-            .collect();
-        // `--plain`: today's plain output, one screen, nobody is asked anything (scripts and agents never meet a menu)
-        if plain && (words.is_empty() || words == ["agents"]) {
-            return agent::menu::main(false);
+    match menu_request(&raw) {
+        Err(e) => {
+            eprintln!("stonewave: {e}\nTry `stonewave --help`.");
+            return ExitCode::from(2);
         }
-        if words.is_empty() && on_terminal {
-            return agent::tui::main();
+        Ok(Some(req)) => {
+            use crossterm::tty::IsTty;
+            let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
+            let lang = req.lang.unwrap_or_default();
+            // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu)
+            if req.plain {
+                return agent::menu::main(false, lang);
+            }
+            if on_terminal {
+                if req.lang.is_some() {
+                    eprintln!(
+                        "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\nTry `stonewave --help`."
+                    );
+                    return ExitCode::from(2);
+                }
+                return agent::tui::main();
+            }
+            if req.agents {
+                return agent::menu::main(false, lang);
+            }
         }
-        if words == ["agents"] {
-            return if on_terminal {
-                agent::tui::main()
-            } else {
-                agent::menu::main(false)
-            };
-        }
+        Ok(None) => {}
     }
     let args = match parse(raw) {
         Ok(a) => a,
@@ -291,9 +343,9 @@ fn main() -> ExitCode {
     };
     match args.command {
         Command::Help => {
-            println!(
-                "stonewave {VERSION} · early build: doctor is real and read only, the rest is a demo that changes nothing\n"
-            );
+            println!("stonewave {VERSION} · early build\n");
+            println!("{HELP_STATUS}");
+            println!();
             print!("{HELP}");
             return ExitCode::SUCCESS;
         }
@@ -513,6 +565,39 @@ mod tests {
         assert!(p(&["doctor", "--health", "--demo"]).is_err());
     }
 
+    #[test]
+    fn the_menu_request_reads_plain_and_lang() {
+        use agent::menu::Lang;
+        let r = |a: &[&str]| menu_request(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let req = |plain, lang, agents| {
+            Ok(Some(MenuRequest {
+                plain,
+                lang,
+                agents,
+            }))
+        };
+        assert_eq!(r(&[]), req(false, None, false));
+        assert_eq!(r(&["--plain"]), req(true, None, false));
+        assert_eq!(
+            r(&["--plain", "--lang", "en"]),
+            req(true, Some(Lang::En), false)
+        );
+        assert_eq!(
+            r(&["--lang=de", "agents", "--plain"]),
+            req(true, Some(Lang::De), true)
+        );
+        assert_eq!(
+            r(&["--plain", "--lang", "fr"]),
+            Err("--lang: de or en".into())
+        );
+        assert_eq!(
+            r(&["--plain", "--lang"]),
+            Err("--lang needs a value".into())
+        );
+        // other commands are not the menu, and `--lang` is no option for them
+        assert_eq!(r(&["status", "--lang", "fr"]), Ok(None));
+        assert!(p(&["status", "--lang", "en"]).is_err());
+    }
     #[test]
     fn help_wins() {
         assert_eq!(p(&["revoke", "--help"]).unwrap().command, Command::Help);

@@ -5,7 +5,8 @@ server (over ssh). The text on the screens is German; this page and the code are
 
 ```
 stonewave            # the full-screen menu (a terminal is needed)
-stonewave --plain    # one plain screen with the same lists, nothing is asked: for scripts and agents
+stonewave --plain    # one plain screen with the same lists and words, nothing is asked: for scripts and agents (German, like the menu)
+stonewave --plain --lang en   # the same screen in English
 ```
 
 Keys: arrow keys (or `j`/`k`) move, Enter chooses, Esc goes back one step, `q` quits on the main screen, Ctrl-C quits anywhere. In a text field the

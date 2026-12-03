@@ -359,11 +359,33 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Writes an executable script. Writing a file and running it at once races with other test threads: a thread that forks while this
+    /// one still holds the write descriptor keeps a copy of it until its own exec, and running the file meanwhile fails with ETXTBSY
+    /// ("executable file busy"). So the script is probed here (the probe exits at once, before the body) until it can be started; the
+    /// tests then run it without the race.
     fn script(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let p = dir.join("fake.sh");
-        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::write(
+            &p,
+            format!("#!/bin/sh\n[ -n \"$STONEWAVE_TEST_PROBE\" ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&p)
+                .env("STONEWAVE_TEST_PROBE", "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
         p
     }
 

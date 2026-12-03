@@ -1883,3 +1883,73 @@ fn print_screens() {
     r.press(Key::Enter);
     show(&r, "done");
 }
+
+// ------------------------------------------------------------------ the plain menu says what the full screen says
+
+#[test]
+fn the_plain_menu_uses_the_words_of_the_full_screen() {
+    use crate::agent::menu::{self, Lang};
+    use crate::agent::words as w;
+    use std::path::PathBuf;
+
+    let s = snap();
+    let app = App::new(s.clone());
+    let main = view::render(&app, 100, 40, ColorMode::None, 0.0).join("\n");
+    let status = view::status_lines(&s).join("\n");
+    let rows: Vec<menu::EngineRow> = s
+        .engines
+        .iter()
+        .map(|e| menu::EngineRow {
+            engine: e.engine,
+            program: e.found.then(|| PathBuf::from("/usr/bin/x")),
+            version: e.version.clone(),
+        })
+        .collect();
+    let plain = menu::render(&rows, &[], &[], false, Lang::De);
+
+    // the words of the main screen
+    for word in [w::MAIN_HEADING, w::NO_AGENT, w::QUIT] {
+        assert!(main.contains(word), "{word} on the main screen: {main}");
+        assert!(plain.contains(word), "{word} on the plain screen: {plain}");
+    }
+    // the words of the status screen's list of programs
+    for word in [w::FOUND, w::NOT_FOUND] {
+        assert!(
+            status.contains(word),
+            "{word} on the status screen: {status}"
+        );
+        assert!(plain.contains(word), "{word} on the plain screen: {plain}");
+    }
+    // an agent without its key file
+    let one = [menu::AgentRow {
+        name: "demo".into(),
+        engine: "claude-code".into(),
+        key_ok: false,
+        station_started: false,
+        paused: true,
+    }];
+    let plain = menu::render(&rows, &[], &one, false, Lang::De);
+    for word in [w::KEY_FILE_MISSING, w::STATION_PAUSED] {
+        assert!(plain.contains(word), "{word} on the plain screen: {plain}");
+    }
+    // the root page is the same text
+    let mut root = s;
+    root.root = true;
+    let full = view::render(&App::new(root), 100, 40, ColorMode::None, 0.0).join(" ");
+    let plain = menu::render(&rows, &[], &[], true, Lang::De);
+    assert!(full.contains(w::ROOT_HEADING) && plain.contains(w::ROOT_HEADING));
+    assert!(plain.contains(w::ROOT_SERVER));
+
+    // in English none of the German words is shown
+    let en = menu::render(&rows, &[], &one, false, Lang::En);
+    for word in [
+        w::MAIN_HEADING,
+        w::NO_AGENT,
+        w::FOUND,
+        w::NOT_FOUND,
+        w::KEY_FILE_MISSING,
+        w::STATION_PAUSED,
+    ] {
+        assert!(!en.contains(word), "{word} in the English screen: {en}");
+    }
+}
