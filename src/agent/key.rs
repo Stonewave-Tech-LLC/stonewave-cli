@@ -583,9 +583,11 @@ mod tests {
                 .lines()
                 .map(str::trim)
                 .filter(|l| l.contains(":(") && l.contains(')'))
-                // An elevated process (such as a CI runner) creates objects with an explicit Administrators entry that
-                // `/inheritance:r` does not remove; that is not a wider account than the one this test is about.
-                .filter(|l| !l.contains("BUILTIN\\Administrators:(F)"))
+                // SYSTEM and the Administrators group can always get in on Windows, and an elevated process (such as a CI
+                // runner) gets them as explicit default entries that `/inheritance:r` leaves alone; this test is about no other account.
+                .filter(|l| {
+                    !l.contains("NT AUTHORITY\\SYSTEM:") && !l.contains("BUILTIN\\Administrators:")
+                })
                 .collect();
             assert_eq!(entries.len(), 1, "only one account: {:?}", out.stdout);
             assert!(
