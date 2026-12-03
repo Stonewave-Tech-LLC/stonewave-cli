@@ -43,6 +43,7 @@ fn snap() -> Snapshot {
         path_env: Some("/usr/bin".into()),
         host: "box".into(),
         server: super::start::ServerState::NotSetUp,
+        sign_in: crate::agent::signin::State::NoKeychain,
     }
 }
 
@@ -79,6 +80,8 @@ struct Fake {
     rooms: Option<Result<Vec<Room>, String>>,
     install: Option<Result<Vec<String>, String>>,
     profiles: Vec<Profile>,
+    /// What `login` leaves behind when it works: the sign-in that the next snapshot shows.
+    login_makes: Option<crate::agent::signin::Info>,
 }
 
 impl World for Fake {
@@ -102,6 +105,13 @@ impl World for Fake {
     fn interactive(&mut self, args: &[String]) -> i32 {
         self.log.push(format!("interactive {}", args.join(" ")));
         self.interactive_args.push(args.to_vec());
+        if args == ["login"]
+            && self.interactive_code == 0
+            && let Some(i) = &self.login_makes
+        {
+            self.snap.get_or_insert_with(snap).sign_in =
+                crate::agent::signin::State::SignedIn(i.clone());
+        }
         if args.get(1).map(String::as_str) == Some("connect")
             && (self.interactive_code == 0 || self.late_failure)
             && let Some(n) = &self.sign_in_makes
@@ -2054,20 +2064,11 @@ fn the_agents_page_starts_on_add_agent_and_esc_leads_back() {
 }
 
 #[test]
-fn company_fleet_and_sign_in_say_what_is_missing_and_offer_nothing() {
+fn without_a_keychain_company_and_sign_in_say_so_and_the_fleet_says_what_is_missing() {
     for (i, words) in [
-        (
-            2,
-            "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
-        ),
-        (
-            3,
-            "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
-        ),
-        (
-            4,
-            "Kommt bald: Die Anmeldung für das ganze Menü wird gerade gebaut.",
-        ),
+        (2, "keinen Schlüsselbund"),
+        (3, "Kommt als Nächstes"),
+        (4, "keinen Schlüsselbund"),
     ] {
         let mut r = Rig::start(snap());
         open_area(&mut r, i);
@@ -2553,4 +2554,175 @@ fn the_plain_start_page_shows_the_same_areas_in_german_and_in_english() {
     // as root: only the server area
     let root = render_start(&root_snap(), None, Lang::De);
     assert!(root.contains("Server") && !root.contains("Firma"), "{root}");
+}
+
+// ------------------------------------------------------------------ the sign-in
+
+fn info() -> crate::agent::signin::Info {
+    crate::agent::signin::Info {
+        account: "https://account.test".into(),
+        wave: "https://wave.test".into(),
+        person: "Ada Beispiel".into(),
+        company: "Acme GmbH".into(),
+        expires_at: "2099-01-01T00:00:00Z".into(),
+        renewable: true,
+    }
+}
+
+fn signed_out_snap() -> Snapshot {
+    Snapshot {
+        sign_in: crate::agent::signin::State::SignedOut,
+        ..snap()
+    }
+}
+
+fn signed_in_snap() -> Snapshot {
+    Snapshot {
+        sign_in: crate::agent::signin::State::SignedIn(info()),
+        ..snap()
+    }
+}
+
+#[test]
+fn nobody_signed_in_the_cursor_waits_on_anmelden_and_one_enter_signs_in() {
+    let mut r = Rig::start(signed_out_snap());
+    let screen = r.screen();
+    assert!(screen.contains("› Anmelden"), "{screen}");
+    assert!(screen.contains("nicht angemeldet"), "{screen}");
+    r.world.login_makes = Some(info());
+    // the whole sign-in from the start page: this one key
+    r.press(E);
+    assert_eq!(r.calls(), ["interactive login"]);
+    // a sign-in that worked has nothing to read: the menu comes straight back, with the status line changed
+    assert_eq!(r.term.pauses, [false]);
+    let screen = r.screen();
+    assert!(screen.contains("angemeldet · Acme GmbH"), "{screen}");
+    assert!(screen.contains("Angemeldet."), "{screen}");
+    assert!(is_start(&r));
+}
+
+#[test]
+fn a_sign_in_that_did_not_work_waits_for_enter_and_says_so() {
+    let mut r = Rig::start(signed_out_snap());
+    r.world.interactive_code = 1;
+    r.press(E);
+    assert_eq!(r.term.pauses, [true]);
+    let screen = r.screen();
+    assert!(screen.contains("nicht geklappt"), "{screen}");
+    assert!(screen.contains("nicht angemeldet"), "{screen}");
+}
+
+#[test]
+fn signed_in_the_start_page_shows_the_company_and_the_company_page_reads_it() {
+    let mut r = Rig::start(signed_in_snap());
+    let screen = r.screen();
+    assert!(screen.contains("angemeldet · Acme GmbH"), "{screen}");
+    assert!(screen.contains("Ada Beispiel"), "{screen}");
+    // the cursor stays on the first area when somebody is signed in
+    assert!(screen.contains("› Agenten"), "{screen}");
+    r.world.capture_lines = vec!["Firma: Acme GmbH".into(), "Mitglieder: 12".into()];
+    open_area(&mut r, 2);
+    assert_eq!(r.calls(), ["capture company show"]);
+    assert!(
+        r.world.log.iter().any(|l| l == "snapshot"),
+        "the sign-in is read again"
+    );
+    let screen = r.screen();
+    assert!(screen.contains("Mitglieder: 12"), "{screen}");
+    r.press(Key::Esc);
+    assert!(is_start(&r));
+}
+
+#[test]
+fn the_company_page_without_a_sign_in_offers_the_sign_in_with_enter() {
+    let mut r = Rig::start(signed_out_snap());
+    r.press(Key::Up).press(Key::Up);
+    r.press(E);
+    let screen = r.screen();
+    assert!(
+        screen.contains("Dafür musst du dich einmal anmelden"),
+        "{screen}"
+    );
+    assert!(screen.contains("Enter anmelden"), "{screen}");
+    assert!(r.calls().is_empty());
+    r.press(E);
+    assert_eq!(r.calls(), ["interactive login"]);
+}
+
+#[test]
+fn signed_in_the_sign_in_page_offers_signing_in_again_and_a_question_before_signing_out() {
+    let mut r = Rig::start(signed_in_snap());
+    open_area(&mut r, 4);
+    let screen = r.screen();
+    for t in [
+        "Ada Beispiel",
+        "Acme GmbH",
+        "2099-01-01",
+        "Neu anmelden",
+        "Abmelden …",
+    ] {
+        assert!(screen.contains(t), "{t}: {screen}");
+    }
+    // Abmelden: a question, and Enter on the default is a no
+    r.press(Key::Down).press(E);
+    assert!(matches!(r.app.top(), Screen::Confirm(_)));
+    r.press(E);
+    assert!(r.calls().is_empty());
+    assert!(matches!(r.app.top(), Screen::Account { .. }));
+    // yes: the typed command runs and the sign-in is read again
+    r.press(E);
+    r.world.capture_lines = vec!["✓ Abgemeldet".into()];
+    r.world.snap.as_mut().unwrap().sign_in = crate::agent::signin::State::SignedOut;
+    r.press(Key::Char('y'));
+    assert_eq!(r.calls(), ["capture logout"]);
+    assert!(r.world.log.iter().any(|l| l == "snapshot"));
+    r.keys(&[Key::Esc, Key::Esc]);
+    assert!(is_start(&r));
+    assert!(r.screen().contains("nicht angemeldet"));
+}
+
+#[test]
+fn an_expired_sign_in_says_so_and_enter_signs_in_again() {
+    let mut s = snap();
+    let mut i = info();
+    i.renewable = false;
+    i.expires_at = "2020-01-01T00:00:00Z".into();
+    s.sign_in = crate::agent::signin::State::Expired(i);
+    let mut r = Rig::start(s);
+    let screen = r.screen();
+    assert!(screen.contains("Anmeldung abgelaufen"), "{screen}");
+    assert!(screen.contains("› Anmelden"), "{screen}");
+    r.press(E);
+    assert_eq!(r.calls(), ["interactive login"]);
+}
+
+#[test]
+fn as_root_the_cursor_stays_where_it_was_and_the_sign_in_is_not_offered() {
+    let r = Rig::start(Snapshot {
+        sign_in: crate::agent::signin::State::SignedOut,
+        ..root_snap()
+    });
+    assert!(r.screen().contains("› Server"), "{}", r.screen());
+}
+
+#[test]
+fn the_plain_start_page_shows_the_sign_in_state_like_the_full_screen() {
+    use crate::agent::menu::{Lang, render_start};
+    let signed_in = render_start(&signed_in_snap(), None, Lang::De);
+    assert!(signed_in.contains("angemeldet · Acme GmbH"), "{signed_in}");
+    assert!(signed_in.contains("Ada Beispiel"), "{signed_in}");
+    assert!(signed_in.contains("kommt bald"), "{signed_in}");
+    let en = render_start(&signed_in_snap(), None, Lang::En);
+    assert!(en.contains("signed in · Acme GmbH"), "{en}");
+    assert!(!en.contains("angemeldet"), "{en}");
+    let out = render_start(&signed_out_snap(), None, Lang::De);
+    assert!(out.contains("  nicht angemeldet\n"), "{out}");
+    let none = render_start(&snap(), None, Lang::De);
+    assert!(
+        none.contains("nicht angemeldet · kein Schlüsselbund"),
+        "{none}"
+    );
+    // what the full screen says on its status line is what the plain page says
+    let r = Rig::start(signed_in_snap());
+    assert!(r.screen().contains("angemeldet · Acme GmbH"));
 }

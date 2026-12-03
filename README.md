@@ -216,8 +216,8 @@ stonewave agent station run --agent <name>             # wake the agent when a p
 ```
 
 The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
-summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, line status, set up, revoke), **Firma**,
-**Flotte** and **Anmelden** (they say in one sentence what they will do and what is missing), and **Werkzeug** (version, where the program lives, help, looking for updates).
+summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
+**Flotte** (says in one sentence that it comes next), **Anmelden** (Enter signs you in), and **Werkzeug** (version, where the program lives, help, looking for updates).
 Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
 `--plain`, with `TERM=dumb` or on a terminal smaller than 50x16, the plain menu is used, in which a script cannot trip over a question. It speaks German like the menu; `stonewave --plain --lang en` gives English.
@@ -226,6 +226,25 @@ How it works, step by step: [docs/menu.md](docs/menu.md). **Agent hinzufügen** 
 The **station** keeps one long session per room for the agent and continues it on every wake, instead of starting a fresh run for each mention. A wake
 has no shell and no web, one MCP server (Wave), its own working folder and limits for time, turns, cost and count. Slice 1 supports Claude Code.
 Everything about it, including what was and was not tested: [docs/station.md](docs/station.md).
+
+## login, whoami, company: sign in once and see your company
+
+```bash
+stonewave login                        # the browser opens, the four words stay on the screen, you confirm there
+stonewave whoami [--json]              # who you are, which company, until when  (stonewave.whoami/1)
+stonewave company show [--json]        # name, members, modules and units of the company  (stonewave.company/1)
+stonewave logout                       # delete the sign-in here and end it in the account
+```
+
+In the menu it is one entry on the start page: **Anmelden**, Enter. When nobody is signed in the cursor already waits on it, the browser opens, the
+code and the four words stay on the screen, and the status line under the banner then says `angemeldet · <Firma>`.
+
+The sign-in is the device code flow of the other commands with `purpose: "cli"`; the token it gets is **read-only** and short-lived (renewed once with its
+renewal token when Wave says it ran out, otherwise `stonewave login` again). It lives **only in the keychain of this computer** (Windows Credential
+Manager, macOS Keychain, the Secret Service on Linux; see [SECURITY.md](SECURITY.md)), never in a file, an environment variable, a log or any output.
+Where there is no keychain nothing is kept: `login` says so, and `whoami` and `company show` sign you in for that one call (on a terminal).
+`STONEWAVE_KEYCHAIN=off` does the same on purpose. What Wave refuses (not signed in any more, not a member) is one German sentence on stderr and exit code 1,
+never a code. `--account <url>` and `--wave <url>` (or `STONEWAVE_ACCOUNT_URL`, `STONEWAVE_WAVE_URL`) point to another account or Wave.
 
 ## agent: connect a coding agent to Wave
 
@@ -374,6 +393,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/style.rs`, `src/ui.rs`, `src/banner.rs` | colours, building blocks, banner and wave animation |
 | `src/connect.rs` | the real device code sign-in: account address, curl transport, protocol, wait loop |
 | `src/agent/` | `stonewave agent ...`: Wave API calls, the key and its files, engine entries, Codex block, wake service, commands |
+| `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`: the sign-in, Wave's read routes, and the keychain the token lives in |
 | `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
 | `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |

@@ -74,7 +74,7 @@ struct Args {
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
 const HELP_STATUS: &str = "\
-Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
 const HELP: &str = "\
@@ -93,6 +93,10 @@ Commands:
   banner         Play the banner (a demo: nothing is contacted, nothing changes)
   agent          Connect a coding agent on this machine to Wave: `stonewave agent --help` (connect, status, rotate, disconnect, run, station)
   update         Bring this program to the newest release, with the installers' checks: `stonewave update --check` only looks, `stonewave update --help` has the rest
+  login          Sign in once with your Stonewave account (the browser opens, the four words stay on the screen); the sign-in lives only in the keychain of this computer
+  logout         Delete the sign-in from this computer and end it in the account
+  whoami         Who you are and which company (--json: stonewave.whoami/1); `stonewave login --help` has the details
+  company show   Name, members, modules and units of your company (--json: stonewave.company/1)
 
 Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
@@ -343,6 +347,13 @@ Try `stonewave --help`."
     // `stonewave update` has its own words and options
     if raw.first().map(String::as_str) == Some("update") {
         return update::main(&raw[1..]);
+    }
+    // sign in, sign out, who am I, my company: `login`, `logout`, `whoami`, `company show`
+    if matches!(
+        raw.first().map(String::as_str),
+        Some("login" | "logout" | "whoami" | "company")
+    ) {
+        return agent::signin::main(&raw);
     }
     // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
     match menu_request(&raw) {

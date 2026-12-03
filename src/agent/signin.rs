@@ -1,0 +1,1011 @@
+//! `stonewave login | logout | whoami | company show`: sign in once, then see who you are and which company it is.
+//!
+//! The sign-in is the device code flow the other commands use (`purpose: "cli"`): the browser opens, the four words stay on the screen,
+//! the person confirms. The token the account hands out is for read access only and lives **only in the system's keychain**
+//! ([`super::vault`]): never in a file, an environment variable, a log or any output. Where there is no keychain nothing is stored and
+//! the command says so; it then signs in per run.
+//!
+//! What Wave says goes through `GET /v1/cli/me` and `GET /v1/cli/company` (read only). Every refusal becomes one German sentence,
+//! never a code.
+
+use std::process::ExitCode;
+
+use serde_json::{Value, json};
+
+use super::connect_flow::open_link;
+use super::dirs::Dirs;
+use super::timefmt;
+use super::ui::Ui;
+use super::vault::{Keychain, Vault, VaultError};
+use super::{Ctx, Timing, exec, real_http};
+use crate::connect::{
+    self, Account, ConnectError, MAX_CLI_TOKEN, Purpose, Token, Wait, error_code, tame,
+};
+use crate::flow::{Host, Outcome};
+use crate::term;
+
+// ------------------------------------------------------------------ what is kept
+
+const ACCESS: &str = "access";
+const REFRESH: &str = "refresh";
+const INFO: &str = "info";
+
+/// The plain facts about the sign-in: no secret in here, so the start page can show them without reading the token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    /// The account that issued the token (renewal and logout go there).
+    pub account: String,
+    /// Wave, where the read routes are.
+    pub wave: String,
+    pub person: String,
+    pub company: String,
+    pub expires_at: String,
+    /// Whether a renewal token is kept, so an old access token is not the end.
+    pub renewable: bool,
+}
+
+impl Info {
+    fn to_json(&self) -> String {
+        json!({
+            "v": 1, "account": self.account, "wave": self.wave, "person": self.person,
+            "company": self.company, "expires_at": self.expires_at, "renewable": self.renewable
+        })
+        .to_string()
+    }
+
+    fn parse(text: &str) -> Option<Info> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(Info {
+            account: s("account")?,
+            wave: s("wave")?,
+            person: tame(&s("person")?, 120),
+            company: tame(&s("company")?, 120),
+            expires_at: s("expires_at").unwrap_or_default(),
+            renewable: v.get("renewable").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    /// The access token is past its time (and nothing can renew it).
+    pub fn expired(&self, now: i64) -> bool {
+        !self.renewable && timefmt::parse_iso(&self.expires_at).is_some_and(|t| t <= now)
+    }
+}
+
+/// What the menu and `--plain` know about the sign-in without asking anybody: read from the keychain's plain facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// No keychain here: nothing can be kept.
+    NoKeychain,
+    SignedOut,
+    SignedIn(Info),
+    /// The access token ran out and there is nothing to renew it with: signing in again is the way on.
+    Expired(Info),
+}
+
+pub fn state(vault: &dyn Vault, now: i64) -> State {
+    match vault.get(INFO) {
+        Err(_) => State::NoKeychain,
+        Ok(None) => State::SignedOut,
+        Ok(Some(t)) => match Info::parse(&t) {
+            None => State::SignedOut,
+            Some(i) if i.expired(now) => State::Expired(i),
+            Some(i) => State::SignedIn(i),
+        },
+    }
+}
+
+/// The secrets and the facts together, while a command runs.
+pub struct Session {
+    token: Token,
+    refresh: Option<Token>,
+    pub info: Info,
+}
+
+fn load(vault: &dyn Vault) -> Result<Option<Session>, VaultError> {
+    let Some(info) = vault.get(INFO)?.and_then(|t| Info::parse(&t)) else {
+        return Ok(None);
+    };
+    let Some(token) = vault.get(ACCESS)?.as_deref().and_then(Token::parse) else {
+        return Ok(None);
+    };
+    let refresh = vault.get(REFRESH)?.as_deref().and_then(Token::parse);
+    Ok(Some(Session {
+        token,
+        refresh,
+        info,
+    }))
+}
+
+fn save(vault: &dyn Vault, s: &Session) -> Result<(), VaultError> {
+    vault.set(ACCESS, s.token.secret())?;
+    match &s.refresh {
+        Some(r) => vault.set(REFRESH, r.secret())?,
+        None => vault.delete(REFRESH)?,
+    }
+    // the plain facts last: a sign-in only shows as "angemeldet" when the secrets are in
+    vault.set(INFO, &s.info.to_json())
+}
+
+fn forget(vault: &dyn Vault) -> Result<(), VaultError> {
+    // the plain facts first, so a half-done removal never shows "angemeldet" any more
+    vault.delete(INFO)?;
+    vault.delete(ACCESS)?;
+    vault.delete(REFRESH)
+}
+
+// ------------------------------------------------------------------ Wave's read routes
+
+/// Why a read did not work. [`Fail::sentence`] is what the person sees.
+#[derive(Debug, PartialEq, Eq)]
+enum Fail {
+    Network,
+    /// 401. `wrong_channel`: the token is not one for the CLI.
+    Unauthorized {
+        wrong_channel: bool,
+    },
+    /// 403
+    NotAMember,
+    /// 405
+    Method,
+    Other(u16),
+    /// A 200 with an answer that does not have the contract's shape.
+    Shape,
+}
+
+impl Fail {
+    fn sentence(&self) -> String {
+        match self {
+            Fail::Network => "Wave ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
+            Fail::Unauthorized { wrong_channel: true } => "Diese Anmeldung ist nicht für die CLI gemacht. Melde dich mit `stonewave login` neu an.".into(),
+            Fail::Unauthorized { wrong_channel: false } => "Deine Anmeldung gilt nicht mehr. Melde dich mit `stonewave login` neu an.".into(),
+            Fail::NotAMember => "Du bist in dieser Firma kein Mitglied, deshalb zeigt Wave dir nichts. Frag einen Admin der Firma.".into(),
+            Fail::Method => "Wave hat diese Anfrage dieser Version der CLI abgelehnt. Installiere die neueste Version und versuche es noch einmal.".into(),
+            Fail::Other(s) => format!("Wave hat unerwartet geantwortet (HTTP {s}). Versuche es später noch einmal."),
+            Fail::Shape => "Wave hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
+        }
+    }
+}
+
+fn read_json(
+    http: &dyn connect::Http,
+    wave: &Account,
+    path: &str,
+    token: &Token,
+) -> Result<Value, Fail> {
+    let r = http
+        .send("GET", &wave.url(path), Some(token.secret()), None)
+        .map_err(|_| Fail::Network)?;
+    match r.status {
+        200 => serde_json::from_str(&r.body).map_err(|_| Fail::Shape),
+        401 => {
+            let code = serde_json::from_str::<Value>(&r.body)
+                .map(|v| error_code(&v))
+                .unwrap_or_default();
+            Err(Fail::Unauthorized {
+                wrong_channel: code == "wrong_channel",
+            })
+        }
+        403 => Err(Fail::NotAMember),
+        405 => Err(Fail::Method),
+        s => Err(Fail::Other(s)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Me {
+    person_id: String,
+    person: String,
+    role: String,
+    company_id: String,
+    company: String,
+    slug: String,
+    expires_at: String,
+}
+
+fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, Fail> {
+    v.get(k).and_then(Value::as_str).ok_or(Fail::Shape)
+}
+
+fn parse_me(v: &Value) -> Result<Me, Fail> {
+    let m = v.get("member").ok_or(Fail::Shape)?;
+    let c = v.get("company").ok_or(Fail::Shape)?;
+    Ok(Me {
+        person_id: tame(text(m, "id")?, 80),
+        person: tame(text(m, "display_name")?, 120),
+        role: tame(text(m, "role")?, 40),
+        company_id: tame(text(c, "id")?, 80),
+        company: tame(text(c, "name")?, 120),
+        slug: tame(text(c, "slug")?, 60),
+        expires_at: tame(
+            v.get("token")
+                .and_then(|t| t.get("expires_at"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            40,
+        ),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    id: String,
+    name: String,
+    parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanyView {
+    id: String,
+    name: String,
+    slug: String,
+    member_count: u64,
+    modules: Vec<String>,
+    units: Vec<Unit>,
+}
+
+/// More than this many units or modules are cut (a hostile or broken answer must not flood the screen).
+const MAX_ITEMS: usize = 200;
+
+fn parse_company(v: &Value) -> Result<CompanyView, Fail> {
+    let list = |k: &str| v.get(k).and_then(Value::as_array).ok_or(Fail::Shape);
+    let modules = list("modules")?
+        .iter()
+        .filter_map(Value::as_str)
+        .take(MAX_ITEMS)
+        .map(|m| tame(m, 40))
+        .collect();
+    let mut units = Vec::new();
+    for u in list("units")?.iter().take(MAX_ITEMS) {
+        units.push(Unit {
+            id: tame(text(u, "id")?, 80),
+            name: tame(text(u, "name")?, 120),
+            parent_id: u
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .map(|p| tame(p, 80)),
+        });
+    }
+    Ok(CompanyView {
+        id: tame(text(v, "id")?, 80),
+        name: tame(text(v, "name")?, 120),
+        slug: tame(text(v, "slug")?, 60),
+        member_count: v
+            .get("member_count")
+            .and_then(Value::as_u64)
+            .ok_or(Fail::Shape)?,
+        modules,
+        units,
+    })
+}
+
+// ------------------------------------------------------------------ the sign-in
+
+pub struct Opts {
+    pub account: Account,
+    /// `--wave` or `STONEWAVE_WAVE_URL`, parsed.
+    pub wave: Option<Account>,
+    pub no_browser: bool,
+    pub env: fn(&str) -> Option<String>,
+}
+
+/// Where Wave is: `--wave` or `STONEWAVE_WAVE_URL`, else what the account says. There is no built-in address: a guess could send the token to the wrong place.
+fn wave_address(o: &Opts, grant: Option<&str>) -> Result<Account, String> {
+    if let Some(w) = &o.wave {
+        return Ok(w.clone());
+    }
+    let Some(from) = grant else {
+        return Err("Das Konto hat nicht gesagt, wo Wave ist. Gib die Adresse mit --wave an (oder setze STONEWAVE_WAVE_URL).".into());
+    };
+    Account::parse_as("Wave", from).map_err(|_| "Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar. Gib sie mit --wave an.".to_owned())
+}
+
+/// One plain German sentence for whatever the account refused or did wrong while signing in; never a raw code.
+fn account_sentence(e: &ConnectError) -> String {
+    match e {
+        ConnectError::Network(_) => "Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
+        ConnectError::Server(c) if c == "wave_url_not_configured" => "Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet.".into(),
+        ConnectError::Server(c) if c == "invalid_request" => "Anmelden geht noch nicht: Das Konto bietet die Anmeldung für die CLI noch nicht an.".into(),
+        ConnectError::Server(m) if m.contains("too many") => "Zu viele Versuche von dieser Adresse. Warte ein paar Minuten und versuche es noch einmal.".into(),
+        ConnectError::Server(_) => "Das Konto hat das Anmelden abgelehnt. Versuche es später noch einmal.".into(),
+        ConnectError::Protocol(_) | ConnectError::BadAddress(_) => "Das Konto hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
+    }
+}
+
+/// The name of this computer as the account wants it: it becomes the `device` of the session, and renewal must repeat it exactly, so the rule
+/// is fixed and the same on every call: lower case, only the first label (before the first dot), only `[a-z0-9-]` (anything else, non-ASCII
+/// included, is dropped), no `-` at the ends, at most 63 characters, and at least 3: a shorter name gets `-cli` appended (and an empty one
+/// becomes `cli-host`).
+pub(crate) fn device_name(host: &str) -> String {
+    let first = host.trim().split('.').next().unwrap_or("");
+    let mut n: String = first
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .take(63)
+        .collect();
+    n = n.trim_matches('-').to_owned();
+    if n.is_empty() {
+        return "cli-host".to_owned();
+    }
+    if n.len() < 3 {
+        n.push_str("-cli");
+    }
+    n
+}
+
+fn stop(ui: &mut dyn Ui, what: &str, detail: &str) -> term::Result<Outcome> {
+    ui.fail(what);
+    if !detail.is_empty() {
+        ui.note(detail);
+    }
+    ui.flush()?;
+    Ok(Outcome::Failed)
+}
+
+/// The device code sign-in, up to a session that Wave has confirmed. Nothing is stored here.
+fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Session, Outcome>> {
+    let http = (ctx.http_for)(&o.account);
+    let started = match connect::start_cli(&*http, &o.account, &device_name(ctx.host), ctx.os) {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(Err(stop(ui, &account_sentence(&e), "")?));
+        }
+    };
+    let mark = ui.mark();
+    let (link, prefilled) = started.link(&o.account);
+    ui.heading("Im Browser anmelden");
+    ui.kv("Seite", link.trim_start_matches("https://"));
+    ui.kv("Code", &started.user_code);
+    ui.kv("Wörter", &started.words.join(" · "));
+    let opened = open_link(ctx, o.no_browser, o.env, &link);
+    ui.note(match (opened, prefilled) {
+        (true, true) => "Dein Browser ist offen, der Code ist schon eingetragen. Bestätige dort.",
+        (true, false) => "Dein Browser ist offen. Gib dort den Code ein.",
+        (false, _) => "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
+    });
+    ui.note("Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.");
+    ui.blank();
+    ui.flush()?;
+    let waited = {
+        let mut pace = ui.pace();
+        connect::wait_for_approval_as(&*http, &o.account, &started, &mut *pace, Purpose::Cli)
+    };
+    ui.finish_wait(mark);
+    let waited = match waited? {
+        Ok(w) => w,
+        Err(e) => {
+            return Ok(Err(stop(ui, &account_sentence(&e), "")?));
+        }
+    };
+    match waited.end {
+        Wait::Denied => {
+            ui.fail("Nicht angemeldet: du hast abgelehnt");
+            ui.flush()?;
+            return Ok(Err(Outcome::Declined));
+        }
+        Wait::Expired => {
+            return Ok(Err(stop(
+                ui,
+                "Der Code ist abgelaufen",
+                "Starte das Anmelden noch einmal, dann gibt es einen neuen Code.",
+            )?));
+        }
+        Wait::Approved => {}
+    }
+    let approved = waited.approved.expect("approved comes with the answer");
+    let grant = approved.cli.expect("a CLI sign-in comes with its grant");
+    if approved.token.len() > MAX_CLI_TOKEN
+        || grant
+            .refresh_token
+            .as_ref()
+            .is_some_and(|r| r.len() > MAX_CLI_TOKEN)
+    {
+        return Ok(Err(stop(
+            ui,
+            "Die Anmeldung ist zu lang für den Schlüsselbund dieses Computers.",
+            "Das Konto hat ein Token geschickt, das hier nicht gespeichert werden kann. Es wurde nichts gespeichert.",
+        )?));
+    }
+    let wave = match wave_address(o, grant.wave_url.as_deref()) {
+        Ok(w) => w,
+        Err(e) => {
+            return Ok(Err(stop(ui, "Die Anmeldung kann nicht weitergehen", &e)?));
+        }
+    };
+    let mut session = Session {
+        token: approved.token,
+        refresh: grant.refresh_token,
+        info: Info {
+            account: o.account.base().to_owned(),
+            wave: wave.base().to_owned(),
+            person: String::new(),
+            company: approved.company_name,
+            expires_at: grant
+                .expires_in
+                .map(|s| timefmt::format_iso(timefmt::now_secs() + i64::try_from(s).unwrap_or(0)))
+                .unwrap_or_default(),
+            renewable: false,
+        },
+    };
+    session.info.renewable = session.refresh.is_some();
+    // Wave says who this is: that is what is shown and kept, not what the account sent along
+    let wave_http = (ctx.http_for)(&wave);
+    let me = read_json(&*wave_http, &wave, "/v1/cli/me", &session.token).and_then(|v| parse_me(&v));
+    match me {
+        Ok(me) => apply_me(&mut session.info, &me),
+        Err(f) => {
+            return Ok(Err(stop(
+                ui,
+                "Wave nimmt die Anmeldung nicht an",
+                &f.sentence(),
+            )?));
+        }
+    }
+    Ok(Ok(session))
+}
+
+fn apply_me(info: &mut Info, me: &Me) {
+    info.person = me.person.clone();
+    info.company = me.company.clone();
+    if !me.expires_at.is_empty() {
+        info.expires_at = me.expires_at.clone();
+    }
+}
+
+/// `stonewave login`.
+pub fn login(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault, o: &Opts) -> term::Result<Outcome> {
+    ui.banner()?;
+    ui.kv("an", &o.account.host_text());
+    ui.blank();
+    let session = match sign_in(ctx, ui, o)? {
+        Ok(s) => s,
+        Err(outcome) => return Ok(outcome),
+    };
+    ui.ok(
+        "Angemeldet",
+        &format!("{} · {}", session.info.person, session.info.company),
+    );
+    match save(vault, &session) {
+        Ok(()) => {
+            ui.note("Gemerkt im Schlüsselbund dieses Computers; beim nächsten Mal musst du dich nicht wieder anmelden.");
+            ui.note("Abmelden: `stonewave logout`.");
+            ui.flush()?;
+            Ok(Outcome::Done)
+        }
+        Err(e) => {
+            // a half-written entry must not look like a sign-in
+            let _ = forget(vault);
+            ui.warn(&format!(
+                "Aber nicht gemerkt: {}. Auf diesem Computer meldest du dich bei jedem Aufruf neu an.",
+                e.0
+            ));
+            ui.flush()?;
+            Ok(Outcome::Failed)
+        }
+    }
+}
+
+/// `stonewave logout`: the local entries are deleted and the account is asked to end the sign-in.
+pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result<Outcome> {
+    let session = match load(vault) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            // nothing complete is there; leftovers of a broken state are removed all the same
+            let _ = forget(vault);
+            ui.ok("Abgemeldet", "Du warst nicht angemeldet.");
+            ui.flush()?;
+            return Ok(Outcome::Done);
+        }
+        Err(e) => {
+            return stop(
+                ui,
+                "Abmelden nicht möglich",
+                &format!(
+                    "{}. Es ist auch nichts gespeichert, das jemand lesen könnte.",
+                    e.0
+                ),
+            );
+        }
+    };
+    if let Err(e) = forget(vault) {
+        return stop(
+            ui,
+            "Das Abmelden ging nicht durch",
+            &format!("Der Schlüsselbund sagt: {}. Versuche es noch einmal.", e.0),
+        );
+    }
+    // the account ends the session only for the renewal token (the access token alone ends nothing but itself), and an access token
+    // is good for minutes: so an old one is renewed first. Only a 200 or 204 counts as "ended"; a 401 never does.
+    let mut session = session;
+    let ended = match Account::parse(&session.info.account) {
+        Ok(acct) => {
+            let http = (ctx.http_for)(&acct);
+            let call = |s: &Session| {
+                let body = match &s.refresh {
+                    Some(r) => json!({ "refresh_token": r.secret() }),
+                    None => json!({}),
+                }
+                .to_string();
+                http.send(
+                    "POST",
+                    &acct.url("/v1/auth/logout"),
+                    Some(s.token.secret()),
+                    Some(&body),
+                )
+            };
+            let old = timefmt::parse_iso(&session.info.expires_at)
+                .is_some_and(|t| t <= timefmt::now_secs());
+            if old {
+                // nothing is kept again: the vault was emptied above
+                let _ = renew(ctx, &mut session, None);
+            }
+            let mut r = call(&session);
+            if matches!(&r, Ok(x) if x.status == 401)
+                && !old
+                && renew(ctx, &mut session, None).is_some()
+            {
+                r = call(&session);
+            }
+            matches!(r, Ok(x) if (x.status == 200 || x.status == 204) && session.refresh.is_some())
+        }
+        Err(_) => false,
+    };
+    if ended {
+        ui.ok("Abgemeldet", "Hier gelöscht und im Konto beendet.");
+        ui.flush()?;
+        Ok(Outcome::Done)
+    } else {
+        ui.ok("Abgemeldet", "Hier gelöscht.");
+        ui.warn("Im Konto ließ sich die Anmeldung nicht beenden; sie läuft von selbst ab (das Zugriffs-Token nach Minuten, die Erneuerung nach 30 Tagen ohne Nutzung, Standard des Kontos).");
+        ui.flush()?;
+        Ok(Outcome::Failed)
+    }
+}
+
+// ------------------------------------------------------------------ reading with the session
+
+/// Renews the access token with the renewal token (`POST /v1/auth/refresh`, the account's own route). None when that does not work.
+fn renew(ctx: &Ctx<'_>, s: &mut Session, vault: Option<&dyn Vault>) -> Option<()> {
+    let refresh = s.refresh.clone()?;
+    let acct = Account::parse(&s.info.account).ok()?;
+    let http = (ctx.http_for)(&acct);
+    let body =
+        json!({ "refresh_token": refresh.secret(), "device": device_name(ctx.host) }).to_string();
+    let r = http
+        .send("POST", &acct.url("/v1/auth/refresh"), None, Some(&body))
+        .ok()?;
+    if r.status != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&r.body).ok()?;
+    let token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .and_then(Token::parse)?;
+    // a renewal token that is there but unusable ends the renewal (the person is told to sign in again), nothing is changed
+    let refresh = match v.get("refresh_token").filter(|r| !r.is_null()) {
+        None => None,
+        Some(r) => Some(r.as_str().and_then(Token::parse)?),
+    };
+    s.token = token;
+    // a renewal token is used once: the new one replaces it
+    s.refresh = refresh;
+    s.info.renewable = s.refresh.is_some();
+    if let Some(n) = v.get("expires_in").and_then(Value::as_u64) {
+        s.info.expires_at =
+            timefmt::format_iso(timefmt::now_secs() + i64::try_from(n).unwrap_or(0));
+    }
+    if let Some(v) = vault {
+        let _ = save(v, s);
+    }
+    Some(())
+}
+
+/// One authenticated read. A 401 first tries the renewal, once.
+fn get(
+    ctx: &Ctx<'_>,
+    s: &mut Session,
+    vault: Option<&dyn Vault>,
+    path: &str,
+) -> Result<Value, Fail> {
+    let wave = Account::parse_as("Wave", &s.info.wave).map_err(|_| Fail::Shape)?;
+    let http = (ctx.http_for)(&wave);
+    match read_json(&*http, &wave, path, &s.token) {
+        Err(Fail::Unauthorized {
+            wrong_channel: false,
+        }) if renew(ctx, s, vault).is_some() => read_json(&*http, &wave, path, &s.token),
+        other => other,
+    }
+}
+
+/// What the typed read commands need: the kept sign-in, or (without a keychain, with a person present) a sign-in for this run.
+pub struct Reader<'a> {
+    pub ctx: &'a Ctx<'a>,
+    pub vault: &'a dyn Vault,
+    pub opts: &'a Opts,
+}
+
+impl Reader<'_> {
+    /// The session to read with, and whether it is kept (`Some(vault)`) or lasts for this run only.
+    fn session(&self, ui: Option<&mut dyn Ui>) -> Result<(Session, Option<&dyn Vault>), String> {
+        match load(self.vault) {
+            Ok(Some(mut s)) => {
+                // a flag or STONEWAVE_WAVE_URL beats the kept address, for this run
+                if let Some(w) = &self.opts.wave {
+                    s.info.wave = w.base().to_owned();
+                }
+                if s.info.expired(timefmt::now_secs()) {
+                    return Err(
+                        "Deine Anmeldung ist abgelaufen. Melde dich mit `stonewave login` neu an."
+                            .into(),
+                    );
+                }
+                Ok((s, Some(self.vault)))
+            }
+            Ok(None) => Err("Du bist nicht angemeldet. `stonewave login` meldet dich an.".into()),
+            Err(e) => match ui {
+                None => Err(format!(
+                    "Dieser Computer hat keinen Schlüsselbund ({}), deshalb merkt sich die CLI keine Anmeldung. Starte den Befehl in einem Terminal, dann meldest du dich für diesen Aufruf an.",
+                    e.0
+                )),
+                Some(ui) => {
+                    ui.note(&format!(
+                        "Dieser Computer hat keinen Schlüsselbund ({}). Du meldest dich nur für diesen Aufruf an; gemerkt wird nichts.",
+                        e.0
+                    ));
+                    match sign_in(self.ctx, ui, self.opts) {
+                        Ok(Ok(s)) => Ok((s, None)),
+                        Ok(Err(_)) => Err("Du bist nicht angemeldet.".into()),
+                        Err(_) => Err("Das Anmelden wurde abgebrochen.".into()),
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn whoami(&self, ui: Option<&mut dyn Ui>) -> Result<Me, String> {
+        let (mut s, kept) = self.session(ui)?;
+        let v = get(self.ctx, &mut s, kept, "/v1/cli/me").map_err(|f| f.sentence())?;
+        let me = parse_me(&v).map_err(|f| f.sentence())?;
+        if let Some(vault) = kept {
+            // the facts on the start page follow what Wave says now
+            apply_me(&mut s.info, &me);
+            let _ = vault.set(INFO, &s.info.to_json());
+        }
+        Ok(me)
+    }
+
+    pub fn company(&self, ui: Option<&mut dyn Ui>) -> Result<CompanyView, String> {
+        let (mut s, kept) = self.session(ui)?;
+        let v = get(self.ctx, &mut s, kept, "/v1/cli/company").map_err(|f| f.sentence())?;
+        parse_company(&v).map_err(|f| f.sentence())
+    }
+}
+
+// ------------------------------------------------------------------ what is shown
+
+pub fn whoami_json(me: &Me) -> String {
+    json!({
+        "schema": "stonewave.whoami/1",
+        "person": { "id": me.person_id, "name": me.person, "role": me.role },
+        "company": { "id": me.company_id, "name": me.company, "slug": me.slug },
+        "expires_at": if me.expires_at.is_empty() { Value::Null } else { json!(me.expires_at) },
+    })
+    .to_string()
+}
+
+pub fn whoami_text(me: &Me) -> String {
+    let until = if me.expires_at.is_empty() {
+        String::new()
+    } else {
+        format!(", gültig bis {}", timefmt::date_of(&me.expires_at))
+    };
+    format!(
+        "Angemeldet als {} ({}) in {}{until}.\n",
+        me.person, me.role, me.company
+    )
+}
+
+pub fn company_json(c: &CompanyView) -> String {
+    json!({
+        "schema": "stonewave.company/1",
+        "id": c.id, "name": c.name, "slug": c.slug, "member_count": c.member_count,
+        "modules": c.modules,
+        "units": c.units.iter().map(|u| json!({"id": u.id, "name": u.name, "parent_id": u.parent_id})).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+pub fn company_text(c: &CompanyView) -> String {
+    let mut o = format!("Firma: {}\n", c.name);
+    o.push_str(&format!("Mitglieder: {}\n", c.member_count));
+    if c.modules.is_empty() {
+        o.push_str("Module: keine\n");
+    } else {
+        o.push_str(&format!("Module: {}\n", c.modules.join(", ")));
+    }
+    if c.units.is_empty() {
+        o.push_str("Einheiten: keine\n");
+    } else {
+        o.push_str(&format!("Einheiten ({}):\n", c.units.len()));
+        // children under their parent; a unit whose parent is not in the list stands at the top, and a loop cannot go on for ever
+        let known = |id: &str| c.units.iter().any(|u| u.id == id);
+        let mut seen: Vec<&str> = Vec::new();
+        fn walk<'a>(
+            c: &'a CompanyView,
+            parent: Option<&str>,
+            depth: usize,
+            known: &dyn Fn(&str) -> bool,
+            seen: &mut Vec<&'a str>,
+            o: &mut String,
+        ) {
+            for u in &c.units {
+                let top = match (&u.parent_id, parent) {
+                    (None, None) => true,
+                    (Some(p), None) => !known(p),
+                    _ => false,
+                };
+                let child = parent.is_some() && u.parent_id.as_deref() == parent;
+                if (top || child) && !seen.contains(&u.id.as_str()) && depth < 8 {
+                    seen.push(&u.id);
+                    o.push_str(&format!("{}{}\n", "  ".repeat(depth + 1), u.name));
+                    walk(c, Some(&u.id), depth + 1, known, seen, o);
+                }
+            }
+        }
+        walk(c, None, 0, &known, &mut seen, &mut o);
+    }
+    o
+}
+
+// ------------------------------------------------------------------ the typed commands
+
+pub const HELP: &str = "\
+Usage: stonewave login | logout | whoami [--json] | company show [--json]
+
+  login             Sign in once with your Stonewave account (the browser opens, the four words stay on the screen)
+  logout            Delete the sign-in from this computer and end it in the account
+  whoami            Who you are and which company: `--json` prints {schema: \"stonewave.whoami/1\", person, company, expires_at}
+  company show      Name, members, modules and units of your company: `--json` prints `stonewave.company/1`
+
+The sign-in lives only in the keychain of this computer (never in a file or the environment). Without a keychain nothing is kept and
+you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show).
+Exit codes: 0 done, 1 not signed in or Wave said no (one sentence on stderr), 2 wrong command line.
+";
+
+struct Args {
+    cmd: Cmd,
+    json: bool,
+    account: Option<String>,
+    wave: Option<String>,
+    no_browser: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cmd {
+    Login,
+    Logout,
+    Whoami,
+    CompanyShow,
+    Help,
+}
+
+fn parse(raw: &[String]) -> Result<Args, String> {
+    let mut a = Args {
+        cmd: Cmd::Help,
+        json: false,
+        account: None,
+        wave: None,
+        no_browser: false,
+    };
+    let mut it = raw.iter();
+    let mut words: Vec<&str> = Vec::new();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = |name: &str| {
+            inline
+                .clone()
+                .or_else(|| it.next().cloned())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
+        match flag {
+            "-h" | "--help" | "help" => return Ok(a),
+            "--json" => a.json = true,
+            "--no-browser" => a.no_browser = true,
+            "--account" => a.account = Some(value("--account")?),
+            "--wave" => a.wave = Some(value("--wave")?),
+            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
+            w => words.push(w),
+        }
+    }
+    a.cmd = match words.as_slice() {
+        ["login"] => Cmd::Login,
+        ["logout"] => Cmd::Logout,
+        ["whoami"] => Cmd::Whoami,
+        ["company", "show"] => Cmd::CompanyShow,
+        ["company"] => return Err("company needs `show`".into()),
+        ["company", other, ..] => return Err(format!("unknown command company {other}")),
+        _ => return Err("unexpected arguments".into()),
+    };
+    if a.json && !matches!(a.cmd, Cmd::Whoami | Cmd::CompanyShow) {
+        return Err("--json only works with whoami and company show".into());
+    }
+    Ok(a)
+}
+
+fn env_url(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Whether a person is looking at the screen (a terminal for both ends): only then a command may ask for a sign-in.
+fn person_present() -> bool {
+    use crossterm::tty::IsTty;
+    std::io::stdin().is_tty() && std::io::stdout().is_tty()
+}
+
+pub fn main(raw: &[String]) -> ExitCode {
+    let args = match parse(raw) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("stonewave: {e}\nTry `stonewave login --help`.");
+            return ExitCode::from(2);
+        }
+    };
+    if args.cmd == Cmd::Help {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if super::running_as_root() {
+        eprintln!(
+            "stonewave: run this as your normal user, not as root (the sign-in belongs to a person)."
+        );
+        return ExitCode::from(2);
+    }
+    let account = {
+        let raw = args
+            .account
+            .clone()
+            .or_else(|| env_url("STONEWAVE_ACCOUNT_URL"))
+            .unwrap_or_else(|| connect::DEFAULT_ACCOUNT.to_owned());
+        match Account::parse(&raw) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("stonewave: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let wave = match args.wave.clone().or_else(|| env_url("STONEWAVE_WAVE_URL")) {
+        None => None,
+        Some(w) => match Account::parse_as("Wave", &w) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("stonewave: {e}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let dirs = match Dirs::system() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("stonewave: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let host = Host::detect(None, None, None);
+    let system = exec::System;
+    let ctx = Ctx {
+        dirs: &dirs,
+        exec: &system,
+        http_for: &real_http,
+        host: &host.name,
+        os: &host.os,
+        timing: Timing::default(),
+    };
+    let vault = Keychain::system();
+    let opts = Opts {
+        account,
+        wave,
+        no_browser: args.no_browser,
+        env: super::connect_flow::real_env,
+    };
+    match args.cmd {
+        Cmd::Login | Cmd::Logout => with_screen(&args, |ui| match args.cmd {
+            Cmd::Login => login(&ctx, ui, &vault, &opts),
+            _ => logout(&ctx, ui, &vault),
+        }),
+        Cmd::Whoami | Cmd::CompanyShow => {
+            let reader = Reader {
+                ctx: &ctx,
+                vault: &vault,
+                opts: &opts,
+            };
+            // a sign-in for this run only happens where there is no keychain, a person is there and nobody asked for JSON
+            let inline = !args.json && person_present();
+            let show = |out: Result<String, String>| match out {
+                Ok(t) => {
+                    print!("{t}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("stonewave: {e}");
+                    ExitCode::from(1)
+                }
+            };
+            let run = |ui: Option<&mut dyn Ui>| -> Result<String, String> {
+                match args.cmd {
+                    Cmd::Whoami => reader.whoami(ui).map(|me| {
+                        if args.json {
+                            format!("{}\n", whoami_json(&me))
+                        } else {
+                            whoami_text(&me)
+                        }
+                    }),
+                    _ => reader.company(ui).map(|c| {
+                        if args.json {
+                            format!("{}\n", company_json(&c))
+                        } else {
+                            company_text(&c)
+                        }
+                    }),
+                }
+            };
+            if inline && vault.get(INFO).is_err() {
+                // no keychain: the sign-in screens, then the answer
+                let mut term = match term::Term::open(&term::Options::default()) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("stonewave: cannot start: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                crate::ui::set_german(true);
+                let mut ui = super::ui::TermUi::new(&mut term);
+                let out = run(Some(&mut ui));
+                drop(term);
+                show(out)
+            } else {
+                show(run(None))
+            }
+        }
+        Cmd::Help => unreachable!("handled above"),
+    }
+}
+
+/// The screens of `login` and `logout`: the terminal, German, and the exit code from what happened.
+fn with_screen(args: &Args, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>) -> ExitCode {
+    let _ = args;
+    crate::ui::set_german(true);
+    let mut term = match term::Term::open(&term::Options::default()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("stonewave: cannot start: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = {
+        let mut ui = super::ui::TermUi::new(&mut term);
+        f(&mut ui)
+    };
+    drop(term);
+    match result {
+        Ok(Outcome::Done) => ExitCode::SUCCESS,
+        Ok(Outcome::Declined | Outcome::Failed) => ExitCode::from(1),
+        Err(term::Error::Interrupted) => {
+            eprintln!("\n  abgebrochen. Es wurde nichts gespeichert.");
+            ExitCode::from(130)
+        }
+        Err(term::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(term::Error::Io(e)) => {
+            eprintln!("stonewave: {}", super::key::scrub(&e.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

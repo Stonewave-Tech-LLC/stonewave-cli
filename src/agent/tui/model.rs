@@ -13,6 +13,7 @@ use super::profile::{Profile, plain_word};
 use super::report::{self, Report};
 use super::service::{self, ServiceState};
 use super::start::{AREAS, Area, ROOT_AREAS, ServerState};
+use crate::agent::signin::State;
 
 /// Where Wave is when nothing else is known (the wizard offers it, editable).
 pub const DEFAULT_WAVE: &str = "https://wave-dev.preview.stonewavetech.com";
@@ -165,6 +166,8 @@ pub struct Snapshot {
     pub host: String,
     /// Whether this computer is set up as a server (read without root where possible).
     pub server: ServerState,
+    /// Whether somebody is signed in (the plain facts from the keychain; no secret, no network).
+    pub sign_in: State,
 }
 
 impl Snapshot {
@@ -244,6 +247,10 @@ pub enum Await {
     Probe,
     /// A command whose output goes on a screen of its own.
     Show(String),
+    /// Like `Show`, and the lists are read again afterwards (the sign-in may have changed).
+    ShowAndRefresh(String),
+    /// `stonewave login` has the terminal; afterwards the sign-in is read again.
+    SignIn,
     /// Something that just needs a line saying it worked.
     Told(String),
     Foreground,
@@ -358,6 +365,10 @@ pub enum Screen {
     },
     /// Company, fleet and sign-in: one plain sentence, nothing to press.
     Info(Area),
+    /// Signed in: who, which company, and the two things to do (sign out, sign in again).
+    Account {
+        cursor: usize,
+    },
     /// The tool: version, where it lives, help.
     Tool {
         cursor: usize,
@@ -396,6 +407,9 @@ pub struct Confirm {
     /// A second question that follows a "Ja" (revoke asks twice); the effect only runs after the last one.
     pub again: Option<Box<Confirm>>,
 }
+
+/// The entries of the page of a signed-in person: sign in again, sign out.
+pub const ACCOUNT_ENTRIES: usize = 2;
 
 /// How many entries the main screen has besides the agents: add, connect, status, quit.
 pub const MAIN_EXTRAS: usize = 4;
@@ -859,7 +873,14 @@ impl App {
     /// The menu as `stonewave` opens it: the start page, with the agents page one step above.
     pub fn start(snap: Snapshot) -> App {
         let mut app = App::new(snap);
-        app.stack = vec![Screen::Start { cursor: 0 }];
+        // nobody signed in (and this computer can keep a sign-in): the cursor waits on "Anmelden", so Enter is all it takes
+        let cursor = match app.snap.sign_in {
+            State::SignedOut | State::Expired(_) if !app.snap.root => {
+                AREAS.iter().position(|a| *a == Area::SignIn).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        app.stack = vec![Screen::Start { cursor }];
         app
     }
 
@@ -911,6 +932,7 @@ impl App {
             Screen::Start { cursor } => self.key_start(cursor, key),
             Screen::Server { cursor } => self.key_server(cursor, key),
             Screen::Info(area) => self.key_info(area, key),
+            Screen::Account { cursor } => self.key_account(cursor, key),
             Screen::Tool { cursor } => self.key_tool(cursor, key),
             Screen::Report(r) => self.key_report(*r, key),
             Screen::Main { cursor } => self.key_main(cursor, key),
@@ -969,7 +991,31 @@ impl App {
                 self.stack.push(Screen::Server { cursor: 0 });
                 vec![]
             }
-            Area::Company | Area::Fleet | Area::SignIn => {
+            Area::SignIn => match self.snap.sign_in {
+                // signed in: who it is and what can be done; otherwise Enter signs in straight away, no page in between
+                State::SignedIn(_) => {
+                    self.stack.push(Screen::Account { cursor: 0 });
+                    vec![]
+                }
+                State::NoKeychain => {
+                    self.stack.push(Screen::Info(area));
+                    vec![]
+                }
+                State::SignedOut | State::Expired(_) => self.sign_in(),
+            },
+            Area::Company => match self.snap.sign_in {
+                State::SignedIn(_) => self.capture(
+                    "Firma",
+                    vec!["company".into(), "show".into()],
+                    Await::ShowAndRefresh("Firma".into()),
+                    "Die Firma wird gelesen …",
+                ),
+                _ => {
+                    self.stack.push(Screen::Info(area));
+                    vec![]
+                }
+            },
+            Area::Fleet => {
                 self.stack.push(Screen::Info(area));
                 vec![]
             }
@@ -980,12 +1026,55 @@ impl App {
         }
     }
 
-    /// Company, fleet and sign-in: nothing to press. Esc goes back; every other key does nothing.
+    /// Company, fleet and sign-in without a sign-in to use: Esc goes back; Enter signs in where that makes sense (the company page,
+    /// when this computer can keep a sign-in); every other key does nothing.
     fn key_info(&mut self, area: Area, key: Key) -> Vec<Effect> {
         if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
             return vec![];
         }
+        if key == Key::Enter
+            && area == Area::Company
+            && matches!(self.snap.sign_in, State::SignedOut | State::Expired(_))
+        {
+            return self.sign_in();
+        }
         self.stack.push(Screen::Info(area));
+        vec![]
+    }
+
+    /// The sign-in: `stonewave login` with the terminal. The device code stays on the screen while the browser is open.
+    fn sign_in(&mut self) -> Vec<Effect> {
+        self.awaiting = Await::SignIn;
+        vec![Effect::Interactive {
+            args: vec!["login".into()],
+        }]
+    }
+
+    /// Signed in: "Neu anmelden" and "Abmelden …" (a question with Nein as the default).
+    fn key_account(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
+        if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
+            return vec![];
+        }
+        let cursor = App::move_cursor(cursor, ACCOUNT_ENTRIES, key);
+        self.stack.push(Screen::Account { cursor });
+        if key != Key::Enter {
+            return vec![];
+        }
+        if cursor == 0 {
+            return self.sign_in();
+        }
+        self.confirm(
+            "Abmelden".into(),
+            vec![
+                "Das Werkzeug vergisst deine Anmeldung auf diesem Computer und beendet sie im Konto.".into(),
+                "Agenten und Server bleiben, wie sie sind.".into(),
+            ],
+            Effect::Capture {
+                title: "Abmelden".into(),
+                args: vec!["logout".into()],
+            },
+            Await::ShowAndRefresh("Abmelden".into()),
+        );
         vec![]
     }
 
@@ -2077,6 +2166,14 @@ impl App {
                     lines,
                     scroll: 0,
                 }),
+                Await::ShowAndRefresh(title) => {
+                    self.stack.push(Screen::Output {
+                        title,
+                        lines,
+                        scroll: 0,
+                    });
+                    return vec![Effect::Refresh];
+                }
                 Await::Report(kind) => match read_report(kind, &lines) {
                     Some(r) => {
                         if kind != ReportKind::Status {
@@ -2120,6 +2217,17 @@ impl App {
                 _ => {}
             },
             Event::Returned { code } => match awaiting {
+                Await::SignIn => {
+                    if code == 0 {
+                        self.say(Level::Ok, "Angemeldet.");
+                    } else {
+                        self.say(
+                            Level::Warn,
+                            "Das Anmelden hat nicht geklappt. Mit Enter kannst du es noch einmal versuchen.",
+                        );
+                    }
+                    return vec![Effect::Refresh];
+                }
                 Await::Connect => {
                     // also when the command says it failed: a late step (the entry in the program) can fail after the agent and its
                     // key were made, and then the agent is there all the same

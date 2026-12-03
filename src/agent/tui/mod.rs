@@ -108,7 +108,8 @@ fn run_effects(
                 con.suspend();
                 let code = world.interactive(&args);
                 // a sign-in that worked has nothing left to read: the menu comes straight back
-                let signed_in = args.starts_with(&["agent".to_owned(), "connect".to_owned()]);
+                let signed_in = args.starts_with(&["agent".to_owned(), "connect".to_owned()])
+                    || args == ["login".to_owned()];
                 con.resume(!(code == 0 && signed_in));
                 Event::Returned { code }
             }
@@ -649,7 +650,26 @@ pub fn snapshot(
             crate::status::Access::Missing => start::ServerState::NotSetUp,
             crate::status::Access::Denied => start::ServerState::Unreadable,
         },
+        sign_in: sign_in_state(),
     }
+}
+
+/// Set once the keychain has said "not here": it will not say otherwise while this menu runs, and asking again costs time.
+static NO_KEYCHAIN: AtomicBool = AtomicBool::new(false);
+
+/// Who is signed in, from the plain facts in the keychain (no secret is read, nothing goes over the network).
+fn sign_in_state() -> super::signin::State {
+    if NO_KEYCHAIN.load(Ordering::Relaxed) {
+        return super::signin::State::NoKeychain;
+    }
+    let s = super::signin::state(
+        &super::vault::Keychain::system(),
+        super::timefmt::now_secs(),
+    );
+    if s == super::signin::State::NoKeychain {
+        NO_KEYCHAIN.store(true, Ordering::Relaxed);
+    }
+    s
 }
 
 /// Whether the full-screen menu can run here.

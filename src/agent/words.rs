@@ -38,13 +38,16 @@ pub const AREA_TOOL: &str = "Werkzeug";
 pub const ROOT_ONLY_SERVER: &str = "Als root zeigt das Menü nur den Server-Bereich.";
 
 /// One plain sentence per area that has nothing to press yet. No dead buttons: the page says this and offers Esc.
-pub const COMPANY_SOON: &str =
-    "Hier siehst du bald deine Firma in Wave: ihren Namen, die Teams und die Mitglieder.";
+pub const COMPANY_SIGN_IN: &str = "Hier siehst du deine Firma in Wave: ihren Namen, die Mitglieder, die Module und die Einheiten. Dafür musst du dich einmal anmelden.";
 pub const FLEET_SOON: &str = "Hier siehst du bald alle Agenten deiner Firma: wer online ist, woran er arbeitet und was auf eine Freigabe wartet.";
-pub const SIGN_IN_SOON: &str = "Hier meldest du dich bald einmal mit deinem Stonewave-Konto an; danach zeigen Firma und Flotte ihre Daten.";
-pub const READ_ACCESS_MISSING: &str =
-    "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.";
-pub const SIGN_IN_MISSING: &str = "Kommt bald: Die Anmeldung für das ganze Menü wird gerade gebaut. Einen einzelnen Agenten meldest du schon jetzt unter „Agenten“ an.";
+pub const SIGN_IN_PROMPT: &str =
+    "Drücke Enter: Der Browser öffnet sich, du bestätigst dort den Code, der hier stehen bleibt.";
+pub const FLEET_MISSING: &str = "Kommt als Nächstes. Die Anmeldung dafür gibt es schon: Sobald die Flotte da ist, siehst du sie hier ohne neue Anmeldung.";
+pub const NO_KEYCHAIN: &str = "Dieser Computer hat keinen Schlüsselbund, deshalb merkt sich das Werkzeug keine Anmeldung. `stonewave whoami` und `stonewave company show` melden dich dann für den einen Aufruf an.";
+pub const SIGNED_IN: &str = "angemeldet";
+pub const SIGN_IN_EXPIRED: &str = "Anmeldung abgelaufen";
+pub const SIGN_IN_AGAIN: &str = "Neu anmelden";
+pub const SIGN_OUT: &str = "Abmelden …";
 
 // server area
 pub const SRV_CHECK: &str = "Prüfen";

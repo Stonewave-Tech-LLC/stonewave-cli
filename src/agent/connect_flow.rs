@@ -53,7 +53,17 @@ fn mmss(d: Duration) -> String {
 /// Opens the link in the person's browser, if there is one to open: not on a server over ssh with no display. The link is made from the
 /// account's own address here, never run through a shell.
 fn open_browser(ctx: &Ctx<'_>, o: &ConnectOpts, url: &str) -> bool {
-    if o.no_browser || !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
+    open_link(ctx, o.no_browser, o.env, url)
+}
+
+/// [`open_browser`] for the commands that have no [`ConnectOpts`] (`stonewave login`).
+pub(super) fn open_link(
+    ctx: &Ctx<'_>,
+    no_browser: bool,
+    env: fn(&str) -> Option<String>,
+    url: &str,
+) -> bool {
+    if no_browser || !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") {
         return false;
     }
     let (program, args): (&str, Vec<String>) = match ctx.dirs.os {
@@ -63,7 +73,7 @@ fn open_browser(ctx: &Ctx<'_>, o: &ConnectOpts, url: &str) -> bool {
             vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
         ),
         Os::Linux => {
-            if (o.env)("DISPLAY").is_none() && (o.env)("WAYLAND_DISPLAY").is_none() {
+            if env("DISPLAY").is_none() && env("WAYLAND_DISPLAY").is_none() {
                 return false;
             }
             ("xdg-open", vec![url.to_owned()])

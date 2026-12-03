@@ -53,5 +53,16 @@ This tool will give software agents scoped access to servers, so we take reports
   process (same start time and the expected program name, `powershell` or `node`); an id that fails the check is left alone and
   reported as stale. No process is ever ended by its name or its command line, and on Linux and macOS only `systemctl --user` and
   `launchctl` are used on this tool's own unit or label.
+- `login` signs in to the Stonewave account with a device code (`POST /v1/device/code` with `purpose: "cli"`, `POST /v1/device/token`) and then asks Wave who it
+  is (`GET /v1/cli/me`). **Where the sign-in lives:** the token (and the renewal token, when the account sends one) is kept **only in the system's keychain**: Windows
+  Credential Manager, macOS Keychain, the Secret Service on Linux (through the `keyring` crate, no `libdbus`, so the static Linux build stays static). It is never
+  written to a file, an environment variable, a log, a command line or any output; the facts the menu shows (name, company, expiry) are a third keychain entry that holds no
+  secret. The token is read-only (role `cli_read`, GET only), short-lived, and handed to `curl` on stdin like the other secrets. Where there is no keychain (a server
+  without a session bus, a locked keychain that does not answer within 10 seconds, `STONEWAVE_KEYCHAIN=off`) nothing is stored: `login` says so, and `whoami` and
+  `company show` sign in for that one call on a terminal and refuse to ask anybody else. When Wave answers 401 the CLI renews once with the renewal token
+  (`POST /v1/auth/refresh`); a renewal token is used once and replaced. `logout` deletes the three entries first and then asks the account to end the sign-in
+  (`POST /v1/auth/logout`, with the renewal token in the body, because the account ends a session only for that token; an access token that ran out is
+  renewed first). Only a 200 or 204 counts as "ended"; a 401 or an unreachable account is reported as not ended, and the tokens then run out by themselves. `whoami` and `company show` only send `GET` to
+  `/v1/cli/me` and `/v1/cli/company`; a 401 or 403 becomes one German sentence, never a code.
 - `status` and `doctor` read local files and run report-only commands; `doctor` also opens one TCP connection to
   `account.stonewavetech.com:443` without sending data.
