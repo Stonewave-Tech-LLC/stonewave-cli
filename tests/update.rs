@@ -100,13 +100,28 @@ fn good_release(dir: &Path, content: &[u8]) {
 }
 
 fn run(program: &Path, rel: &Path, args: &[&str]) -> Output {
-    Command::new(program)
-        .args(args)
-        .env("STONEWAVE_UPDATE_TEST_DIR", rel)
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("the program runs")
+    output_of(
+        Command::new(program)
+            .args(args)
+            .env("STONEWAVE_UPDATE_TEST_DIR", rel)
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null()),
+    )
+}
+
+/// Runs a program these tests just copied. On Linux a test that writes a file and starts it at once can meet ETXTBSY ("Text file
+/// busy"): another test thread forked in between and its child still holds the write descriptor until its own exec. That is a race
+/// of the test harness, not of the program, so the start is tried again for up to two seconds. Any other error still fails.
+fn output_of(cmd: &mut Command) -> Output {
+    for _ in 0..200 {
+        match cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            other => return other.expect("the program runs"),
+        }
+    }
+    cmd.output().expect("the program runs")
 }
 
 fn out(o: &Output) -> String {
@@ -399,7 +414,7 @@ fn on_linux_a_good_download_replaces_the_program_in_one_step() {
     }
     assert_eq!(std::fs::read(s.program()).unwrap(), new);
     // it is the new program now, and it can run
-    let v = Command::new(s.program()).arg("--version").output().unwrap();
+    let v = output_of(Command::new(s.program()).arg("--version"));
     assert_eq!(
         out(&v).trim(),
         format!("stonewave {NEW_VERSION} ({NEW_COMMIT})")
