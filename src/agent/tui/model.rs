@@ -846,6 +846,9 @@ pub fn install_hint(e: Engine) -> &'static str {
 
 // ------------------------------------------------------------------ the app
 
+/// Idle ticks (5 s each) between two reads of the fleet after one failed: 60 s.
+pub const FLEET_RETRY_TICKS: u32 = 12;
+
 #[derive(Debug, Clone)]
 pub struct App {
     pub snap: Snapshot,
@@ -853,6 +856,8 @@ pub struct App {
     pub notice: Option<(Level, String)>,
     pub busy: Option<String>,
     pub quit: bool,
+    /// Idle ticks to wait before the fleet is read again after a failed read (a frozen screen is the worst case, so no hammering).
+    pub fleet_wait: u32,
     /// While the banner plays: where the crest of the wave is.
     pub crest: Option<f32>,
     /// Whether an environment variable is set in the menu's own shell (never its value).
@@ -877,6 +882,7 @@ impl App {
             stack: vec![Screen::Main { cursor: 0 }],
             notice: None,
             busy: None,
+            fleet_wait: 0,
             quit: false,
             crest: None,
             env_probe: real_env_probe,
@@ -1038,6 +1044,7 @@ impl App {
                         link: None,
                     });
                     // the first read shows a line while it runs; a later one just replaces what is there
+                    self.fleet_wait = 0;
                     if self.snap.fleet == FleetState::Unknown {
                         self.busy = Some(words::FLEET_LOADING.into());
                     }
@@ -1085,6 +1092,15 @@ impl App {
         if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
             return vec![];
         }
+        let mut fx = vec![];
+        // a key on a page that could not be read is a new try
+        if matches!(
+            self.snap.fleet,
+            FleetState::Failed(_) | FleetState::Unavailable
+        ) {
+            self.fleet_wait = 0;
+            fx.push(Effect::FetchFleet);
+        }
         let items = match &self.snap.fleet {
             FleetState::Loaded(f) => f.approvals.clone(),
             _ => Vec::new(),
@@ -1092,7 +1108,6 @@ impl App {
         let cursor =
             App::move_cursor(cursor, items.len().max(1), key).min(items.len().saturating_sub(1));
         let mut link = link;
-        let mut fx = vec![];
         if key == Key::Enter
             && let Some(a) = items.get(cursor)
         {
@@ -1108,6 +1123,18 @@ impl App {
     }
 
     /// The fleet is read again where it is shown: on the start page and the fleet page, when somebody is signed in.
+    /// One idle tick: whether the fleet is read now. After a failed read it waits `FLEET_RETRY_TICKS` ticks (60 s).
+    pub fn fleet_tick(&mut self) -> bool {
+        if !self.wants_fleet() {
+            return false;
+        }
+        if self.fleet_wait > 0 {
+            self.fleet_wait -= 1;
+            return false;
+        }
+        true
+    }
+
     pub fn wants_fleet(&self) -> bool {
         matches!(self.snap.sign_in, State::SignedIn(_))
             && matches!(self.top(), Screen::Start { .. } | Screen::Fleet { .. })
@@ -1126,6 +1153,7 @@ impl App {
         if self.busy.as_deref() == Some(words::FLEET_LOADING) {
             self.busy = None;
         }
+        self.fleet_wait = if r.is_ok() { 0 } else { FLEET_RETRY_TICKS };
         self.snap.fleet = match r {
             Ok(f) => FleetState::Loaded(f),
             Err(FleetErr::Unavailable) => FleetState::Unavailable,

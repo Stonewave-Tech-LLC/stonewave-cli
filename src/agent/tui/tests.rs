@@ -2844,13 +2844,13 @@ fn fleet_view() -> crate::agent::signin::FleetView {
     FleetView {
         agents: vec![
             agent(
-                "Maxwell",
+                "Test-Agent A",
                 "wave",
                 "working",
                 Some(("Vertrieb", "Angebot für Acme")),
             ),
-            agent("Bob", "own", "idle", None),
-            agent("Hal", "hosted", "never", None),
+            agent("Test-Agent B", "own", "idle", None),
+            agent("Beispiel-Bot", "hosted", "never", None),
         ],
         open: 2,
         approvals: vec![
@@ -2927,10 +2927,10 @@ fn the_fleet_page_lists_agents_and_approvals_and_enter_shows_the_link_and_opens_
     assert!(matches!(r.app.top(), Screen::Fleet { .. }));
     let s = r.screen();
     for want in [
-        "Maxwell (von Wave) · arbeitet",
+        "Test-Agent A (von Wave) · arbeitet",
         "arbeitet gerade an „Angebot für Acme“ in Vertrieb",
-        "Bob (eigener) · ruht",
-        "Hal (gehostet) · noch nie aktiv",
+        "Test-Agent B (eigener) · ruht",
+        "Beispiel-Bot (gehostet) · noch nie aktiv",
         "› Server neu starten",
         "Mail an Kunden",
         "Freigaben entscheidest du in Wave",
@@ -3025,4 +3025,33 @@ fn the_fleet_page_without_a_sign_in_offers_the_sign_in_and_reads_nothing() {
     assert!(r.calls().is_empty());
     r.press(E);
     assert_eq!(r.calls(), ["interactive login"]);
+}
+
+#[test]
+fn a_failed_fleet_read_waits_a_minute_and_a_key_or_opening_the_page_tries_at_once() {
+    use crate::agent::signin::FleetErr;
+    use crate::agent::tui::model::FLEET_RETRY_TICKS;
+    let mut r = fleet_rig(Err(FleetErr::Other("Wave antwortet gerade nicht.".into())));
+    open_area(&mut r, 3);
+    assert_eq!(r.calls(), ["fleet"]);
+    // the ticks after a failure do not read again, until a minute has passed
+    for _ in 0..FLEET_RETRY_TICKS {
+        assert!(!r.app.fleet_tick());
+    }
+    assert!(r.app.fleet_tick());
+    // a key on the page is a new try at once
+    r.app.fleet_wait = FLEET_RETRY_TICKS;
+    r.press(Key::Down);
+    assert_eq!(r.calls(), ["fleet", "fleet"]);
+    // a good read ends the waiting
+    r.world.fleet_answer = Some(Ok(fleet_view()));
+    r.press(Key::Down);
+    assert!(r.app.fleet_tick());
+    // opening the page again reads at once even in the middle of a wait
+    r.press(Key::Esc);
+    r.app.fleet_wait = FLEET_RETRY_TICKS;
+    assert!(matches!(r.app.top(), Screen::Start { cursor: 3 }));
+    r.press(E);
+    assert!(matches!(r.app.top(), Screen::Fleet { .. }));
+    assert_eq!(r.app.fleet_wait, 0);
 }

@@ -146,10 +146,14 @@ impl FleetErr {
     }
 }
 
+/// A 5xx from Wave: no number on the main line.
+const UNAVAILABLE_NOW: &str = "Wave antwortet gerade nicht. Versuche es gleich noch einmal.";
+
 /// Turns what Wave refused into the fleet's words: a server without the routes (or without the read access they need) is "not yet".
-fn refusal(f: &Fail) -> FleetErr {
+pub(super) fn refusal(f: &Fail) -> FleetErr {
     match f {
         Fail::NotYet | Fail::Method => FleetErr::Unavailable,
+        Fail::Other(s) if (500..600).contains(s) => FleetErr::Other(UNAVAILABLE_NOW.to_owned()),
         other => FleetErr::Other(other.sentence()),
     }
 }

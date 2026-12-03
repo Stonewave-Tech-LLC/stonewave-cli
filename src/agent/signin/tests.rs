@@ -274,14 +274,14 @@ impl World {
             "/v1/cli/agents" => reply(
                 200,
                 json!({"items": [
-                    {"id": "a-1", "name": "Maxwell", "kind": "wave",
+                    {"id": "a-1", "name": "Test-Agent A", "kind": "wave",
                      "presence": {"state": "working", "last_active_at": "2026-12-03T10:00:00Z"},
                      "last_session_at": "2026-12-03T09:00:00Z",
                      "working_on": {"room_name": "Vertrieb", "label": "Angebot für Acme"}},
-                    {"id": "a-2", "name": "Bob", "kind": "own",
+                    {"id": "a-2", "name": "Test-Agent B", "kind": "own",
                      "presence": {"state": "idle", "last_active_at": "2026-12-01T10:00:00Z"},
                      "last_session_at": null, "working_on": null},
-                    {"id": "a-3", "name": "Hal", "kind": "hosted",
+                    {"id": "a-3", "name": "Beispiel-Bot", "kind": "hosted",
                      "presence": {"state": "never", "last_active_at": null},
                      "last_session_at": null, "working_on": null}
                 ]}),
@@ -1271,7 +1271,7 @@ fn fleet_shows_agents_presence_as_wave_delivered_and_the_open_approvals() {
     assert_eq!(f.summary(false), "3 agents · 1 active · 2 approvals open");
     let j: Value = serde_json::from_str(&fleet_json(&f)).unwrap();
     assert_eq!(j["schema"], "stonewave.fleet/1");
-    assert_eq!(j["agents"][0]["name"], "Maxwell");
+    assert_eq!(j["agents"][0]["name"], "Test-Agent A");
     assert_eq!(j["agents"][0]["kind"], "wave");
     assert_eq!(j["agents"][0]["presence"]["state"], "working");
     assert_eq!(j["agents"][0]["working_on"]["label"], "Angebot für Acme");
@@ -1286,9 +1286,9 @@ fn fleet_shows_agents_presence_as_wave_delivered_and_the_open_approvals() {
     );
     let t = fleet_text(&f);
     for want in [
-        "Maxwell (von Wave) · arbeitet · arbeitet gerade an „Angebot für Acme“ in Vertrieb",
-        "Bob (eigener) · ruht",
-        "Hal (gehostet) · noch nie aktiv",
+        "Test-Agent A (von Wave) · arbeitet · arbeitet gerade an „Angebot für Acme“ in Vertrieb",
+        "Test-Agent B (eigener) · ruht",
+        "Beispiel-Bot (gehostet) · noch nie aktiv",
         "Server neu starten",
         "entschieden wird in Wave",
     ] {
@@ -1396,4 +1396,19 @@ fn the_fleet_command_line_words() {
     assert!(parse(&["fleet".into(), "--json".into()]).unwrap().json);
     assert!(parse(&["fleet".into(), "stop".into()]).is_err());
     assert!(parse(&["login".into(), "--json".into()]).is_err());
+}
+
+#[test]
+fn a_5xx_from_the_fleet_is_one_plain_sentence_without_a_number() {
+    for w in [500u16, 502, 503] {
+        let f = super::fleet::refusal(&Fail::Other(w));
+        assert_eq!(
+            f,
+            FleetErr::Other("Wave antwortet gerade nicht. Versuche es gleich noch einmal.".into())
+        );
+    }
+    // other unexpected answers keep their own sentence
+    assert!(
+        matches!(super::fleet::refusal(&Fail::Other(418)), FleetErr::Other(s) if s.contains("418"))
+    );
 }

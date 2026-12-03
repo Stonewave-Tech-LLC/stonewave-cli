@@ -196,7 +196,7 @@ pub fn run_loop(
                 && (app.shows_agents() || app.wants_fleet()) =>
             {
                 let mut fx = vec![Effect::Refresh];
-                if app.wants_fleet() {
+                if app.fleet_tick() {
                     fx.push(Effect::FetchFleet);
                 }
                 run_effects(app, world, con, mode, started, fx);
