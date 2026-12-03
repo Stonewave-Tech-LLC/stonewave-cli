@@ -60,8 +60,16 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          grep -E "Running.*tests/(menu_pty|station_e2e)\.rs" test.log
-          grep -E "^test result:" test.log
+          # Each suite must report at least one passed test; "Running" alone also appears with 0 tests.
+          sed 's/\x1b\[[0-9;]*m//g' test.log > test.plain.log
+          for suite in menu_pty station_e2e; do
+            result=$(awk -v s="tests/$suite.rs" 'index($0, s) && /Running/ { f = 1; next } f && /^test result:/ { print; exit }' test.plain.log)
+            echo "$suite: ${result:-no result}"
+            if ! echo "$result" | grep -qE '^test result: ok\. [1-9][0-9]* passed'; then
+              echo "$suite did not run any test"
+              exit 1
+            fi
+          done
 
   msrv:
     name: MSRV 1.88 build
@@ -128,8 +136,9 @@ jobs:
         shell: bash
         run: |
           sh scripts/test-user-install.sh 2>&1 | tee installer.log
-          if grep -qi "skipped" installer.log; then
-            echo "installer test was skipped; a skip must not count as a pass"
+          # The script exits 0 on its skip paths (not Linux, root), so require its final count.
+          if ! grep -qE '^[1-9][0-9]* passed, 0 failed$' installer.log; then
+            echo "installer test did not run; a skip must not count as a pass"
             exit 1
           fi
       - name: user install test (PowerShell)
