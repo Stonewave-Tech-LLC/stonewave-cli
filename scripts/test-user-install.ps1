@@ -1,5 +1,6 @@
-# Tests of install/cli/install.ps1.in on Windows PowerShell 5.1 (or newer). Nothing goes to the internet; nothing outside a temporary folder and
-# one throw-away registry key under HKCU\Software is changed. The real user PATH is never touched.
+# Tests of install/cli/install.ps1.in on Windows PowerShell 5.1 (or newer). Nothing goes to the internet. Outside a temporary folder it changes
+# only: one throw-away registry key under HKCU\Software, and self-signed test certificates that it puts into the certificate stores of the current
+# user (Cert:\CurrentUser\My and Cert:\CurrentUser\CA); the finally block removes them again. The real user PATH is never touched.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-user-install.ps1
 #
@@ -289,6 +290,16 @@ $c = Get-SignerChain $leaf -TestOnlyAcceptUntrustedRoot -Extra @((Cer 'forged'))
     $script:says = 'stonewave 0.2.0 (cafe0123)'
     [void](Run)
     Expect (Test-Path "$script:BinDir\stonewave.exe") 'and the same folder is made again when the install goes through'
+
+    # a '..' in -BinDir is refused before anything is made: the folder this run made and the one it removes must not disagree
+    $pre2 = Join-Path $T 'dots'
+    New-Item -ItemType Directory -Force -Path (Join-Path $pre2 'b\empty') | Out-Null
+    foreach ($bd in @((Join-Path $pre2 'a\new\..\..\b\empty'), ((Join-Path $pre2 'b\empty') + '\..'), ((Join-Path $pre2 'a') + '/../x'))) {
+        $script:BinDir = $bd
+        Throws { Install-Stonewave 6>$null } 'must not contain' "a -BinDir with .. is refused ($bd)"
+        Throws { Install-Stonewave 6>$null } 'Nothing was installed' 'and says nothing was installed'
+        Expect ((Test-Path (Join-Path $pre2 'b\empty')) -and -not (Test-Path (Join-Path $pre2 'a'))) 'and makes nothing, removes nothing'
+    }
 
     # refusals: nothing is installed, no leftovers
     function Refused([string]$name, [scriptblock]$prepare, [string]$needle) {

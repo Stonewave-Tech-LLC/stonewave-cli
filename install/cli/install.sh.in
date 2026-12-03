@@ -271,6 +271,7 @@ main() {
     target="$arch-$os"
     bin=${bin_dir:-$HOME/.local/bin}
     case "$bin" in /*) ;; *) fail "--bin-dir must be a full path" ;; esac
+    case "/$bin/" in */../*) fail "--bin-dir must not contain '..': give the folder without it. Nothing was installed." ;; esac
 
     say "Stonewave CLI installer: $target, into $bin"
     # the highest folder on the way that does not exist yet: if the install is refused, what this run made is taken away again

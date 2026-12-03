@@ -38,7 +38,7 @@ x86_64 | amd64) arch=x86_64 ;;
 aarch64 | arm64) arch=aarch64 ;;
 esac
 target="$arch-linux"
-[ "$(uname -s)" = Linux ] || { echo "this test runs on Linux"; exit 0; }
+[ "$(uname -s)" = Linux ] || { echo "skipped: this test runs on Linux only (NOT run, nothing was checked)"; exit 0; }
 [ "$(id -u)" -ne 0 ] || { echo "run as a normal user"; exit 0; }
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
@@ -258,6 +258,17 @@ mkrelease "$S13" 0.2.0 cafe0123 "stonewave 0.2.0 (cafe0123)" latest
 out=$(HOME="$H8" PATH="/usr/bin:/bin" sh "$S13/install.sh" --from-dir "$S13" --no-path --bin-dir "$H8/keep/a/b/bin" 2>&1 </dev/null); code=$?
 check "the same folder is made when the install goes through" [ $code -eq 0 ]
 check "and it holds only the program" [ "$(ls -A "$H8/keep/a/b/bin")" = "stonewave" ]
+# a `..` in the folder is refused before anything is made (it would let the probe and the cleanup disagree about what this run made)
+H10="$T/h10"
+mkdir -p "$H10/a" "$H10/b/empty"
+for bd in "$H10/a/new/../../b/empty" "$H10/b/empty/.." "$H10/a/.."; do
+    out=$(HOME="$H10" PATH="/usr/bin:/bin" sh "$S13/install.sh" --from-dir "$S13" --no-path --bin-dir "$bd" 2>&1 </dev/null); code=$?
+    check "a bin-dir with .. is refused ($bd)" [ $code -ne 0 ]
+    has "a bin-dir with .. says why" "$out" "must not contain"
+    has "a bin-dir with .. installs nothing" "$out" "Nothing was installed."
+    check "and makes nothing, removes nothing" sh -c "[ -d '$H10/b/empty' ] && [ ! -e '$H10/a/new' ] && [ -z \"\$(ls -A '$H10/b/empty')\" ]"
+done
+
 # a folder that has something in it is never removed
 H9="$T/h9"
 mkdir -p "$H9/mine/bin"

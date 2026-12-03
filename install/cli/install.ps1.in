@@ -239,6 +239,7 @@ function Install-Stonewave {
     $bin = $BinDir
     if ($bin -eq '') { $bin = Join-Path $env:LOCALAPPDATA 'Stonewave\bin' }
     if (-not [IO.Path]::IsPathRooted($bin)) { Fail '-BinDir must be a full path' }
+    if (($bin -split '[\\/]') -contains '..') { Fail "-BinDir must not contain '..': give the folder without it. Nothing was installed." }
     Say "Stonewave CLI installer: $target, into $bin"
     # the highest folder on the way that does not exist yet: if the install is refused, what this run made is taken away again
     $madeTop = $null
