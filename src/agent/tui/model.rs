@@ -421,7 +421,7 @@ impl Add {
     }
 }
 
-/// Wave shortens the name it is given to this many characters (`cleanText(agent_name, 30)` in the account).
+/// Wave keeps at most this many characters of an agent name.
 pub const AGENT_NAME_MAX: usize = 30;
 
 /// A name to start from: the program and this computer, cut to what Wave keeps.

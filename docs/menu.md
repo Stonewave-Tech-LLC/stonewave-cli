@@ -49,11 +49,9 @@ The first entry under the agents. Arrow keys and Enter, German screens, Esc goes
 3. **Sign in**: the wizard's sign-in step (see below), with the program and the name chosen. Enter starts `stonewave agent connect --engine <program>
    --name <name> --no-station --lang de`.
 
-**What it cannot do yet** (as far as the account and Wave offer today): it does not create the agent in Wave. The agent has to exist in Wave as an "own
-agent" (Team, Agent hinzufügen) with its connect window open ("Gerät verbinden", 15 minutes); the account's page offers only those. The screen says
-so before Enter. For **Gemini (gehostet)** the menu says exactly what Wave still lacks and starts nothing: a hosted kind when an agent is made, the
-preparation of the machine the agent runs on, and the Google sign-in done on that machine. The spec of that server part is
-`docs/add-agent-server.md`.
+**What it cannot do yet:** the menu cannot create the agent in Wave. Create it in the Wave app (Team, Agent hinzufügen) and press "Gerät verbinden"
+there first (the connect window stays open for a short time); the sign-in page offers only such agents. The screen says so before Enter. Hosted agents
+are not available from the CLI yet: for **Gemini (gehostet)** the menu says so and starts nothing.
 
 ## The wizard "Agent verbinden"
 

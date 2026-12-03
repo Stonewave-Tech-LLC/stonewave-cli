@@ -64,6 +64,8 @@ fn row(name: &str) -> AgentRow {
 struct Fake {
     snap: Option<Snapshot>,
     log: Vec<String>,
+    /// The raw argument vector of every interactive call.
+    interactive_args: Vec<Vec<String>>,
     /// What the connect command leaves behind: an agent with this name.
     sign_in_makes: Option<String>,
     /// The agent is made although the command ends with an error (a late step failed).
@@ -89,6 +91,7 @@ impl World for Fake {
 
     fn interactive(&mut self, args: &[String]) -> i32 {
         self.log.push(format!("interactive {}", args.join(" ")));
+        self.interactive_args.push(args.to_vec());
         if args.get(1).map(String::as_str) == Some("connect")
             && (self.interactive_code == 0 || self.late_failure)
             && let Some(n) = &self.sign_in_makes
@@ -711,17 +714,45 @@ fn adding_goes_to_the_sign_in_with_the_name_and_reads_the_agent_back() {
     );
     assert!(r.calls().is_empty(), "nothing starts before Enter");
     r.press(E);
-    // the name is one argument (it has a space), only a suggestion for Wave's page
+    // the name is ONE argument (it has a space), only a suggestion for Wave's page
+    let argv: Vec<&str> = r.world.interactive_args[0]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let at = argv.iter().position(|a| *a == "--name").expect("--name");
+    assert_eq!(argv[at + 1], "Build Bot");
+    assert_eq!(argv[at + 2], "--no-station");
     assert_eq!(
-        r.calls(),
-        vec![
-            "interactive agent connect --engine claude-code --name Build Bot --no-station --lang de"
-        ]
+        argv.iter()
+            .filter(|a| **a == "Build" || **a == "Bot")
+            .count(),
+        0
     );
     assert_eq!((r.term.suspended, r.term.resumed), (1, 1));
     // what Wave called the agent is read back, as in "Agent verbinden"
     assert_eq!(r.wizard().step, Step::StationAsk);
     assert!(r.screen().contains("Verbunden: ops-bot"), "{}", r.screen());
+}
+
+#[test]
+fn a_name_starting_with_a_dash_stays_the_single_value_after_name() {
+    let mut r = Rig::new();
+    r.world.sign_in_makes = Some("ops-bot".into());
+    add(&mut r);
+    r.press(E); // Claude Code
+    r.press(Key::CtrlU);
+    r.text("--engine=x");
+    r.press(E);
+    r.press(E);
+    let argv = &r.world.interactive_args[0];
+    let at = argv.iter().position(|a| a == "--name").expect("--name");
+    assert_eq!(argv[at + 1], "--engine=x");
+    assert_eq!(argv[at + 2], "--no-station");
+    assert_eq!(
+        argv.iter().filter(|a| a.starts_with("--engine")).count(),
+        2,
+        "{argv:?}"
+    );
 }
 
 #[test]
