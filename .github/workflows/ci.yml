@@ -340,7 +340,7 @@ jobs:
           v = json.load(open("agent-logs.json"))["logs"]
           src = {s["id"]: s for s in v["sources"]}
           print({k: (s["readable"], s["line_count"], s["redacted_lines"]) for k, s in src.items()})
-          text = json.dumps(v)
+          text = json.dumps(v, ensure_ascii=False)
           ok = v["schema"] == "stonewave.logs/1" and v["secrets_blacked_out"] is True
           ok = ok and "stonewaved.log" in src and src["stonewaved.log"]["readable"] and src["stonewaved.log"]["line_count"] > 0
           ok = ok and "stonewave-sshd.log" in src and src["stonewave-sshd.log"]["readable"]
