@@ -175,11 +175,11 @@ pub fn render(
     if agents.is_empty() {
         match lang {
             Lang::De => o.push_str(&format!(
-                "  {} Wähle eine Nummer, um dieses Programm zu verbinden.\n",
+                "  {} Wähle die Nummer eines Programms, um es zu verbinden.\n",
                 w::NO_AGENT
             )),
             Lang::En => o.push_str(
-                "  Nothing is connected to Wave yet. Pick a number to connect that program.\n",
+                "  Nothing is connected to Wave yet. Pick the number of a program to connect it.\n",
             ),
         }
     } else {
@@ -225,6 +225,79 @@ pub fn render(
         }
     }
     o
+}
+
+/// The start page as text (`stonewave --plain`): the same areas and summaries as the full screen, nothing is asked. German unless
+/// `--lang en`. The words come from [`super::words`] and [`super::tui::start`], the same the full screen reads.
+pub fn render_start(
+    snap: &super::tui::model::Snapshot,
+    server_note: Option<&str>,
+    lang: Lang,
+) -> String {
+    use super::tui::start::{self, AREAS, ROOT_AREAS};
+    use super::words as w;
+    let mut o = match lang {
+        Lang::De => format!("Stonewave · {}\n\n", w::START_HEADING),
+        Lang::En => String::from("Stonewave · what do you want to do?\n\n"),
+    };
+    let areas: &[start::Area] = if snap.root { &ROOT_AREAS } else { &AREAS };
+    if snap.root {
+        match lang {
+            Lang::De => o.push_str(&format!(
+                "  {}\n  {}\n\n",
+                w::ROOT_HEADING,
+                w::ROOT_ONLY_SERVER
+            )),
+            Lang::En => {
+                o.push_str("  You are running as root. The menu shows only the server area.\n\n")
+            }
+        }
+    } else {
+        o.push_str(&format!(
+            "  {}\n\n",
+            lang.pick(w::NOT_SIGNED_IN, "not signed in")
+        ));
+    }
+    for a in areas {
+        o.push_str(&format!(
+            "  {:<10} {}\n",
+            a.label(lang),
+            start::summary(*a, snap, server_note, lang)
+        ));
+    }
+    o.push('\n');
+    match lang {
+        Lang::De => {
+            o.push_str("  Das Vollbild-Menü öffnet `stonewave` auf einem Terminal.\n");
+            o.push_str("  Agenten als Text: `stonewave agents --plain`.\n");
+            o.push_str("  Server: `stonewave server check`, `server health`, `server status`, `server setup`, `server revoke`.\n");
+        }
+        Lang::En => {
+            o.push_str("  `stonewave` on a terminal opens the full-screen menu.\n");
+            o.push_str("  Agents as text: `stonewave agents --plain --lang en`.\n");
+            o.push_str("  Server: `stonewave server check`, `server health`, `server status`, `server setup`, `server revoke`.\n");
+        }
+    }
+    o
+}
+
+/// `stonewave --plain`: the start page, once.
+pub fn start_main(lang: Lang) -> ExitCode {
+    let dirs = match Dirs::system() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("stonewave: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let exe = std::env::current_exe().ok().unwrap_or_default();
+    let snap = super::tui::snapshot(&dirs, &System, &exe, super::tui::engines(&System));
+    let text = render_start(&snap, None, lang);
+    match std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 /// What the menu starts. Tests replace it.

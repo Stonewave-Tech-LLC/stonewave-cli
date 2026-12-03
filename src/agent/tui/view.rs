@@ -10,10 +10,14 @@ use crate::style::{ColorMode, pal};
 use crate::ui::{MARGIN, wave_spinner};
 
 use super::model::{
-    Add, AddStep, AgentRow, App, Confirm, KINDS, Kind, Level, Mode, Screen, Snapshot, Step, Wizard,
-    agent_actions, connect_engines, engine_choosable, engine_note, engine_rows, install_hint,
+    Add, AddStep, AgentRow, App, Confirm, Kind, Level, Mode, SERVER_ENTRIES, Screen, Snapshot,
+    Step, WAYS, Wizard, agent_actions, connect_engines, engine_choosable, engine_note, engine_rows,
+    install_hint, kinds,
 };
+use super::report::{Mark, Report};
 use super::service::{self, ServiceState};
+use super::start::{self, Area};
+use crate::agent::menu::Lang;
 
 /// Below this the menu does not draw (it says so instead).
 pub const MIN_WIDTH: usize = 50;
@@ -291,7 +295,7 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
         for l in banner::frame(m, app.crest) {
             lines.push(format!("{MARGIN}{l}"));
         }
-        let left = "Agenten und ihre Stationen";
+        let left = words::TAGLINE;
         let right = format!("v{}", crate::VERSION);
         let gap = banner::WIDTH
             .saturating_sub(left.chars().count() + right.chars().count())
@@ -344,6 +348,11 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
 
 fn screen_body(app: &App, p: &P, rows: usize) -> (Vec<String>, &'static str) {
     match app.top() {
+        Screen::Start { cursor } => start_screen(app, p, *cursor, rows),
+        Screen::Server { cursor } => server_screen(app, p, *cursor),
+        Screen::Info(area) => info_screen(p, *area),
+        Screen::Tool { cursor } => tool_screen(app, p, *cursor),
+        Screen::Report(r) => report_screen(p, r, rows),
         Screen::Main { cursor } => main_screen(app, p, *cursor, rows),
         Screen::Agent { name, cursor } => agent_screen(app, p, name, *cursor, rows),
         Screen::Wizard(w) => wizard_screen(app, p, w, rows),
@@ -403,17 +412,46 @@ fn main_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'
         }
         o.push(p.row(i == cursor, &entries[i].1));
     }
-    (o, "↑↓ wählen · Enter öffnen · q beenden")
+    let back = if app.stack.len() > 1 {
+        "Esc zurück"
+    } else {
+        "q beenden"
+    };
+    (
+        o,
+        if back == "Esc zurück" {
+            "↑↓ wählen · Enter öffnen · Esc zurück"
+        } else {
+            "↑↓ wählen · Enter öffnen · q beenden"
+        },
+    )
 }
 
 /// "Agent hinzufügen": the kind, the name, and what is missing for a hosted agent.
 fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
     let mut o = vec![p.heading("Agent hinzufügen")];
     match a.step {
-        AddStep::Kind => {
-            o.push(p.grey("Was für ein Agent soll es sein?"));
+        AddStep::Way => {
+            o.push(p.grey(words::WAY_QUESTION));
             o.push(String::new());
-            for (i, k) in KINDS.iter().enumerate() {
+            let notes = [
+                words::WAY_BRING_NOTE,
+                words::WAY_HOSTED_NOTE,
+                words::WAY_CREATE_NOTE,
+            ];
+            for (i, way) in WAYS.iter().enumerate() {
+                o.push(p.row(i == a.cursor, way));
+                o.push(format!(
+                    "    {}",
+                    p.m.fg(pal::DIM, &clip(notes[i], p.w.saturating_sub(4)))
+                ));
+            }
+            (o, "↑↓ wählen · Enter weiter · Esc zurück")
+        }
+        AddStep::Kind => {
+            o.push(p.grey("Welches Programm?"));
+            o.push(String::new());
+            for (i, k) in kinds(&app.snap).iter().enumerate() {
                 let state = match k {
                     Kind::Engine(e) => match app.snap.engine(*e) {
                         Some(r) if r.found => {
@@ -423,13 +461,12 @@ fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
                         }
                         _ => format!("nicht gefunden · {}", install_hint(*e)),
                     },
-                    Kind::GeminiHosted => "läuft in Wave · hier noch nicht möglich".to_owned(),
                 };
                 o.push(p.row(i == a.cursor, &format!("{:<18} {}", k.label(), state)));
             }
             o.extend(message_lines(p, &a.message));
             o.push(String::new());
-            o.extend(p.note("Claude Code, Codex und Grok laufen auf diesem Computer. Ein gehosteter Agent läuft bei Wave."));
+            o.extend(p.note("Gefundene Programme stehen oben. Sie laufen auf diesem Computer."));
             (o, "↑↓ wählen · Enter weiter · Esc zurück")
         }
         AddStep::Name => {
@@ -441,26 +478,179 @@ fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
             o.push(String::new());
             o.extend(p.note("Der Name ist ein Vorschlag für Wave. Du bestätigst ihn dort im Browser; angelegt wird der Agent in Wave, nicht hier."));
             o.extend(p.note("Höchstens 30 Zeichen."));
-            (o, "tippen · Enter weiter · Esc zurück")
+            (
+                o,
+                "Enter weiter (der Name passt so) · tippen ändert ihn · Esc zurück",
+            )
         }
         AddStep::Hosted => {
-            o.push(p.grey("Gemini (gehostet)"));
+            o.push(p.grey(words::WAY_HOSTED));
             o.push(String::new());
-            o.extend(p.paragraph("Ein gehosteter Agent läuft nicht auf diesem Computer, sondern in Wave. Das Menü kann ihn noch nicht anlegen. Auf der Seite von Wave fehlt dafür:"));
-            for l in [
-                "· eine Art „gehostet“ beim Anlegen eines Agenten (heute gibt es „Wave-Agent“ und „Eigener Agent“)",
-                "· die Vorbereitung des Rechners, auf dem der Agent läuft",
-                "· die Google-Anmeldung für Gemini, die auf diesem Rechner abgeschlossen wird",
-            ] {
-                o.extend(p.note(l));
-            }
+            o.extend(p.paragraph(words::HOSTED_SOON));
+            (o, "Esc zurück")
+        }
+        AddStep::Create => {
+            o.push(p.grey(words::WAY_CREATE));
             o.push(String::new());
-            o.extend(
-                p.paragraph("Bis dahin richtet ein Betreiber von Wave gehostete Agenten ein."),
-            );
+            o.extend(p.paragraph(words::CREATE_SOON));
             (o, "Esc zurück")
         }
     }
+}
+
+// ------------------------------------------------------------------ the start page and its areas
+
+impl P {
+    /// A row with a label and a short summary on the right (the start page, the server area).
+    fn row2(&self, on: bool, label: &str, note: &str) -> String {
+        let label_w: usize = 11;
+        let pad = " ".repeat(label_w.saturating_sub(label.chars().count()));
+        let room = self.w.saturating_sub(2 + label_w);
+        if on {
+            format!(
+                "{} {}{pad}{}",
+                self.m.fg_bold(pal::CYAN, "›"),
+                self.m.fg_bold(pal::CYAN, label),
+                self.m.fg(pal::CYAN, &clip(note, room))
+            )
+        } else {
+            format!("  {label}{pad}{}", self.m.fg(pal::GREY, &clip(note, room)))
+        }
+    }
+
+    fn mark(&self, m: Mark) -> String {
+        match m {
+            Mark::Ok => self.m.fg_bold(pal::GREEN, "✓"),
+            Mark::Info => self.m.fg(pal::CYAN, "●"),
+            Mark::Warn => self.m.fg_bold(pal::AMBER, "◆"),
+            Mark::Bad => self.m.fg_bold(pal::RED, "✗"),
+            Mark::Open => self.m.fg(pal::DIM, "○"),
+        }
+    }
+}
+
+fn start_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'static str) {
+    let s = &app.snap;
+    let mut o = Vec::new();
+    if s.root {
+        o.push(p.heading(words::ROOT_HEADING));
+        o.extend(p.paragraph(words::ROOT_ONLY_SERVER));
+    } else {
+        o.push(p.heading(words::START_HEADING));
+        o.push(format!(
+            "{} {}",
+            p.m.fg(pal::DIM, "○"),
+            p.grey(words::NOT_SIGNED_IN)
+        ));
+    }
+    o.push(String::new());
+    let areas = app.areas();
+    let mut entries: Vec<(String, String)> = areas
+        .iter()
+        .map(|a| {
+            (
+                a.label(Lang::De).to_owned(),
+                start::summary(*a, s, app.server_note.as_deref(), Lang::De),
+            )
+        })
+        .collect();
+    entries.push((words::QUIT.to_owned(), String::new()));
+    let room = rows.saturating_sub(o.len());
+    for i in window(entries.len(), cursor, room) {
+        o.push(p.row2(i == cursor, &entries[i].0, &entries[i].1));
+    }
+    (o, "↑↓ wählen · Enter öffnen · q beenden")
+}
+
+fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
+    let mut o = vec![p.heading(words::AREA_SERVER)];
+    o.push(p.grey("Dieser Rechner"));
+    o.push(String::new());
+    for (i, e) in SERVER_ENTRIES.iter().enumerate() {
+        let note = if e.needs_root && !app.snap.root {
+            words::NEEDS_ROOT
+        } else {
+            ""
+        };
+        o.push(p.row2(i == cursor, e.label, note));
+    }
+    o.push(String::new());
+    let e = &SERVER_ENTRIES[cursor.min(SERVER_ENTRIES.len() - 1)];
+    o.extend(p.note(e.about));
+    if e.needs_root && !app.snap.root {
+        o.extend(p.note(&format!(
+            "Dafür brauchst du root. Tippe: sudo stonewave server {}",
+            e.typed
+        )));
+    } else {
+        o.extend(p.note(&format!("Getippt: stonewave server {}", e.typed)));
+    }
+    (o, "↑↓ wählen · Enter öffnen · Esc zurück")
+}
+
+fn info_screen(p: &P, area: Area) -> (Vec<String>, &'static str) {
+    let mut o = vec![p.heading(area.label(Lang::De)), String::new()];
+    let (what, missing) = match area {
+        Area::Company => (words::COMPANY_SOON, words::READ_ACCESS_MISSING),
+        Area::Fleet => (words::FLEET_SOON, words::READ_ACCESS_MISSING),
+        _ => (words::SIGN_IN_SOON, words::SIGN_IN_MISSING),
+    };
+    o.extend(p.paragraph(what));
+    o.push(String::new());
+    o.extend(p.paragraph(missing));
+    (o, "Esc zurück")
+}
+
+fn tool_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
+    let s = &app.snap;
+    let mut o = vec![p.heading(words::AREA_TOOL), String::new()];
+    o.push(p.kv(
+        "Version",
+        &format!("{} ({})", crate::VERSION, crate::COMMIT),
+    ));
+    o.push(p.kv("Liegt in", &s.exe));
+    o.push(String::new());
+    o.push(p.row(cursor == 0, "Hilfe anzeigen"));
+    o.push(String::new());
+    o.push(p.row_off(
+        "Update: kommt später. Bis dahin installierst du die neue Version so wie die erste.",
+    ));
+    (o, "Enter öffnen · Esc zurück")
+}
+
+fn report_screen(p: &P, r: &Report, rows: usize) -> (Vec<String>, &'static str) {
+    let mut o = vec![p.heading(&r.title), String::new()];
+    let label_w = r
+        .rows
+        .iter()
+        .map(|x| x.label.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(26);
+    let mut lines: Vec<String> = r
+        .rows
+        .iter()
+        .map(|x| {
+            let pad = " ".repeat(label_w.saturating_sub(x.label.chars().count()) + 2);
+            let detail = clip(&x.detail, p.w.saturating_sub(label_w + 4));
+            let detail = match x.mark {
+                Mark::Bad => p.m.fg(pal::RED, &detail),
+                Mark::Warn => p.m.fg(pal::AMBER, &detail),
+                _ => p.m.fg(pal::GREY, &detail),
+            };
+            format!(
+                "{} {}{pad}{detail}",
+                p.mark(x.mark),
+                clip(&x.label, label_w)
+            )
+        })
+        .collect();
+    lines.push(String::new());
+    lines.extend(p.paragraph(&r.verdict));
+    let room = rows.saturating_sub(2).max(1);
+    let scroll = r.scroll.min(lines.len().saturating_sub(room));
+    o.extend(lines.into_iter().skip(scroll).take(room));
+    (o, "↑↓ blättern · Enter oder Esc zurück")
 }
 
 fn agent_screen(

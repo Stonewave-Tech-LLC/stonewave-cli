@@ -16,7 +16,7 @@ rights an admin gave, every action logged with the person it was done for.
 
 1. Wave shows an install command. Its checksum pins `install.sh`, and `install.sh` pins the binary.
 2. `sudo stonewave connect` on the server shows a sign-in code. The admin enters it in Wave. (`stonewave` alone on a terminal opens the
-   [menu of coding agents](#menu-and-station); as root it only points back to this command.)
+   [menu](#menu-and-station); as root it shows only the server area.)
 3. The admin's device makes its own key. **Each admin device is its own SSH certificate authority.** Only the public
    half goes to the server, and both sides show the same four words to compare.
 4. A deterministic setup creates an agent user without sudo, a localhost-only SSH for that user (certificates only, a
@@ -194,17 +194,22 @@ machine (`127.0.0.1`, `localhost`, `::1`), for tests.
 ## Menu and station
 
 ```bash
-stonewave                      # on a terminal: the full-screen menu (also `stonewave agents`)
-stonewave --plain              # the same list as plain text, one screen, nothing is asked (scripts, agents)
+stonewave                      # on a terminal: the full-screen menu, starting on the start page
+stonewave agents               # the same menu, opened on the page of the coding agents
+stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
+stonewave agents --plain       # the coding agents as plain text
+stonewave server check|health|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
 
-The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`): it lists the agents on this computer and walks
-through connecting one and setting up its station in a few steps, each saying what it will do before it does it. It only starts the commands below
+The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
+summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, line status, set up, revoke), **Firma**,
+**Flotte** and **Anmelden** (they say in one sentence what they will do and what is missing), and **Werkzeug** (version, where the program lives, help).
+Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
 `--plain`, with `TERM=dumb` or on a terminal smaller than 50x16, the plain menu is used, in which a script cannot trip over a question. It speaks German like the menu; `stonewave --plain --lang en` gives English.
-How it works, step by step: [docs/menu.md](docs/menu.md). **Agent hinzufügen** (kind, name, sign in) cannot create the agent in Wave yet: create it in the Wave app and press "Gerät verbinden" there first. Hosted agents are not available from the CLI yet.
+How it works, step by step: [docs/menu.md](docs/menu.md). **Agent hinzufügen** asks one question with three ways: bring an agent you already have (the program, a name, sign in: works today), one that Wave runs for the company, or a new one made in Wave (both say "Kommt bald"). Bringing one cannot create the agent in Wave yet: create it in the Wave app and press "Gerät verbinden" there first.
 
 The **station** keeps one long session per room for the agent and continues it on every wake, instead of starting a fresh run for each mention. A wake
 has no shell and no web, one MCP server (Wave), its own working folder and limits for time, turns, cost and count. Slice 1 supports Claude Code.
@@ -358,7 +363,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/connect.rs` | the real device code sign-in: account address, curl transport, protocol, wait loop |
 | `src/agent/` | `stonewave agent ...`: Wave API calls, the key and its files, engine entries, Codex block, wake service, commands |
 | `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
-| `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `profile.rs`, `service.rs` (the user service), `mod.rs` (terminal and loop) |
+| `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |
 | `src/flow.rs` | the screens (real `connect` and the demos) |
 | `install/install.sh.in` | install script template |

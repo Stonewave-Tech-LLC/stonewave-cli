@@ -1,0 +1,131 @@
+//! The start page: the six areas and the short summary on the right of each. The full screen and `stonewave --plain` both read the
+//! rows from here, so they show the same areas with the same words (German; English only for `--plain --lang en`).
+//!
+//! The summaries are cheap: they come from the [`Snapshot`] (files of this user, no network, no root), so the menu can read them again
+//! every few seconds. Where a summary would need a sign-in it says "nicht angemeldet".
+
+use super::model::Snapshot;
+use crate::agent::menu::Lang;
+use crate::agent::words as w;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    Agents,
+    Server,
+    Company,
+    Fleet,
+    SignIn,
+    Tool,
+}
+
+/// The order of the start page.
+pub const AREAS: [Area; 6] = [
+    Area::Agents,
+    Area::Server,
+    Area::Company,
+    Area::Fleet,
+    Area::SignIn,
+    Area::Tool,
+];
+
+/// What a root session sees: only the server area.
+pub const ROOT_AREAS: [Area; 1] = [Area::Server];
+
+/// What the setup state of this machine says without asking for root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerState {
+    NotSetUp,
+    SetUp,
+    /// The state folder is there but this user may not read it.
+    Unreadable,
+}
+
+impl Area {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Area::Agents, Lang::De) => w::AREA_AGENTS,
+            (Area::Agents, Lang::En) => "Agents",
+            (Area::Server, _) => w::AREA_SERVER,
+            (Area::Company, Lang::De) => w::AREA_COMPANY,
+            (Area::Company, Lang::En) => "Company",
+            (Area::Fleet, Lang::De) => w::AREA_FLEET,
+            (Area::Fleet, Lang::En) => "Fleet",
+            (Area::SignIn, Lang::De) => w::AREA_SIGN_IN,
+            (Area::SignIn, Lang::En) => "Sign in",
+            (Area::Tool, Lang::De) => w::AREA_TOOL,
+            (Area::Tool, Lang::En) => "Tool",
+        }
+    }
+}
+
+/// The summary on the right of an area. `server_note` is what the last check in this menu found (for example "1 Warnung").
+pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) -> String {
+    let de = lang == Lang::De;
+    match area {
+        Area::Agents => {
+            let n = s.agents.iter().filter(|a| a.connected).count();
+            let running = s.agents.iter().any(|a| a.running);
+            let base = match (n, de) {
+                (0, true) => "noch keiner verbunden".to_owned(),
+                (0, false) => "none connected yet".to_owned(),
+                (n, true) => format!("{n} verbunden"),
+                (n, false) => format!("{n} connected"),
+            };
+            if running {
+                format!(
+                    "{base} · {}",
+                    if de {
+                        "Station läuft"
+                    } else {
+                        "station running"
+                    }
+                )
+            } else {
+                base
+            }
+        }
+        Area::Server => {
+            let state = match (s.server, de) {
+                (ServerState::NotSetUp, true) => "nicht eingerichtet",
+                (ServerState::NotSetUp, false) => "not set up",
+                (ServerState::SetUp, true) => "eingerichtet",
+                (ServerState::SetUp, false) => "set up",
+                (ServerState::Unreadable, true) => "Zustand braucht root",
+                (ServerState::Unreadable, false) => "state needs root",
+            };
+            let host = if de {
+                "dieser Rechner"
+            } else {
+                "this computer"
+            };
+            match server_note {
+                Some(n) => format!("{host} · {state} · {n}"),
+                None => format!("{host} · {state}"),
+            }
+        }
+        Area::Company | Area::Fleet | Area::SignIn => {
+            if de {
+                w::NOT_SIGNED_IN.to_owned()
+            } else {
+                "not signed in".to_owned()
+            }
+        }
+        Area::Tool => format!("Version {}", crate::VERSION),
+    }
+}
+
+/// How many warnings and failures the "Prüfen" report has, as a short note for the start page.
+pub fn count_note(warn: usize, bad: usize) -> Option<String> {
+    match (warn, bad) {
+        (0, 0) => None,
+        (w, 0) => Some(format!(
+            "{w} {}",
+            if w == 1 { "Warnung" } else { "Warnungen" }
+        )),
+        (0, b) => Some(format!(
+            "{b} {}",
+            if b == 1 { "Problem" } else { "Probleme" }
+        )),
+        (w, b) => Some(format!("{b} Problem(e), {w} Warnung(en)")),
+    }
+}

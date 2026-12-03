@@ -93,7 +93,7 @@ fn commands_in(text: &str) -> BTreeSet<Vec<String>> {
         // how deep command words go: `agent <sub>` and `agent station <sub>`
         let depth = match words.first().map(String::as_str) {
             Some("agent") if words.get(1).map(String::as_str) == Some("station") => 3,
-            Some("agent") => 2,
+            Some("agent" | "server") => 2,
             _ => 1,
         };
         words.truncate(depth);
@@ -279,7 +279,7 @@ fn the_help_says_what_is_real_and_what_is_a_demo() {
 #[test]
 fn plain_is_german_by_default_and_english_when_asked() {
     let home = Scratch::new("lang");
-    let de = text_of(&stonewave(&home.0, &["--plain"]));
+    let de = text_of(&stonewave(&home.0, &["agents", "--plain"]));
     if de.contains("Du bist als root angemeldet") {
         return; // running as root: the menu shows only the root page
     }
@@ -296,7 +296,7 @@ fn plain_is_german_by_default_and_english_when_asked() {
         "{de}"
     );
 
-    let en = text_of(&stonewave(&home.0, &["--plain", "--lang", "en"]));
+    let en = text_of(&stonewave(&home.0, &["agents", "--plain", "--lang", "en"]));
     for word in [
         "coding agents on this computer",
         "not found on this computer",
@@ -310,7 +310,10 @@ fn plain_is_german_by_default_and_english_when_asked() {
     );
 
     // `--lang=en` works too, `agents --plain --lang de` says German, a wrong language is refused
-    assert_eq!(text_of(&stonewave(&home.0, &["--lang=en", "--plain"])), en);
+    assert_eq!(
+        text_of(&stonewave(&home.0, &["--lang=en", "agents", "--plain"])),
+        en
+    );
     assert_eq!(
         text_of(&stonewave(&home.0, &["agents", "--plain", "--lang", "de"])),
         de
@@ -325,4 +328,35 @@ fn plain_is_german_by_default_and_english_when_asked() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn the_plain_start_page_names_the_six_areas_in_both_languages() {
+    let home = Scratch::new("start");
+    let de = text_of(&stonewave(&home.0, &["--plain"]));
+    if de.contains("Du bist als root angemeldet") {
+        return; // running as root: only the server area is shown
+    }
+    for word in [
+        "Was möchtest du tun?",
+        "Agenten",
+        "Server",
+        "Firma",
+        "Flotte",
+        "Anmelden",
+        "Werkzeug",
+        "nicht angemeldet",
+    ] {
+        assert!(de.contains(word), "{word} in {de}");
+    }
+    let en = text_of(&stonewave(&home.0, &["--plain", "--lang", "en"]));
+    for word in ["Agents", "Server", "Company", "Fleet", "Sign in", "Tool"] {
+        assert!(en.contains(word), "{word} in {en}");
+    }
+    assert!(
+        !en.contains("Firma") && !en.contains("Flotte") && !en.contains("nicht angemeldet"),
+        "{en}"
+    );
+    // no question is asked: it ends by itself, with nothing on stdin
+    assert!(stonewave(&home.0, &["--plain"]).status.success());
 }

@@ -32,7 +32,9 @@ use crate::style::ColorMode;
 
 pub mod model;
 pub mod profile;
+pub mod report;
 pub mod service;
+pub mod start;
 pub mod view;
 
 #[cfg(test)]
@@ -639,6 +641,11 @@ pub fn snapshot(
         claude: exec.which("claude").map(|c| super::dirs::text(&c)),
         path_env: std::env::var("PATH").ok(),
         host: crate::flow::Host::detect(None, None, None).name,
+        server: match crate::status::read_access(crate::setup::STATE) {
+            crate::status::Access::Found(_) => start::ServerState::SetUp,
+            crate::status::Access::Missing => start::ServerState::NotSetUp,
+            crate::status::Access::Denied => start::ServerState::Unreadable,
+        },
     }
 }
 
@@ -657,7 +664,7 @@ fn suitable() -> Result<(), &'static str> {
 }
 
 /// `stonewave` with no words on a terminal. Falls back to the plain menu where the full screen cannot be used.
-pub fn main() -> ExitCode {
+pub fn main(at_agents: bool) -> ExitCode {
     if let Err(why) = suitable() {
         eprintln!(
             "stonewave: the full-screen menu is not used here ({why}); showing the plain menu. `stonewave --plain` always shows it."
@@ -683,7 +690,12 @@ pub fn main() -> ExitCode {
         exe,
         engines: None,
     };
-    let mut app = App::new(world.snapshot());
+    let snap = world.snapshot();
+    let mut app = if at_agents {
+        App::start_at_agents(snap)
+    } else {
+        App::start(snap)
+    };
     let mode = color_mode();
     let mut screen = match Screen::enter() {
         Ok(s) => s,

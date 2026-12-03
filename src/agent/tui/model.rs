@@ -10,7 +10,9 @@ use crate::agent::key::is_invisible;
 use crate::connect::{Account, is_agent_slug};
 
 use super::profile::{Profile, plain_word};
+use super::report::{self, Report};
 use super::service::{self, ServiceState};
+use super::start::{AREAS, Area, ROOT_AREAS, ServerState};
 
 /// Where Wave is when nothing else is known (the wizard offers it, editable).
 pub const DEFAULT_WAVE: &str = "https://wave-dev.preview.stonewavetech.com";
@@ -161,6 +163,8 @@ pub struct Snapshot {
     pub claude: Option<String>,
     pub path_env: Option<String>,
     pub host: String,
+    /// Whether this computer is set up as a server (read without root where possible).
+    pub server: ServerState,
 }
 
 impl Snapshot {
@@ -245,6 +249,14 @@ pub enum Await {
     Foreground,
     /// `agent disconnect` is running; what is left of the agent is removed after it.
     Disconnect(String),
+    /// A command of the server area whose output becomes a page in the style of the demos.
+    Report(ReportKind),
+    /// The `setup --dry-run` preview is running; the question follows.
+    SetupPreview,
+    /// The `revoke --dry-run` preview is running; two questions follow.
+    RevokePreview,
+    /// A real change of the server ran with the terminal; this is said afterwards.
+    ServerRan(&'static str),
 }
 
 // ------------------------------------------------------------------ screens
@@ -332,6 +344,23 @@ pub fn agent_actions(a: &AgentRow, os: Os) -> Vec<AgentAction> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
+    /// The start page: the six areas.
+    Start {
+        cursor: usize,
+    },
+    /// The server area: check, health, line status, set up, revoke.
+    Server {
+        cursor: usize,
+    },
+    /// Company, fleet and sign-in: one plain sentence, nothing to press.
+    Info(Area),
+    /// The tool: version, where it lives, help.
+    Tool {
+        cursor: usize,
+    },
+    /// A result of the server area in the style of the demo screens.
+    Report(Box<Report>),
+    /// The agents page (what the main screen was before the start page existed).
     Main {
         cursor: usize,
     },
@@ -360,6 +389,8 @@ pub struct Confirm {
     pub scroll: usize,
     pub yes: Effect,
     pub await_: Await,
+    /// A second question that follows a "Ja" (revoke asks twice); the effect only runs after the last one.
+    pub again: Option<Box<Confirm>>,
 }
 
 /// How many entries the main screen has besides the agents: add, connect, status, quit.
@@ -372,32 +403,27 @@ pub const MAIN_EXTRAS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Engine(Engine),
-    /// Gemini, run by Wave for the company (over ACP).
-    GeminiHosted,
 }
-
-pub const KINDS: [Kind; 4] = [
-    Kind::Engine(Engine::ClaudeCode),
-    Kind::Engine(Engine::Codex),
-    Kind::Engine(Engine::Grok),
-    Kind::GeminiHosted,
-];
 
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Engine(e) => e.label(),
-            Kind::GeminiHosted => "Gemini (gehostet)",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddStep {
+    /// The first question: bring one, one that Wave runs, or a new one made in Wave.
+    Way,
+    /// Which program (the ones found on this computer first).
     Kind,
     Name,
-    /// Gemini (hosted): says what is missing; nothing can be done here yet.
+    /// "An agent that Wave runs for us": one honest sentence, nothing to press.
     Hosted,
+    /// "A new agent made in Wave": one honest sentence, nothing to press.
+    Create,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,13 +438,33 @@ pub struct Add {
 impl Add {
     pub fn start() -> Add {
         Add {
-            step: AddStep::Kind,
+            step: AddStep::Way,
             cursor: 0,
             kind: None,
             name: Input::default(),
             message: None,
         }
     }
+}
+
+/// The three ways to add an agent, in this order.
+pub const WAYS: [&str; 3] = [
+    crate::agent::words::WAY_BRING,
+    crate::agent::words::WAY_HOSTED,
+    crate::agent::words::WAY_CREATE,
+];
+
+/// The programs of "bring one", the ones found on this computer first (the order inside each group stays).
+pub fn kinds(snap: &Snapshot) -> Vec<Kind> {
+    let all = [Engine::ClaudeCode, Engine::Codex, Engine::Grok];
+    let found = |e: Engine| snap.engine(e).is_some_and(|r| r.found);
+    let mut v: Vec<Kind> = all
+        .iter()
+        .filter(|e| found(**e))
+        .map(|e| Kind::Engine(*e))
+        .collect();
+    v.extend(all.iter().filter(|e| !found(**e)).map(|e| Kind::Engine(*e)));
+    v
 }
 
 /// Wave keeps at most this many characters of an agent name.
@@ -775,6 +821,8 @@ pub struct App {
     pub crest: Option<f32>,
     /// Whether an environment variable is set in the menu's own shell (never its value).
     pub env_probe: fn(&str) -> bool,
+    /// What the last check of this computer found ("1 Warnung"), for the start page.
+    pub server_note: Option<String>,
     awaiting: Await,
 }
 
@@ -796,13 +844,37 @@ impl App {
             quit: false,
             crest: None,
             env_probe: real_env_probe,
+            server_note: None,
             awaiting: Await::Nothing,
         }
     }
 
+    /// The menu as `stonewave` opens it: the start page, with the agents page one step above.
+    pub fn start(snap: Snapshot) -> App {
+        let mut app = App::new(snap);
+        app.stack = vec![Screen::Start { cursor: 0 }];
+        app
+    }
+
+    /// The menu as `stonewave agents` opens it: the agents page, with the start page behind it.
+    pub fn start_at_agents(snap: Snapshot) -> App {
+        let mut app = App::start(snap);
+        let cursor = app.snap.agents.len();
+        app.stack.push(Screen::Main { cursor });
+        app
+    }
+
+    /// The areas of the start page: as root only the server area.
+    pub fn areas(&self) -> &'static [Area] {
+        if self.snap.root { &ROOT_AREAS } else { &AREAS }
+    }
+
     /// Whether the screen on top shows what the machine says (the main screen and an agent's page).
     pub fn shows_agents(&self) -> bool {
-        matches!(self.top(), Screen::Main { .. } | Screen::Agent { .. })
+        matches!(
+            self.top(),
+            Screen::Start { .. } | Screen::Main { .. } | Screen::Agent { .. }
+        )
     }
 
     pub fn top(&self) -> &Screen {
@@ -829,6 +901,11 @@ impl App {
             return vec![];
         };
         let fx = match screen {
+            Screen::Start { cursor } => self.key_start(cursor, key),
+            Screen::Server { cursor } => self.key_server(cursor, key),
+            Screen::Info(area) => self.key_info(area, key),
+            Screen::Tool { cursor } => self.key_tool(cursor, key),
+            Screen::Report(r) => self.key_report(*r, key),
             Screen::Main { cursor } => self.key_main(cursor, key),
             Screen::Agent { name, cursor } => self.key_agent(name, cursor, key),
             Screen::Wizard(w) => self.key_wizard(*w, key),
@@ -853,6 +930,198 @@ impl App {
             Key::Home => 0,
             Key::End => len.saturating_sub(1),
             _ => cursor,
+        }
+    }
+
+    // ---------------------------------------------------------------- the start page and its areas
+
+    fn key_start(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
+        let areas = self.areas();
+        // the areas, then "Beenden"
+        let n = areas.len() + 1;
+        if matches!(key, Key::Char('q' | 'Q') | Key::Esc) {
+            return vec![];
+        }
+        let cursor = App::move_cursor(cursor, n, key);
+        self.stack.push(Screen::Start { cursor });
+        if key != Key::Enter {
+            return vec![];
+        }
+        let Some(area) = areas.get(cursor).copied() else {
+            self.stack.pop();
+            return vec![];
+        };
+        match area {
+            Area::Agents => {
+                // the first entry of the agents page is "Agent hinzufügen": that is where the cursor starts
+                let cursor = self.snap.agents.len();
+                self.stack.push(Screen::Main { cursor });
+                vec![Effect::Refresh]
+            }
+            Area::Server => {
+                self.stack.push(Screen::Server { cursor: 0 });
+                vec![]
+            }
+            Area::Company | Area::Fleet | Area::SignIn => {
+                self.stack.push(Screen::Info(area));
+                vec![]
+            }
+            Area::Tool => {
+                self.stack.push(Screen::Tool { cursor: 0 });
+                vec![]
+            }
+        }
+    }
+
+    /// Company, fleet and sign-in: nothing to press. Esc goes back; every other key does nothing.
+    fn key_info(&mut self, area: Area, key: Key) -> Vec<Effect> {
+        if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
+            return vec![];
+        }
+        self.stack.push(Screen::Info(area));
+        vec![]
+    }
+
+    fn key_tool(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
+        if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
+            return vec![];
+        }
+        let cursor = App::move_cursor(cursor, TOOL_ENTRIES, key);
+        self.stack.push(Screen::Tool { cursor });
+        if key == Key::Enter {
+            // the one entry: the help text of the typed command
+            return self.capture(
+                "Hilfe",
+                vec!["--help".into()],
+                Await::Show("Hilfe".into()),
+                "Einen Moment …",
+            );
+        }
+        vec![]
+    }
+
+    fn key_report(&mut self, mut r: Report, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Up | Key::Char('k') => r.scroll = r.scroll.saturating_sub(1),
+            Key::Down | Key::Char('j') => r.scroll += 1,
+            Key::PageUp => r.scroll = r.scroll.saturating_sub(10),
+            Key::PageDown => r.scroll += 10,
+            Key::Home => r.scroll = 0,
+            Key::End => r.scroll = usize::MAX / 2,
+            Key::Enter | Key::Esc | Key::Char('q' | 'Q') | Key::Left => return vec![],
+            _ => {}
+        }
+        self.stack.push(Screen::Report(Box::new(r)));
+        vec![]
+    }
+
+    fn key_server(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
+        if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
+            return vec![];
+        }
+        let cursor = App::move_cursor(cursor, SERVER_ENTRIES.len(), key);
+        self.stack.push(Screen::Server { cursor });
+        if key != Key::Enter {
+            return vec![];
+        }
+        let entry = SERVER_ENTRIES[cursor];
+        // what changes something, or reads what only root may read, never starts without root: the menu does not call sudo, it says the
+        // exact typed command
+        if entry.needs_root && !self.snap.root {
+            self.stack.push(Screen::Output {
+                title: entry.title.into(),
+                lines: needs_root_lines(entry.typed),
+                scroll: 0,
+            });
+            return vec![];
+        }
+        let words = |a: &[&str]| -> Vec<String> { a.iter().map(|s| (*s).to_owned()).collect() };
+        match entry.what {
+            ServerWhat::Check => self.capture(
+                entry.title,
+                words(&["doctor", "--json"]),
+                Await::Report(ReportKind::Doctor),
+                "Der Server wird geprüft …",
+            ),
+            ServerWhat::Health => self.capture(
+                entry.title,
+                words(&["doctor", "--health", "--json"]),
+                Await::Report(ReportKind::Health),
+                "Die Gesundheit wird geprüft …",
+            ),
+            ServerWhat::Status => self.capture(
+                entry.title,
+                words(&["status", "--json"]),
+                Await::Report(ReportKind::Status),
+                "Die Leitung wird angesehen …",
+            ),
+            // the preview first: what the command itself says it would do (`--dry-run`), nothing is changed
+            ServerWhat::Setup => self.capture(
+                entry.title,
+                words(&["setup", "--dry-run"]),
+                Await::SetupPreview,
+                "Die Vorschau wird erstellt …",
+            ),
+            ServerWhat::Revoke => self.capture(
+                entry.title,
+                words(&["revoke", "--dry-run"]),
+                Await::RevokePreview,
+                "Die Vorschau wird erstellt …",
+            ),
+        }
+    }
+
+    /// The preview of `setup` or `revoke` is there: it is shown whole, followed by the question (Nein is the default).
+    fn ask_after_preview(&mut self, what: ServerWhat, code: i32, lines: Vec<String>) {
+        let (title, typed, done) = match what {
+            ServerWhat::Revoke => ("Zugang sperren?", "revoke", "Das Sperren ist beendet."),
+            _ => ("Server einrichten?", "setup", "Das Einrichten ist beendet."),
+        };
+        if code != 0 {
+            self.stack.push(Screen::Output {
+                title: title.into(),
+                lines,
+                scroll: 0,
+            });
+            self.say(
+                Level::Bad,
+                "Die Vorschau meldet ein Problem (siehe oben). Es wurde nichts geändert.",
+            );
+            return;
+        }
+        let mut text = lines;
+        text.push(String::new());
+        text.push("Das war nur die Vorschau: Es wurde nichts geändert.".into());
+        let yes = Effect::Interactive {
+            args: vec![typed.into()],
+        };
+        let await_ = Await::ServerRan(done);
+        if what == ServerWhat::Revoke {
+            text.push("Alle Agenten verlieren den Zugang zu diesem Server. Sperren?".into());
+            let again = Confirm {
+                title: "Wirklich sperren?".into(),
+                lines: vec![
+                    "Alle Agenten verlieren den Zugang zu diesem Server.".into(),
+                    "Der Befehl `stonewave revoke` fragt danach selbst noch einmal.".into(),
+                ],
+                cursor: 0,
+                scroll: 0,
+                yes,
+                await_,
+                again: None,
+            };
+            self.stack.push(Screen::Confirm(Box::new(Confirm {
+                title: title.into(),
+                lines: text,
+                cursor: 0,
+                scroll: 0,
+                yes: Effect::Refresh,
+                await_: Await::Nothing,
+                again: Some(Box::new(again)),
+            })));
+        } else {
+            text.push("Soll das Menü `stonewave setup` jetzt starten? Der Befehl fragt danach selbst noch einmal.".into());
+            self.confirm(title.into(), text, yes, await_);
         }
     }
 
@@ -933,6 +1202,7 @@ impl App {
             scroll: 0,
             yes,
             await_,
+            again: None,
         })));
     }
 
@@ -955,6 +1225,10 @@ impl App {
     }
 
     fn confirmed(&mut self, c: Confirm) -> Vec<Effect> {
+        if let Some(next) = c.again {
+            self.stack.push(Screen::Confirm(next));
+            return vec![];
+        }
         if !matches!(c.yes, Effect::Interactive { .. }) {
             self.busy = Some("Einen Moment …".into());
         }
@@ -1195,8 +1469,19 @@ impl App {
         if key == Key::Esc {
             match a.step {
                 // the first step closes it
-                AddStep::Kind => return vec![],
-                AddStep::Name | AddStep::Hosted => {
+                AddStep::Way => return vec![],
+                AddStep::Kind | AddStep::Hosted | AddStep::Create => {
+                    a.cursor = match a.step {
+                        AddStep::Hosted => 1,
+                        AddStep::Create => 2,
+                        _ => 0,
+                    };
+                    a.step = AddStep::Way;
+                    a.message = None;
+                    self.stack.push(Screen::Add(Box::new(a)));
+                    return vec![];
+                }
+                AddStep::Name => {
                     a.step = AddStep::Kind;
                     a.message = None;
                     self.stack.push(Screen::Add(Box::new(a)));
@@ -1205,11 +1490,25 @@ impl App {
             }
         }
         match a.step {
-            AddStep::Kind => {
-                a.cursor = App::move_cursor(a.cursor, KINDS.len(), key);
-                a.kind = Some(KINDS[a.cursor]);
+            AddStep::Way => {
+                a.cursor = App::move_cursor(a.cursor, WAYS.len(), key);
                 if key == Key::Enter {
-                    match KINDS[a.cursor] {
+                    match a.cursor {
+                        0 => {
+                            a.step = AddStep::Kind;
+                            a.cursor = 0;
+                        }
+                        1 => a.step = AddStep::Hosted,
+                        _ => a.step = AddStep::Create,
+                    }
+                }
+            }
+            AddStep::Kind => {
+                let kinds = kinds(&self.snap);
+                a.cursor = App::move_cursor(a.cursor, kinds.len(), key);
+                a.kind = Some(kinds[a.cursor]);
+                if key == Key::Enter {
+                    match kinds[a.cursor] {
                         Kind::Engine(e) => {
                             let found = self.snap.engine(e).is_some_and(|r| r.found);
                             if !found {
@@ -1226,10 +1525,6 @@ impl App {
                                 a.name = Input::with(&suggested_name(e, &self.snap.host));
                                 a.step = AddStep::Name;
                             }
-                        }
-                        Kind::GeminiHosted => {
-                            a.message = None;
-                            a.step = AddStep::Hosted;
                         }
                     }
                 } else {
@@ -1260,7 +1555,7 @@ impl App {
                     a.message = None;
                 }
             }
-            AddStep::Hosted => {}
+            AddStep::Hosted | AddStep::Create => {}
         }
         self.stack.push(Screen::Add(Box::new(a)));
         vec![]
@@ -1708,6 +2003,32 @@ impl App {
                     lines,
                     scroll: 0,
                 }),
+                Await::Report(kind) => match read_report(kind, &lines) {
+                    Some(r) => {
+                        if kind != ReportKind::Status {
+                            self.server_note = super::start::count_note(
+                                r.count(report::Mark::Warn),
+                                r.count(report::Mark::Bad),
+                            );
+                        }
+                        self.stack.push(Screen::Report(Box::new(r)));
+                    }
+                    // not the report that was expected: what the command said is shown as it is
+                    None => {
+                        let mut lines = lines;
+                        if lines.is_empty() {
+                            lines
+                                .push(format!("Das Programm hat nichts ausgegeben (Code {code})."));
+                        }
+                        self.stack.push(Screen::Output {
+                            title: "Ergebnis".into(),
+                            lines,
+                            scroll: 0,
+                        });
+                    }
+                },
+                Await::SetupPreview => self.ask_after_preview(ServerWhat::Setup, code, lines),
+                Await::RevokePreview => self.ask_after_preview(ServerWhat::Revoke, code, lines),
                 Await::Told(msg) => {
                     if code == 0 {
                         self.say(Level::Ok, &msg);
@@ -1756,6 +2077,15 @@ impl App {
                             ));
                         }
                     }
+                    return vec![Effect::Refresh];
+                }
+                Await::ServerRan(msg) => {
+                    let text = if code == 0 {
+                        msg.to_owned()
+                    } else {
+                        format!("{msg} (Code {code})")
+                    };
+                    self.say(if code == 0 { Level::Ok } else { Level::Warn }, &text);
                     return vec![Effect::Refresh];
                 }
                 Await::Foreground => {
@@ -1980,4 +2310,102 @@ fn wizard_has_text(w: &Wizard) -> bool {
 /// The engines the wizard lists, in this order.
 pub fn engine_rows() -> Vec<Engine> {
     vec![Engine::ClaudeCode, Engine::Codex, Engine::Grok]
+}
+
+// ------------------------------------------------------------------ the server area
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerWhat {
+    Check,
+    Health,
+    Status,
+    Setup,
+    Revoke,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ServerEntry {
+    pub what: ServerWhat,
+    pub label: &'static str,
+    pub title: &'static str,
+    /// What the person types for the same thing (`stonewave server …`).
+    pub typed: &'static str,
+    pub needs_root: bool,
+    /// One plain sentence on the page about what it does.
+    pub about: &'static str,
+}
+
+/// The entries of the server area, in this order. Each starts a command that also exists typed.
+pub const SERVER_ENTRIES: [ServerEntry; 5] = [
+    ServerEntry {
+        what: ServerWhat::Check,
+        label: crate::agent::words::SRV_CHECK,
+        title: "Prüfen",
+        typed: "check",
+        needs_root: false,
+        about: "Kann dieser Rechner mit Wave verbunden werden? Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Health,
+        label: crate::agent::words::SRV_HEALTH,
+        title: "Gesundheit",
+        typed: "health",
+        needs_root: false,
+        about: "Ist dieser Server gesund? Dienste, Updates, Platz, Platten, Ports. Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Status,
+        label: crate::agent::words::SRV_STATUS,
+        title: "Zustand der Leitung",
+        typed: "status",
+        needs_root: true,
+        about: "Steht die Leitung zu Wave, und läuft der Zugang für Agenten?",
+    },
+    ServerEntry {
+        what: ServerWhat::Setup,
+        label: crate::agent::words::SRV_SETUP,
+        title: "Einrichten",
+        typed: "setup",
+        needs_root: true,
+        about: "Richtet den Zugang für Agenten ein. Zuerst siehst du, was geändert würde.",
+    },
+    ServerEntry {
+        what: ServerWhat::Revoke,
+        label: crate::agent::words::SRV_REVOKE,
+        title: "Zugang sperren",
+        typed: "revoke",
+        needs_root: true,
+        about: "Nimmt allen Agenten den Zugang zu diesem Server. Zuerst siehst du, was geändert würde.",
+    },
+];
+
+/// How many entries the tool page offers.
+pub const TOOL_ENTRIES: usize = 1;
+
+/// What the menu says instead of starting something that needs root.
+pub fn needs_root_lines(typed: &str) -> Vec<String> {
+    vec![
+        "Das geht nur mit root-Rechten. Das Menü startet nichts mit sudo.".into(),
+        String::new(),
+        "Tippe im Terminal:".into(),
+        String::new(),
+        format!("  sudo stonewave server {typed}"),
+        String::new(),
+        "Oder starte das ganze Menü als root:  sudo stonewave".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportKind {
+    Doctor,
+    Health,
+    Status,
+}
+
+pub fn read_report(kind: ReportKind, lines: &[String]) -> Option<Report> {
+    match kind {
+        ReportKind::Doctor => report::doctor(lines),
+        ReportKind::Health => report::health(lines),
+        ReportKind::Status => report::status(lines),
+    }
 }

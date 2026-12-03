@@ -1,15 +1,17 @@
 # The menu
 
-`stonewave` on a terminal opens a full-screen menu. It is the one place to connect a coding agent to Wave and to set up its station, on a PC and on a
-server (over ssh). The text on the screens is German; this page and the code are English.
+`stonewave` on a terminal opens a full-screen menu: one start page with six areas. It is the one place to connect a coding agent to Wave and to set up
+its station, to check and set up a server, and (soon) to see the company and its fleet. The text on the screens is German; this page and the code are English.
 
 ```
-stonewave            # the full-screen menu (a terminal is needed)
-stonewave --plain    # one plain screen with the same lists and words, nothing is asked: for scripts and agents (German, like the menu)
-stonewave --plain --lang en   # the same screen in English
+stonewave                       # the full-screen menu on the start page (a terminal is needed)
+stonewave agents                # the same menu, opened on the page of the coding agents (Esc leads to the start page)
+stonewave --plain               # the start page as plain text: the same areas and summaries, nothing is asked (German, like the menu)
+stonewave --plain --lang en     # the same page in English
+stonewave agents --plain        # the coding agents as plain text
 ```
 
-Keys: arrow keys (or `j`/`k`) move, Enter chooses, Esc goes back one step, `q` quits on the main screen, Ctrl-C quits anywhere. In a text field the
+Keys: arrow keys (or `j`/`k`) move, Enter chooses, Esc goes back one step, `q` quits on the start page, Ctrl-C quits anywhere. In a text field the
 keys type, Ctrl-U clears the field. Any key ends the banner's wave early.
 
 The full screen is not used (the plain menu is shown instead, with a line saying why) when `TERM=dumb`, when the terminal is smaller than 50x16, or
@@ -20,6 +22,7 @@ The terminal is always given back: on `q` and Ctrl-C, on SIGTERM and SIGHUP (a c
 ## What it never does
 
 The menu **only starts commands that exist**: `stonewave agent connect`, `agent status`, `agent disconnect`, `agent station run|status|pause|resume`,
+and, in the server area, `doctor [--health] --json`, `status --json`, `setup [--dry-run]` and `revoke [--dry-run]`,
 as separate processes with separate arguments (never through a shell). It does not bypass what they check: the limits, the folder checks, the lock and
 the restrictions of the wake command are all in `station run`, and the preview is that command's own `--dry-run`.
 
@@ -31,9 +34,49 @@ the restrictions of the wake command are all in `station run`, and the preview i
 - The only files the menu writes by itself are `<agent>.profile.json` (what the wizard decided: rooms, folder, where the key comes from) and, when you
   say yes, the user service file.
 
-## The main screen
+## The start page
 
-The agents on this computer (name, program, where the key comes from, whether the station runs, is paused, or only has a service), then **Agent
+The banner, one line for the state ("nicht angemeldet" until the sign-in of the next step exists), and six areas, each with a short summary on the right
+that the menu reads again every few seconds. The summaries are cheap: files of this user only, no network, no root. Where a summary would need a
+sign-in it says "nicht angemeldet".
+
+| Area | Summary (example) | What the page does |
+|---|---|---|
+| **Agenten** | `2 verbunden · Station läuft` | the agents page below |
+| **Server** | `dieser Rechner · nicht eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
+| **Firma** | `nicht angemeldet` | one sentence about what it will show and what is missing; nothing to press |
+| **Flotte** | `nicht angemeldet` | the same |
+| **Anmelden** | `nicht angemeldet` | the same |
+| **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and a hint that "Update" comes later |
+
+Esc on any of these pages is one step back to the start page; `q` on the start page (or "Beenden") ends the menu. **As root** the start page shows only
+the server area (the agent commands refuse root anyway).
+
+## The server area
+
+Five entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
+
+| Entry | Starts | Typed | Needs root |
+|---|---|---|---|
+| Prüfen | `doctor --json` | `stonewave server check` | no |
+| Gesundheit | `doctor --health --json` | `stonewave server health` | no (some checks say so with ○) |
+| Zustand der Leitung | `status --json` | `stonewave server status` | yes |
+| Einrichten … | `setup --dry-run`, then (after "Ja") `setup` | `stonewave server setup` | yes |
+| Zugang sperren … | `revoke --dry-run`, then (after two "Ja") `revoke` | `stonewave server revoke` | yes |
+
+Results are shown in the style of the demo screens: one mark per check (✓ fine, ● for your information, ◆ worth a look, ✗ failed, ○ not checked), the
+label on the left, what it found on the right, one sentence of verdict below.
+
+- **Changes are questions with *Nein* as the default.** `setup` always shows its own `--dry-run` preview first, whole, then the question; Enter on it
+  changes nothing. `revoke` shows its preview and asks twice. After a "Ja" the real command gets the terminal and asks its own questions as well
+  (the menu never passes `--yes`).
+- **sudo:** a command that needs root is not started without root. The menu does not call sudo; it shows the exact typed command
+  (`sudo stonewave server setup`) and that `sudo stonewave` opens the whole menu as root.
+- A result that is not the expected JSON is shown as the command printed it.
+
+## The agents page
+
+What the main screen was before the start page existed. It is unchanged; it opens with the cursor on "Agent hinzufügen". The agents on this computer (name, program, where the key comes from, whether the station runs, is paused, or only has a service), then **Agent
 hinzufügen**, **Agent verbinden**, **Status** and **Beenden**. The lists are read again every few seconds.
 
 An agent's page offers what fits its state: status of the station, a check of the line to Wave, running the station here (in the foreground; Ctrl-C ends
@@ -41,9 +84,15 @@ it and brings you back), pause / resume, stopping or starting the service, setti
 
 ## "Agent hinzufügen"
 
-The first entry under the agents. Arrow keys and Enter, German screens, Esc goes back one step:
+The first entry under the agents. Arrow keys and Enter, German screens, Esc goes back one step. It starts with one question and three plain ways:
 
-1. **Kind**: Claude Code, Codex, Grok Build, or Gemini (gehostet). A program that is not installed here says so and how to install it; nothing goes on.
+- **Einen Agenten mitbringen, den ich schon habe**: the flow below. It works today.
+- **Einen Agenten, den Wave für uns betreibt** (for example a Gemini agent): one sentence, "Kommt bald: Wave bereitet das gerade vor.", and Esc.
+- **Einen neuen Agenten in Wave erstellen**: one sentence, "Kommt bald: Das Anlegen in Wave wird gerade gebaut.", and Esc.
+
+Bringing one:
+
+1. **Kind**: Claude Code, Codex, Grok Build; the programs found on this computer come first. A program that is not installed here says so and how to install it; nothing goes on.
 2. **Name**: a suggestion made of the program and this computer ("Claude Code (box)"), changeable, 1 to 30 characters (Wave keeps 30). The name is
    only **a suggestion for Wave's page** (`stonewave agent connect --name`); the person confirms the agent there. It
    is never a right, and the menu reads back what the agent is really called.
@@ -52,7 +101,7 @@ The first entry under the agents. Arrow keys and Enter, German screens, Esc goes
 
 **What it cannot do yet:** the menu cannot create the agent in Wave. Create it in the Wave app (Team, Agent hinzufügen) and press "Gerät verbinden"
 there first (the connect window stays open for a short time); the sign-in page offers only such agents. The screen says so before Enter. Hosted agents
-are not available from the CLI yet: for **Gemini (gehostet)** the menu says so and starts nothing.
+are not available from the CLI yet: the second and third way above say so and start nothing.
 
 ## The wizard "Agent verbinden"
 
@@ -120,3 +169,8 @@ test with a stand-in for Claude Code, no key written anywhere).
 **Not tested:** a real Claude Code, a real Wave, the sign-in step with the real account service, writing the service on a real systemd or launchd (the
 calls and the files are checked with a recording stand-in), a real Mac, the panic hook (a panic is not provoked), and Windows beyond the unit tests (the terminal code compiles and its screens are tested; no real Windows
 console session was driven).
+
+The start page and the server area are tested by keys against a scripted machine (`src/agent/tui/tests.rs`, `src/agent/tui/report.rs`) and by the
+real binary on a pseudo-terminal opening every area and coming back with Esc (`tests/menu_pty.rs`). **Not tested:** the server area against a real
+server where `setup` and `revoke` actually change something (their previews and questions are tested with a stand-in; the commands themselves are
+tested in their own modules), and the start page in a real Windows console.

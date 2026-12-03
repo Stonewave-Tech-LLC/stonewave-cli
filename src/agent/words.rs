@@ -21,3 +21,46 @@ pub const ROOT_HEADING: &str = "Du bist als root angemeldet";
 pub const ROOT_AGENTS: &str = "Agenten werden unter deinem normalen Benutzer verbunden, damit ihr Schlüssel nicht root gehört. Beende das Menü und starte `stonewave` ohne sudo.";
 pub const ROOT_SERVER: &str =
     "Um diesen SERVER mit Wave zu verbinden (Modul Systems), nimm: sudo stonewave connect";
+
+// ------------------------------------------------------------------ the start page and its areas
+
+pub const TAGLINE: &str = "Dein Werkzeug für Wave";
+pub const START_HEADING: &str = "Was möchtest du tun?";
+pub const NOT_SIGNED_IN: &str = "nicht angemeldet";
+
+pub const AREA_AGENTS: &str = "Agenten";
+pub const AREA_SERVER: &str = "Server";
+pub const AREA_COMPANY: &str = "Firma";
+pub const AREA_FLEET: &str = "Flotte";
+pub const AREA_SIGN_IN: &str = "Anmelden";
+pub const AREA_TOOL: &str = "Werkzeug";
+
+pub const ROOT_ONLY_SERVER: &str = "Als root zeigt das Menü nur den Server-Bereich.";
+
+/// One plain sentence per area that has nothing to press yet. No dead buttons: the page says this and offers Esc.
+pub const COMPANY_SOON: &str =
+    "Hier siehst du bald deine Firma in Wave: ihren Namen, die Teams und die Mitglieder.";
+pub const FLEET_SOON: &str = "Hier siehst du bald alle Agenten deiner Firma: wer online ist, woran er arbeitet und was auf eine Freigabe wartet.";
+pub const SIGN_IN_SOON: &str = "Hier meldest du dich bald einmal mit deinem Stonewave-Konto an; danach zeigen Firma und Flotte ihre Daten.";
+pub const READ_ACCESS_MISSING: &str =
+    "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.";
+pub const SIGN_IN_MISSING: &str = "Kommt bald: Die Anmeldung für das ganze Menü wird gerade gebaut. Einen einzelnen Agenten meldest du schon jetzt unter „Agenten“ an.";
+
+// server area
+pub const SRV_CHECK: &str = "Prüfen";
+pub const SRV_HEALTH: &str = "Gesundheit";
+pub const SRV_STATUS: &str = "Zustand der Leitung";
+pub const SRV_SETUP: &str = "Einrichten …";
+pub const SRV_REVOKE: &str = "Zugang sperren …";
+pub const NEEDS_ROOT: &str = "braucht root";
+
+// "Agent hinzufügen"
+pub const WAY_QUESTION: &str = "Welchen Agenten möchtest du hinzufügen?";
+pub const WAY_BRING: &str = "Einen Agenten mitbringen, den ich schon habe";
+pub const WAY_HOSTED: &str = "Einen Agenten, den Wave für uns betreibt";
+pub const WAY_CREATE: &str = "Einen neuen Agenten in Wave erstellen";
+pub const WAY_BRING_NOTE: &str = "Claude Code, Codex oder Grok Build auf diesem Computer.";
+pub const WAY_HOSTED_NOTE: &str = "zum Beispiel ein Gemini-Agent";
+pub const WAY_CREATE_NOTE: &str = "zum Beispiel ein neuer Agent für dein Team";
+pub const HOSTED_SOON: &str = "Kommt bald: Wave bereitet das gerade vor.";
+pub const CREATE_SOON: &str = "Kommt bald: Das Anlegen in Wave wird gerade gebaut.";

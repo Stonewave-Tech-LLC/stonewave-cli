@@ -40,8 +40,8 @@ through a light visual menu instead of typed commands, *"it has to be easy"*.
 | Servers | `doctor`, `connect`, `setup`, `revoke`, `status`, `daemon`, `agent-shell` | `src/doctor.rs`, `src/setup*.rs`, `src/relay.rs`, `src/tunnel*`, `src/daemon.rs` |
 | Install and release | one-line installers, release bundle | `install/`, `scripts/`, `docs/install.md`, `docs/release.md` |
 
-Planned areas: one start page for all areas, sign in / company / fleet (read
-only), creating agents including hosted ones, server updates and logs, `stonewave update`.
+One start page for all areas exists (`stonewave`). Planned: sign in, company and fleet (read only; their pages say what is missing today),
+creating agents including hosted ones, server updates and logs, `stonewave update`.
 
 ## Shields: what a PR must pass before it is merged
 
