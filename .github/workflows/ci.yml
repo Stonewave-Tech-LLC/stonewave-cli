@@ -257,12 +257,19 @@ jobs:
           grep -q "stonewave-logs.conf" dry.txt
           test ! -e /var/log/stonewave && test ! -e /etc/stonewave && ! id stonewave-agent
           echo "dry run changed nothing"
+      - name: setup --yes alone sets up the base and leaves own logs off
+        run: |
+          set -eu
+          sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || echo "setup exit status: $?"
+          test ! -e /var/log/stonewave/stonewaved.log
+          test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
+          echo "--yes alone: still off"
       - name: setup, answering the own-logs question with Enter, changes nothing for the agent
         run: |
           set -eu
           export TERM=xterm-256color
-          # y to "Set this up?", Enter (the default, no) to the own-logs question
-          sudo -E expect -c 'set timeout 300; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Set this up?"; send "y"; expect "Let the agent read these logs?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
+          # the base is in place, so only the own-logs question is asked; Enter (the default) is no
+          sudo -E expect -c 'set timeout 300; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Let the agent read these logs?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
           sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' enter.txt | grep -a "Own logs" || true
           sudo ls -la /var/log/stonewave
           test ! -e /var/log/stonewave/stonewaved.log
@@ -271,13 +278,6 @@ jobs:
           test ! -e /etc/systemd/system/stonewave-sshd.service.d/stonewave-logs.conf
           test ! -e /etc/logrotate.d/stonewave-logs
           echo "no files, no drop-ins after Enter"
-      - name: setup --yes alone also leaves it off
-        run: |
-          set -eu
-          sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || echo "setup exit status: $?"
-          test ! -e /var/log/stonewave/stonewaved.log
-          test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
-          echo "--yes alone: still off"
       - name: setup --own-logs, for real
         run: |
           set -eu
