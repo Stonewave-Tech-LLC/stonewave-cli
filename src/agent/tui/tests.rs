@@ -42,6 +42,7 @@ fn snap() -> Snapshot {
         claude: Some("/usr/bin/claude".into()),
         path_env: Some("/usr/bin".into()),
         host: "box".into(),
+        server: super::start::ServerState::NotSetUp,
     }
 }
 
@@ -73,6 +74,8 @@ struct Fake {
     interactive_code: i32,
     capture_code: i32,
     capture_lines: Vec<String>,
+    /// Answers for particular commands (the words joined by spaces): code and what is written.
+    capture_map: Vec<(String, i32, Vec<String>)>,
     rooms: Option<Result<Vec<Room>, String>>,
     install: Option<Result<Vec<String>, String>>,
     profiles: Vec<Profile>,
@@ -86,6 +89,13 @@ impl World for Fake {
 
     fn capture(&mut self, args: &[String]) -> (i32, Vec<String>) {
         self.log.push(format!("capture {}", args.join(" ")));
+        if let Some((_, code, lines)) = self
+            .capture_map
+            .iter()
+            .find(|(k, _, _)| *k == args.join(" "))
+        {
+            return (*code, lines.clone());
+        }
         (self.capture_code, self.capture_lines.clone())
     }
 
@@ -190,6 +200,8 @@ struct Term {
     keys: VecDeque<Key>,
     suspended: u32,
     resumed: u32,
+    /// For every resume: whether the menu waited for Enter first.
+    pauses: Vec<bool>,
     size: (usize, usize),
 }
 
@@ -214,8 +226,9 @@ impl Console for Term {
         self.suspended += 1;
     }
 
-    fn resume(&mut self) {
+    fn resume(&mut self, pause: bool) {
         self.resumed += 1;
+        self.pauses.push(pause);
     }
 }
 
@@ -232,6 +245,14 @@ fn env_probe(n: &str) -> bool {
 impl Rig {
     fn new() -> Rig {
         Rig::with(snap())
+    }
+
+    /// The menu as `stonewave` opens it: the start page.
+    fn start(s: Snapshot) -> Rig {
+        let mut r = Rig::with(s);
+        r.app = App::start(r.world.snap.clone().unwrap());
+        r.app.env_probe = env_probe;
+        r
     }
 
     fn with(s: Snapshot) -> Rig {
@@ -623,7 +644,12 @@ fn disconnecting_signs_off_first_and_only_then_forgets_the_rest() {
 // ------------------------------------------------------------------ "Agent hinzufügen"
 
 fn add(r: &mut Rig) -> &Add {
-    // on a main screen without agents the first entry is "Agent hinzufügen"
+    // two programs are here, so the question which one is asked (with exactly one it is skipped)
+    r.app.snap.engines[1].found = true;
+    r.world.snap.as_mut().unwrap().engines[1].found = true;
+    // on a main screen without agents the first entry is "Agent hinzufügen"; its first question is answered with "bring one"
+    r.press(E);
+    assert!(matches!(r.app.top(), Screen::Add(a) if a.step == AddStep::Way));
     r.press(E);
     match r.app.top() {
         Screen::Add(a) => a,
@@ -632,7 +658,7 @@ fn add(r: &mut Rig) -> &Add {
 }
 
 #[test]
-fn adding_offers_the_three_programs_and_gemini_hosted_and_says_which_are_here() {
+fn adding_offers_the_three_programs_and_says_which_are_here() {
     let mut r = Rig::new();
     assert_eq!(add(&mut r).step, AddStep::Kind);
     let screen = r.screen();
@@ -643,8 +669,6 @@ fn adding_offers_the_three_programs_and_gemini_hosted_and_says_which_are_here() 
         "Codex",
         "Grok Build",
         "nicht gefunden",
-        "Gemini (gehostet)",
-        "läuft in Wave",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
@@ -655,15 +679,15 @@ fn adding_offers_the_three_programs_and_gemini_hosted_and_says_which_are_here() 
 fn a_program_that_is_not_installed_is_said_and_nothing_goes_on() {
     let mut r = Rig::new();
     add(&mut r);
-    r.keys(&[Key::Down, E]); // Codex, not found
+    r.keys(&[Key::Down, Key::Down, E]); // Grok, not found
     let a = match r.app.top() {
         Screen::Add(a) => a.clone(),
         other => panic!("{other:?}"),
     };
     assert_eq!(a.step, AddStep::Kind);
     assert!(
-        r.screen().contains("Codex ist hier nicht installiert")
-            && r.screen().contains("npm install -g @openai/codex"),
+        r.screen().contains("Grok Build ist hier nicht installiert")
+            && r.screen().contains("Installation siehe Anleitung von xAI"),
         "{}",
         r.screen()
     );
@@ -831,6 +855,8 @@ fn esc_goes_back_one_step_at_a_time() {
         AddStep::Kind
     );
     r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Add(a) if a.step == AddStep::Way));
+    r.press(Key::Esc);
     assert!(matches!(r.app.top(), Screen::Main { .. }));
     // from the sign-in screen, Esc closes it (the choices are made again from the main screen)
     add(&mut r);
@@ -839,34 +865,6 @@ fn esc_goes_back_one_step_at_a_time() {
     r.press(Key::Esc);
     assert!(matches!(r.app.top(), Screen::Main { .. }));
     assert!(r.calls().is_empty());
-}
-
-#[test]
-fn gemini_hosted_says_exactly_what_is_missing_and_starts_nothing() {
-    let mut r = Rig::new();
-    add(&mut r);
-    r.keys(&[Key::Down, Key::Down, Key::Down, E]); // Gemini (hosted)
-    let screen = r.screen();
-    for text in [
-        "Gemini (gehostet)",
-        "läuft nicht auf diesem Computer",
-        "eine Art „gehostet“",
-        "Vorbereitung des Rechners",
-        "Google-Anmeldung",
-        "Betreiber von Wave",
-    ] {
-        assert!(screen.contains(text), "{text}: {screen}");
-    }
-    // Enter does nothing here; Esc goes back to the list
-    r.press(E);
-    assert!(r.calls().is_empty());
-    assert!(matches!(r.app.top(), Screen::Add(_)));
-    r.press(Key::Esc);
-    assert!(
-        r.screen().contains("Was für ein Agent soll es sein?"),
-        "{}",
-        r.screen()
-    );
 }
 
 #[test]
@@ -933,9 +931,9 @@ fn a_first_connect_is_a_few_screens_and_asks_for_no_name() {
     // what Wave called the agent is read back
     assert_eq!(r.wizard().step, Step::StationAsk);
     assert!(r.screen().contains("Verbunden: ops-bot"), "{}", r.screen());
-    // the default is "Später": Enter ends it
+    // the default is "Später": Enter ends it, with one status line on the agents page instead of a screen that repeats the line
     r.press(E);
-    assert_eq!(r.wizard().step, Step::Done);
+    assert!(matches!(r.app.top(), Screen::Main { .. }));
     assert!(
         r.screen().contains("ops-bot ist verbunden"),
         "{}",
@@ -945,9 +943,9 @@ fn a_first_connect_is_a_few_screens_and_asks_for_no_name() {
         r.calls().iter().all(|c| !c.starts_with("rooms")),
         "no room was asked"
     );
-    r.press(E);
-    assert!(matches!(r.app.top(), Screen::Main { .. }));
     assert!(r.screen().contains("ops-bot"));
+    // the sign-in worked: the menu came straight back, without waiting for Enter
+    assert_eq!(r.term.pauses, vec![false]);
 }
 
 #[test]
@@ -1652,14 +1650,16 @@ fn the_loop_draws_every_screen_within_the_terminal_and_ends_on_q() {
             Key::Down,
             Key::Enter, // Agent hinzufügen
             Key::Down,
+            Key::Enter, // hosted: one sentence
+            Key::Esc,
             Key::Down,
-            Key::Down,
-            Key::Enter, // Gemini (hosted)
+            Key::Enter, // create: one sentence
             Key::Esc,
             Key::Up,
             Key::Up,
-            Key::Up,
+            Key::Enter, // bring one: the programs
             Key::Enter, // Claude Code: the name
+            Key::Esc,
             Key::Esc,
             Key::Esc,
             Key::Down,
@@ -1704,7 +1704,7 @@ fn the_banner_plays_once_at_the_start_and_any_key_ends_it() {
         true,
     );
     let first = r.term.frames.first().unwrap().join("\n");
-    assert!(first.contains("Agenten und ihre Stationen"), "{first}");
+    assert!(first.contains("Dein Werkzeug für Wave"), "{first}");
     assert!(r.app.crest.is_none(), "the key ended the wave");
 }
 
@@ -1952,4 +1952,537 @@ fn the_plain_menu_uses_the_words_of_the_full_screen() {
     ] {
         assert!(!en.contains(word), "{word} in the English screen: {en}");
     }
+}
+
+// ------------------------------------------------------------------ the start page and its areas
+
+const AREA_NAMES: [&str; 6] = [
+    "Agenten", "Server", "Firma", "Flotte", "Anmelden", "Werkzeug",
+];
+
+fn is_start(r: &Rig) -> bool {
+    matches!(r.app.top(), Screen::Start { .. })
+}
+
+/// Opens the area at this position of the start page (cursor on the first row) and reads the page.
+fn open_area(r: &mut Rig, index: usize) {
+    for _ in 0..index {
+        r.press(Key::Down);
+    }
+    r.press(E);
+}
+
+fn doctor_json() -> Vec<String> {
+    vec![r#"{"host":"h","passed":true,"checks":[{"id":"os","level":"ok","detail":"Linux, x86_64"},{"id":"disk","level":"warn","detail":"9 GB free"},{"id":"outbound","level":"ok","detail":"reachable"}]}"#.into()]
+}
+
+fn root_snap() -> Snapshot {
+    Snapshot {
+        root: true,
+        ..snap()
+    }
+}
+
+#[test]
+fn the_start_page_lists_the_six_areas_with_a_summary_each() {
+    let mut s = snap();
+    let mut a = row("helper");
+    a.running = true;
+    s.agents = vec![a, row("second")];
+    let r = Rig::start(s);
+    let screen = r.screen();
+    for text in AREA_NAMES {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    for text in [
+        "2 verbunden · Station läuft",
+        "dieser Rechner · nicht eingerichtet",
+        "nicht angemeldet",
+        "Version",
+        "Beenden",
+        "Dein Werkzeug für Wave",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(is_start(&r));
+}
+
+#[test]
+fn every_area_opens_and_esc_is_one_step_back_to_the_start_page() {
+    for (i, name) in AREA_NAMES.iter().enumerate() {
+        let mut r = Rig::start(snap());
+        open_area(&mut r, i);
+        assert!(!is_start(&r), "{name} opened");
+        assert!(
+            r.screen().contains(name),
+            "the page of {name} says its name: {}",
+            r.screen()
+        );
+        r.press(Key::Esc);
+        assert!(is_start(&r), "Esc from {name} is the start page");
+        assert!(
+            r.calls().is_empty(),
+            "{name} started nothing: {:?}",
+            r.calls()
+        );
+    }
+}
+
+#[test]
+fn q_on_the_start_page_and_the_last_row_end_the_menu() {
+    let mut r = Rig::start(snap());
+    r.press(Key::Char('q'));
+    assert!(r.app.quit);
+    let mut r = Rig::start(snap());
+    open_area(&mut r, 6);
+    assert!(r.app.quit, "Beenden is the seventh row");
+}
+
+#[test]
+fn the_agents_page_starts_on_add_agent_and_esc_leads_back() {
+    let mut s = snap();
+    s.agents = vec![row("helper")];
+    let mut r = Rig::start(s);
+    open_area(&mut r, 0);
+    match r.app.top() {
+        Screen::Main { cursor } => assert_eq!(*cursor, 1, "on the row after the one agent"),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.screen().contains("Agent hinzufügen"));
+    r.press(E);
+    assert!(matches!(r.app.top(), Screen::Add(_)));
+}
+
+#[test]
+fn company_fleet_and_sign_in_say_what_is_missing_and_offer_nothing() {
+    for (i, words) in [
+        (
+            2,
+            "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
+        ),
+        (
+            3,
+            "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
+        ),
+        (
+            4,
+            "Kommt bald: Die Anmeldung für das ganze Menü wird gerade gebaut.",
+        ),
+    ] {
+        let mut r = Rig::start(snap());
+        open_area(&mut r, i);
+        let before = r.screen();
+        assert!(before.contains(words), "{words}: {before}");
+        assert!(!before.contains('›'), "nothing to choose: {before}");
+        // Enter and the arrow keys change nothing and start nothing
+        r.keys(&[E, Key::Down, Key::Char('x')]);
+        assert_eq!(r.screen(), before);
+        assert!(r.calls().is_empty());
+        assert!(matches!(r.app.top(), Screen::Info(_)));
+    }
+}
+
+#[test]
+fn the_tool_page_shows_version_and_place_and_the_help_is_the_typed_one() {
+    let mut r = Rig::start(snap());
+    open_area(&mut r, 5);
+    let screen = r.screen();
+    for text in [
+        crate::VERSION,
+        crate::COMMIT,
+        "/opt/sw/stonewave",
+        "Hilfe anzeigen",
+        "Update: kommt später",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    r.world.capture_lines = vec!["Usage: stonewave [command]".into()];
+    r.press(E);
+    assert_eq!(r.calls(), ["capture --help"]);
+    assert!(r.screen().contains("Usage: stonewave"));
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Tool { .. }));
+    r.press(Key::Esc);
+    assert!(is_start(&r));
+}
+
+// ------------------------------------------------------------------ the server area
+
+#[test]
+fn the_server_page_lists_the_five_things_and_what_needs_root() {
+    let mut r = Rig::start(snap());
+    open_area(&mut r, 1);
+    let screen = r.screen();
+    for text in [
+        "Prüfen",
+        "Gesundheit",
+        "Zustand der Leitung",
+        "Einrichten …",
+        "Zugang sperren …",
+        "braucht root",
+        "stonewave server check",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // the label and the note never run together
+    assert!(
+        screen.contains("Zugang sperren …      braucht root"),
+        "{screen}"
+    );
+    assert!(r.calls().is_empty());
+}
+
+#[test]
+fn checking_shows_the_findings_in_the_style_of_the_demos() {
+    let mut r = Rig::start(snap());
+    r.world.capture_map = vec![("doctor --json".into(), 0, doctor_json())];
+    open_area(&mut r, 1);
+    r.press(E);
+    assert_eq!(r.calls(), ["capture doctor --json"]);
+    let screen = r.screen();
+    for text in [
+        "✓ System",
+        "◆ Speicherplatz",
+        "9 GB free",
+        "✓ Verbindung nach außen",
+        "lässt sich einrichten",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    r.press(Key::Esc);
+    assert!(is_start(&r));
+    // what the check found is on the start page
+    assert!(r.screen().contains("1 Warnung"), "{}", r.screen());
+}
+
+#[test]
+fn health_asks_for_the_health_json_and_marks_what_was_not_checked() {
+    let mut r = Rig::start(snap());
+    let json = r#"{"schema":"stonewave.health/1","root":false,"checks":[{"id":"u","title":"Dienste","collection":"collected","findings":[],"not_collected":[]},{"id":"s","title":"Platten","collection":"not_collected","findings":[],"not_collected":[{"what":"smart","reason":"no root","needs":"root"}]}]}"#;
+    r.world.capture_map = vec![("doctor --health --json".into(), 0, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, E]);
+    assert_eq!(r.calls(), ["capture doctor --health --json"]);
+    let screen = r.screen();
+    for text in ["✓ Dienste", "○ Platten", "nicht geprüft", "Ohne root"] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+}
+
+#[test]
+fn something_that_is_not_the_expected_report_is_shown_as_it_is() {
+    let mut r = Rig::start(snap());
+    r.world.capture_map = vec![("doctor --json".into(), 1, vec!["stonewave: boom".into()])];
+    open_area(&mut r, 1);
+    r.press(E);
+    assert!(r.screen().contains("stonewave: boom"), "{}", r.screen());
+}
+
+#[test]
+fn what_needs_root_starts_nothing_without_root_and_names_the_typed_command() {
+    for (down, typed) in [(3, "setup"), (4, "revoke")] {
+        let mut r = Rig::start(snap());
+        open_area(&mut r, 1);
+        for _ in 0..down {
+            r.press(Key::Down);
+        }
+        r.press(E);
+        assert!(r.calls().is_empty(), "{typed}: {:?}", r.calls());
+        let screen = r.screen();
+        assert!(
+            screen.contains(&format!("sudo stonewave server {typed}"))
+                && screen.contains("Das Menü startet nichts mit sudo"),
+            "{typed}: {screen}"
+        );
+        r.press(Key::Esc);
+        assert!(matches!(r.app.top(), Screen::Server { .. }));
+    }
+}
+
+#[test]
+fn the_line_status_needs_no_root_and_says_what_it_could_not_read() {
+    let mut r = Rig::start(snap());
+    r.world.capture_map = vec![(
+        "status --json".into(),
+        0,
+        vec![r#"{"readable":false,"set_up":null}"#.into()],
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, E]);
+    assert_eq!(r.calls(), ["capture status --json"]);
+    let screen = r.screen();
+    for text in ["✗ Zustand", "nicht lesbar", "sudo stonewave server status"] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("braucht root"), "{screen}");
+}
+
+#[test]
+fn the_line_status_runs_as_root_and_reads_the_json() {
+    let mut r = Rig::start(root_snap());
+    let json = r#"{"readable":true,"set_up":true,"connected":true,"access_revoked":false,"line":{"state":"connected"},"daemon":"active","agent_ssh":{"state":"active","trusted_devices":1},"health":null}"#;
+    r.world.capture_map = vec![("status --json".into(), 0, vec![json.into()])];
+    open_area(&mut r, 0); // as root the first area is the server
+    r.keys(&[Key::Down, Key::Down, E]);
+    assert_eq!(r.calls(), ["capture status --json"]);
+    let screen = r.screen();
+    for text in ["✓ Leitung zu Wave", "verbunden", "○ Gesundheitsbericht"] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+}
+
+fn root_server(r: &mut Rig, down: usize) {
+    open_area(r, 0);
+    for _ in 0..down {
+        r.press(Key::Down);
+    }
+    r.press(E);
+}
+
+#[test]
+fn setup_shows_the_preview_first_and_enter_on_the_question_changes_nothing() {
+    let mut r = Rig::start(root_snap());
+    r.world.capture_lines = vec![
+        "Würde einen Benutzer anlegen".into(),
+        "Würde sshd starten".into(),
+    ];
+    root_server(&mut r, 3);
+    assert_eq!(r.calls(), ["capture setup --dry-run"]);
+    let screen = r.screen();
+    for text in [
+        "Würde einen Benutzer anlegen",
+        "nur die Vorschau",
+        "Nein",
+        "Ja",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // Nein is the default: Enter changes nothing
+    r.press(E);
+    assert_eq!(r.calls(), ["capture setup --dry-run"], "{:?}", r.calls());
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+}
+
+#[test]
+fn setup_starts_the_typed_command_only_after_a_yes() {
+    let mut r = Rig::start(root_snap());
+    root_server(&mut r, 3);
+    r.press(Key::Char('j'));
+    assert_eq!(
+        r.world.interactive_args,
+        vec![vec!["setup".to_owned()]],
+        "no --yes: the command asks for itself"
+    );
+    assert!(r.screen().contains("Das Einrichten ist beendet"));
+}
+
+#[test]
+fn a_preview_that_fails_offers_no_question() {
+    let mut r = Rig::start(root_snap());
+    r.world.capture_code = 1;
+    r.world.capture_lines = vec!["setup: openssh is too old".into()];
+    root_server(&mut r, 3);
+    let screen = r.screen();
+    assert!(screen.contains("openssh is too old") && screen.contains("nichts geändert"));
+    assert!(!screen.contains("Nein"), "{screen}");
+    assert!(r.world.interactive_args.is_empty());
+}
+
+#[test]
+fn revoke_asks_twice_and_enter_on_either_changes_nothing() {
+    // Enter on the first question
+    let mut r = Rig::start(root_snap());
+    root_server(&mut r, 4);
+    assert_eq!(r.calls(), ["capture revoke --dry-run"]);
+    r.press(E);
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    // yes, then Enter on the second question
+    let mut r = Rig::start(root_snap());
+    root_server(&mut r, 4);
+    r.press(Key::Char('j'));
+    assert!(r.screen().contains("Wirklich sperren?"), "{}", r.screen());
+    assert!(r.world.interactive_args.is_empty(), "not yet");
+    r.press(E);
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    // yes and yes
+    let mut r = Rig::start(root_snap());
+    root_server(&mut r, 4);
+    r.keys(&[Key::Char('j'), Key::Char('j')]);
+    assert_eq!(r.world.interactive_args, vec![vec!["revoke".to_owned()]]);
+}
+
+#[test]
+fn as_root_the_menu_shows_only_the_server_area() {
+    let mut r = Rig::start(root_snap());
+    let screen = r.screen();
+    assert!(screen.contains("Server") && screen.contains("Du bist als root angemeldet"));
+    for gone in ["Agenten", "Firma", "Flotte", "Anmelden", "Version"] {
+        assert!(!screen.contains(gone), "{gone}: {screen}");
+    }
+    // Down only reaches "Beenden"; the one area is the server
+    open_area(&mut r, 0);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    assert!(r.calls().is_empty());
+}
+
+// ------------------------------------------------------------------ "Agent hinzufügen": three ways
+
+#[test]
+fn the_first_question_of_adding_has_three_plain_ways() {
+    let mut r = Rig::start(snap());
+    open_area(&mut r, 0);
+    r.press(E);
+    let screen = r.screen();
+    for text in [
+        "Einen Agenten mitbringen, den ich schon habe",
+        "Einen Agenten, den Wave für mich betreibt",
+        "Einen neuen Agenten in Wave erstellen",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+}
+
+#[test]
+fn the_ways_that_are_not_built_say_one_sentence_and_offer_only_esc() {
+    for (down, sentence) in [
+        (1, "Kommt bald: Wave bereitet das gerade vor."),
+        (2, "Kommt bald: Das Anlegen in Wave wird gerade gebaut."),
+    ] {
+        let mut r = Rig::start(snap());
+        open_area(&mut r, 0);
+        r.press(E);
+        for _ in 0..down {
+            r.press(Key::Down);
+        }
+        r.press(E);
+        let screen = r.screen();
+        assert!(screen.contains(sentence), "{sentence}: {screen}");
+        assert!(!screen.contains('›'), "nothing to press: {screen}");
+        r.press(E);
+        assert!(r.calls().is_empty());
+        r.press(Key::Esc);
+        assert!(
+            r.screen()
+                .contains("Welchen Agenten möchtest du hinzufügen?"),
+            "{}",
+            r.screen()
+        );
+    }
+}
+
+#[test]
+fn found_programs_come_first_and_enter_alone_gets_to_the_sign_in() {
+    // Claude Code is not here, Codex is: Codex leads the list
+    let mut s = snap();
+    s.engines[0].found = false;
+    s.engines[1].found = true;
+    s.engines[1].version = Some("0.9".into());
+    s.engines[2].found = true; // two found: the question is asked
+    let mut r = Rig::start(s);
+    open_area(&mut r, 0);
+    r.keys(&[E, E]); // add, bring one
+    let screen = r.screen();
+    let codex = screen.find("Codex").expect("Codex listed");
+    let claude = screen.find("Claude Code").expect("Claude Code listed");
+    assert!(codex < claude, "{screen}");
+    assert!(screen.contains("gefunden (0.9)"));
+    r.press(E); // Codex
+    assert!(r.screen().contains("Codex (box)"), "{}", r.screen());
+    r.press(E); // the suggested name
+    assert_eq!(r.wizard().step, Step::Connect);
+    assert_eq!(r.wizard().name.value(), "Codex (box)");
+}
+
+#[test]
+fn the_ordinary_way_is_six_enters_from_the_start_page_to_a_connected_agent() {
+    let mut r = Rig::start(snap());
+    r.world.sign_in_makes = Some("ops-bot".into());
+    // Agenten, Agent hinzufügen, mitbringen: with exactly one program here the question which one is skipped
+    r.keys(&[E, E, E]);
+    match r.app.top() {
+        Screen::Add(a) => assert_eq!(a.step, AddStep::Name),
+        other => panic!("{other:?}"),
+    }
+    let screen = r.screen();
+    assert!(
+        screen.contains("Claude Code (box)") && screen.contains("Enter übernimmt den Vorschlag"),
+        "{screen}"
+    );
+    // the name: Enter keeps the suggestion
+    r.press(E);
+    assert_eq!(r.wizard().step, Step::Connect);
+    assert_eq!(r.wizard().name.value(), "Claude Code (box)");
+    // the sign-in, then "Später" is the default
+    r.keys(&[E, E]);
+    assert!(matches!(r.app.top(), Screen::Main { .. }));
+    assert!(
+        r.screen().contains("ops-bot ist verbunden"),
+        "{}",
+        r.screen()
+    );
+    assert_eq!(
+        r.term.pauses,
+        vec![false],
+        "no pause after a sign-in that worked"
+    );
+}
+
+#[test]
+fn esc_from_a_skipped_program_question_goes_back_to_the_ways() {
+    let mut r = Rig::start(snap());
+    r.keys(&[E, E, E]);
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Add(a) if a.step == AddStep::Way));
+}
+
+#[test]
+fn a_sign_in_that_failed_still_waits_for_enter_so_the_message_can_be_read() {
+    let mut r = Rig::start(snap());
+    r.world.interactive_code = 1;
+    r.keys(&[E, E, E, E, E]);
+    assert_eq!(r.term.pauses, vec![true]);
+}
+
+// ------------------------------------------------------------------ the plain start page
+
+#[test]
+fn the_plain_start_page_shows_the_same_areas_in_german_and_in_english() {
+    use crate::agent::menu::{Lang, render_start};
+    let s = snap();
+    let de = render_start(&s, None, Lang::De);
+    for text in AREA_NAMES {
+        assert!(de.contains(text), "{text}: {de}");
+    }
+    assert!(de.contains("noch keiner verbunden") && de.contains("nicht angemeldet"));
+    // the full screen reads the same rows
+    let full = Rig::start(s.clone()).screen();
+    for a in super::start::AREAS {
+        let row = super::start::summary(a, &s, None, Lang::De);
+        assert!(de.contains(&row) && full.contains(&row), "{row}");
+    }
+    let en = render_start(&s, None, Lang::En);
+    for text in ["Agents", "Server", "Company", "Fleet", "Sign in", "Tool"] {
+        assert!(en.contains(text), "{text}: {en}");
+    }
+    for german in [
+        "Agenten",
+        "Firma",
+        "Flotte",
+        "Anmelden",
+        "Werkzeug",
+        "angemeldet",
+        "verbunden",
+    ] {
+        assert!(!en.contains(german), "{german}: {en}");
+    }
+    // no question is asked
+    assert!(!de.contains('>') && !en.contains("> "));
+    // as root: only the server area
+    let root = render_start(&root_snap(), None, Lang::De);
+    assert!(root.contains("Server") && !root.contains("Firma"), "{root}");
 }

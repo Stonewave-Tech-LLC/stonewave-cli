@@ -73,7 +73,7 @@ struct Args {
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
 const HELP_STATUS: &str = "\
-Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, agent …, agents
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
 const HELP: &str = "\
@@ -82,7 +82,8 @@ Usage: stonewave [command] [options]
 Commands:
   doctor         Check whether this server can be connected (real, read only)
                  doctor --health: is this server healthy? (failed units, updates, disk, RAID, SMART, ports; read only, no model)
-  agents         The menu of coding agents on this computer (also what `stonewave` alone shows on a terminal); --plain: one plain screen, no questions
+  agents         The coding agents on this computer (the menu opens on that page); `stonewave` alone on a terminal opens the start page with all areas
+  server         Other names for the server commands: check (doctor), health (doctor --health), status, setup, revoke; same options, same exit codes
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo)
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo)
@@ -106,8 +107,8 @@ Options:
   --host <name>  Demo: host name to show
   --os <name>    Demo: OS to show
   --user <name>  Demo: user to show
-  --plain        agents: one plain screen with the same lists as the menu, nothing is asked (for scripts and agents)
-  --lang <de|en> agents --plain: the language of that screen (default de, like the menu)
+  --plain        The start page as text (with `agents`: the agents list), nothing is asked (for scripts and agents)
+  --lang <de|en> --plain: the language of that screen (default de, like the menu)
   -h, --help     This help
   -V, --version  Version
 
@@ -250,6 +251,28 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(args)
 }
 
+/// `stonewave server check|health|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
+/// the words are rewritten before parsing, so options, checks and exit codes are exactly those of the old commands.
+fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
+    if raw.first().map(String::as_str) != Some("server") {
+        return Ok(raw);
+    }
+    let rest = &raw[1..];
+    // `--help` anywhere is the help, not an error about the options that came before it
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return Ok(vec!["--help".into()]);
+    }
+    let mut out: Vec<String> = match rest.first().map(String::as_str) {
+        Some("check") => vec!["doctor".into()],
+        Some("health") => vec!["doctor".into(), "--health".into()],
+        Some(c @ ("status" | "setup" | "revoke")) => vec![c.to_owned()],
+        Some("-h" | "--help" | "help") => return Ok(vec!["--help".into()]),
+        _ => return Err("server needs one of: check, health, status, setup, revoke".into()),
+    };
+    out.extend(rest[1..].iter().cloned());
+    Ok(out)
+}
+
 fn env_url(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
@@ -302,6 +325,16 @@ fn menu_request(raw: &[String]) -> Result<Option<MenuRequest>, String> {
 fn main() -> ExitCode {
     // `stonewave agent ...` has its own words and options
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    let raw = match expand_server(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "stonewave: {e}
+Try `stonewave --help`."
+            );
+            return ExitCode::from(2);
+        }
+    };
     if raw.first().map(String::as_str) == Some("agent") {
         return agent::main(&raw[1..]);
     }
@@ -317,7 +350,11 @@ fn main() -> ExitCode {
             let lang = req.lang.unwrap_or_default();
             // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu)
             if req.plain {
-                return agent::menu::main(false, lang);
+                return if req.agents {
+                    agent::menu::main(false, lang)
+                } else {
+                    agent::menu::start_main(lang)
+                };
             }
             if on_terminal {
                 // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
@@ -327,7 +364,7 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::from(2);
                 }
-                return agent::tui::main();
+                return agent::tui::main(req.agents);
             }
             if req.agents {
                 return agent::menu::main(false, lang);
@@ -599,6 +636,30 @@ mod tests {
         assert_eq!(r(&["status", "--lang", "fr"]), Ok(None));
         assert!(p(&["status", "--lang", "en"]).is_err());
     }
+    #[test]
+    fn server_names_are_the_old_commands() {
+        let e = |a: &[&str]| expand_server(a.iter().map(|s| (*s).to_owned()).collect());
+        assert_eq!(e(&["status", "--json"]).unwrap(), ["status", "--json"]);
+        assert_eq!(e(&["server", "check"]).unwrap(), ["doctor"]);
+        assert_eq!(
+            e(&["server", "health", "--json"]).unwrap(),
+            ["doctor", "--health", "--json"]
+        );
+        assert_eq!(
+            e(&["server", "setup", "--dry-run"]).unwrap(),
+            ["setup", "--dry-run"]
+        );
+        assert_eq!(
+            e(&["server", "revoke", "--device", "x"]).unwrap(),
+            ["revoke", "--device", "x"]
+        );
+        assert_eq!(e(&["server", "--help"]).unwrap(), ["--help"]);
+        assert!(e(&["server"]).is_err());
+        assert!(e(&["server", "doctor"]).is_err());
+        // only the first word is the group: `status server` stays an error of the parser
+        assert!(p(&["status", "server"]).is_err());
+    }
+
     #[test]
     fn help_wins() {
         assert_eq!(p(&["revoke", "--help"]).unwrap().command, Command::Help);

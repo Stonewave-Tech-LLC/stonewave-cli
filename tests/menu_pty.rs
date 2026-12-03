@@ -253,6 +253,57 @@ impl Pty {
     fn everything(&self) -> String {
         String::from_utf8_lossy(&self.seen).into_owned()
     }
+
+    /// What is on the screen now, rebuilt from what the program drew: it draws a line with `ESC [ row ; 1 H text ESC [ 0 m ESC [ K`, clears
+    /// with `ESC [ J` or `ESC [ 2 J`. No colour is drawn here (NO_COLOR), so what is left is text.
+    fn screen(&mut self) -> Vec<String> {
+        while self.pump(30) {}
+        let text = String::from_utf8_lossy(&self.seen).into_owned();
+        let mut rows: Vec<String> = Vec::new();
+        let mut row = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                if row > 0 && c != '\r' && c != '\n' {
+                    rows[row - 1].push(c);
+                }
+                continue;
+            }
+            let mut seq = String::new();
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&n) = chars.peek() {
+                    chars.next();
+                    seq.push(n);
+                    if n.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            match seq.as_str() {
+                "2J" => {
+                    rows.clear();
+                    row = 0;
+                }
+                "J" => rows.truncate(row),
+                s if s.ends_with('H') => {
+                    row = s
+                        .split(';')
+                        .next()
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0);
+                    if row > 0 {
+                        if rows.len() < row {
+                            rows.resize(row, String::new());
+                        }
+                        rows[row - 1].clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows.iter().map(|l| l.trim_end().to_owned()).collect()
+    }
 }
 
 fn menu(home: &Dir, bin: &Dir, wave: Option<&str>) -> Command {
@@ -281,6 +332,13 @@ fn rig() -> (Dir, Dir) {
     (home, bin)
 }
 
+/// From the start page into "Agenten": the cursor is on "Agent hinzufügen", the first entry of that page.
+fn open_agents(t: &mut Pty) {
+    t.expect("Was möchtest du tun?");
+    t.send(ENTER);
+    t.expect("Agenten auf diesem Computer");
+}
+
 // ------------------------------------------------------------------ the tests
 
 #[test]
@@ -292,7 +350,7 @@ fn the_menu_opens_on_a_terminal_and_gives_it_back_on_q_and_on_ctrl_c() {
     for quit in ["q", CTRL_C] {
         let (home, bin) = rig();
         let mut t = Pty::spawn(menu(&home, &bin, None), 40, 100);
-        t.expect("Agent verbinden");
+        open_agents(&mut t);
         t.send(DOWN);
         t.send(DOWN); // "Agent hinzufügen", "Agent verbinden", then Status
         t.send(ENTER);
@@ -300,6 +358,9 @@ fn the_menu_opens_on_a_terminal_and_gives_it_back_on_q_and_on_ctrl_c() {
         t.expect("Claude Code"); // the status screen lists the engines
         t.send(ESC);
         t.expect("Beenden");
+        // Esc goes back to the start page, which is where the menu ends
+        t.send(ESC);
+        t.expect("Was möchtest du tun?");
         t.send(quit);
         assert_eq!(t.finish(), Some(0), "{quit:?}");
         let all = t.everything();
@@ -331,7 +392,9 @@ fn plain_output_never_meets_a_menu() {
     assert_eq!(t.finish(), Some(0));
     let all = t.everything();
     assert!(
-        all.contains("Agenten auf diesem Computer") && !all.contains("\x1b[?1049h"),
+        all.contains("Was möchtest du tun?")
+            && all.contains("Werkzeug")
+            && !all.contains("\x1b[?1049h"),
         "{all}"
     );
     // a terminal that cannot do it: the plain menu answers q
@@ -363,7 +426,7 @@ fn the_whole_wizard_for_an_agent_whose_key_lives_in_the_environment() {
     let (home, bin) = rig();
     let (wave, seen) = serve();
     let mut t = Pty::spawn(menu(&home, &bin, Some(&wave)), 40, 110);
-    t.expect("Agent verbinden");
+    open_agents(&mut t);
     t.send(DOWN); // past "Agent hinzufügen" to "Agent verbinden"
     t.send(ENTER);
     t.expect("Wie kommt der Agent zu Wave?");
@@ -407,6 +470,8 @@ fn the_whole_wizard_for_an_agent_whose_key_lives_in_the_environment() {
     t.expect("demo ist eingerichtet");
     t.send(ENTER);
     t.expect("Agenten auf diesem Computer");
+    t.send("q"); // back to the start page
+    t.expect("Was möchtest du tun?");
     t.send("q");
     assert_eq!(t.finish(), Some(0));
 
@@ -462,14 +527,20 @@ fn the_main_screen_lists_an_agent_the_wizard_made_and_its_page_offers_what_fits(
     )
     .unwrap();
     let mut t = Pty::spawn(menu(&home, &bin, None), 40, 110);
+    t.expect("Was möchtest du tun?");
+    t.expect("1 verbunden");
+    t.send(ENTER);
     t.expect("demo");
     t.expect("Umgebung DEMO_KEY");
+    t.send(UP); // the cursor starts on "Agent hinzufügen", below the one agent
     t.send(ENTER);
     t.expect("Status der Station");
     t.expect("Station jetzt hier starten");
     t.expect("Dauerhaft starten");
     t.send(UP);
     t.send(ESC);
+    t.send("q"); // back to the start page
+    t.expect("Was möchtest du tun?");
     t.send("q");
     assert_eq!(t.finish(), Some(0));
 }
@@ -482,7 +553,7 @@ fn a_term_or_hup_signal_gives_the_terminal_back() {
     for sig in [libc::SIGTERM, libc::SIGHUP] {
         let (home, bin) = rig();
         let mut t = Pty::spawn(menu(&home, &bin, None), 40, 100);
-        t.expect("Agent verbinden");
+        t.expect("Was möchtest du tun?");
         // SAFETY: a plain kill of the child this test started.
         unsafe {
             libc::kill(t.child.id() as i32, sig);
@@ -503,7 +574,7 @@ fn the_wave_address_is_offered_when_nothing_is_known_and_the_first_agent_can_go_
     }
     let (home, bin) = rig();
     let mut t = Pty::spawn(menu(&home, &bin, None), 40, 110);
-    t.expect("Agent verbinden");
+    open_agents(&mut t);
     t.send(DOWN); // past "Agent hinzufügen" to "Agent verbinden"
     t.send(ENTER);
     t.expect("Wie kommt der Agent zu Wave?");
@@ -622,7 +693,7 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     let mut c = menu(&home, &bin, None);
     c.env("DISPLAY", ":0").env("STONEWAVE_ACCOUNT_URL", &url);
     let mut t = Pty::spawn(c, 40, 110);
-    t.expect("Agent verbinden");
+    open_agents(&mut t);
     t.send(DOWN); // past "Agent hinzufügen" to "Agent verbinden"
     t.send(ENTER);
     t.expect("Wie kommt der Agent zu Wave?");
@@ -637,15 +708,15 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     t.expect("amber · river · cedar · fox");
     t.expect("Dein Browser ist offen. Gib dort den Code ein.");
     t.expect("Key saved");
-    t.expect("Enter drücken, um zum Menü zurückzukehren");
-    t.send(ENTER);
+    // a sign-in that worked: the menu comes straight back, no waiting for Enter
     // the name is the one Wave made, read back; "Später" is the default
     t.expect("Verbunden: ops-bot");
     t.send(ENTER);
-    t.expect("ops-bot ist verbunden");
-    t.send(ENTER);
     t.expect("Agenten auf diesem Computer");
     t.expect("ops-bot");
+    t.expect("ops-bot ist verbunden");
+    t.send("q"); // back to the start page
+    t.expect("Was möchtest du tun?");
     t.send("q");
     assert_eq!(t.finish(), Some(0));
 
@@ -665,4 +736,60 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     let cfg = home.0.join(".config/wave");
     assert!(cfg.join("ops-bot.key").exists() && cfg.join("ops-bot.json").exists());
     assert!(!t.everything().contains(KEY), "the key is never shown");
+}
+
+// ------------------------------------------------------------------ the start page
+
+/// The screen as it stands, one line per row, without the empty rows at the end.
+fn shown(t: &mut Pty) -> String {
+    let mut rows = t.screen();
+    while rows.last().is_some_and(String::is_empty) {
+        rows.pop();
+    }
+    rows.join("\n")
+}
+
+#[test]
+fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
+    if is_root() {
+        eprintln!("skipped: as root the menu shows only the server area");
+        return;
+    }
+    let (home, bin) = rig();
+    let mut t = Pty::spawn(menu(&home, &bin, None), 36, 100);
+    t.expect("Was möchtest du tun?");
+    t.expect("Werkzeug");
+    let start = shown(&mut t);
+    // (the row to move to, a sentence the page shows)
+    let areas = [
+        "Agenten auf diesem Computer",
+        "Zugang sperren …",
+        "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
+        "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
+        "Kommt bald: Die Anmeldung für das ganze Menü",
+        "Hilfe anzeigen",
+    ];
+    let mut pages = Vec::new();
+    for (i, sentence) in areas.iter().enumerate() {
+        if i > 0 {
+            t.send(DOWN);
+        }
+        t.send(ENTER);
+        t.expect(sentence);
+        pages.push(shown(&mut t));
+        t.send(ESC);
+        t.expect("Was möchtest du tun?");
+    }
+    // every area was entered and left; the start page is where it was
+    t.send("q");
+    assert_eq!(t.finish(), Some(0));
+    // for the pull request: the screens as a real terminal showed them (printed when asked for)
+    if std::env::var_os("STONEWAVE_PRINT_SCREENS").is_some() {
+        eprintln!(
+            "=== start page (100x36) ===\n{start}\n=== server area ===\n{}",
+            pages[1]
+        );
+    }
+    assert!(start.contains("Agenten") && start.contains("nicht angemeldet"));
+    assert!(pages[1].contains("Prüfen") && pages[1].contains("braucht root"));
 }
