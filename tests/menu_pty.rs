@@ -137,7 +137,7 @@ fn is_root() -> bool {
 impl Pty {
     fn spawn(mut cmd: Command, rows: u16, cols: u16) -> Pty {
         let (mut master, mut slave) = (0, 0);
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
             ws_xpixel: 0,
@@ -150,8 +150,8 @@ impl Pty {
                     &mut master,
                     &mut slave,
                     std::ptr::null_mut(),
-                    std::ptr::null(),
-                    &ws
+                    std::ptr::null_mut(),
+                    &mut ws
                 ),
                 0
             );

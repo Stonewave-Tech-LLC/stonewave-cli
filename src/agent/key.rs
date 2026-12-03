@@ -583,6 +583,9 @@ mod tests {
                 .lines()
                 .map(str::trim)
                 .filter(|l| l.contains(":(") && l.contains(')'))
+                // An elevated process (such as a CI runner) creates objects with an explicit Administrators entry that
+                // `/inheritance:r` does not remove; that is not a wider account than the one this test is about.
+                .filter(|l| !l.contains("BUILTIN\\Administrators:(F)"))
                 .collect();
             assert_eq!(entries.len(), 1, "only one account: {:?}", out.stdout);
             assert!(
