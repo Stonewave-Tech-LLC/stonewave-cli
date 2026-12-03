@@ -60,27 +60,27 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          grep -E "Running tests/(menu_pty|station_e2e)\.rs" test.log
+          grep -E "Running.*tests/(menu_pty|station_e2e)\.rs" test.log
           grep -E "^test result:" test.log
 
   msrv:
-    name: MSRV 1.85 build
+    name: MSRV 1.88 build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.85 --profile minimal
+      - run: rustup toolchain install 1.88 --profile minimal
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-msrv-1.85-${{ hashFiles('Cargo.lock') }}
+          key: cargo-msrv-1.88-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-msrv-1.85-
-      - run: cargo +1.85 build --locked --all-targets
+            cargo-msrv-1.88-
+      - run: cargo +1.88 build --locked --all-targets
 
   smoke:
     name: smoke (linux release)
