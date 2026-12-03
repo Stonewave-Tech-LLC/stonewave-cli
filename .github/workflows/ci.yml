@@ -296,10 +296,6 @@ jobs:
           sudo test -s /var/log/stonewave/stonewaved.log
           sudo test -s /var/log/stonewave/stonewave-sshd.log
           sudo grep -q "not connected to Wave yet" /var/log/stonewave/stonewaved.log
-          # a made-up secret and a made-up key block line, written as the daemon would
-          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "$now stonewaved: login password=hunter2xyz failed" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
-          echo "$now stonewaved: creds ASIAMADEUPMADEUP1234 loaded" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
       - name: another user cannot read the files; the agent user can; no journal group
         run: |
           set -eu
@@ -328,6 +324,10 @@ jobs:
           test "$(sudo stat -c '%a %U:%G' /var/log/stonewave/stonewaved.log)" = "640 root:stonewave-agent"
           test "$(sudo stat -c '%a' /var/log/stonewave/old)" = "700"
           echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) stonewaved: after the rotation" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
+          # a made-up secret and a made-up key block line, written as the daemon would
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "$now stonewaved: login password=hunter2xyz failed" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
+          echo "$now stonewaved: creds ASIAMADEUPMADEUP1234 loaded" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
       - name: the agent reads the logs over the agent sshd (certificate made here)
         run: |
           set -eu
