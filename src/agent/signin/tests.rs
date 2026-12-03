@@ -1119,8 +1119,7 @@ fn an_unusable_renewal_token_is_a_sentence_at_sign_in_and_at_renewal() {
     let e = poll(&format!(
         r#"{{"access_token":"{TOKEN}","refresh_token":"bad token with spaces!!"}}"#
     ))
-    .err()
-    .expect("refused");
+    .expect_err("refused");
     assert!(account_sentence(&e).contains("neueste Version"));
     // too long to keep: said at sign-in
     let mut w = World::new();
