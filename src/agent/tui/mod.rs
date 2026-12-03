@@ -74,7 +74,8 @@ pub trait Console {
     /// Gives the terminal back to a command: leaves the full screen.
     fn suspend(&mut self);
     /// After the command: waits for Enter, then takes the screen again.
-    fn resume(&mut self);
+    /// `pause`: wait for Enter first, so what the command printed can be read (not after a sign-in that worked).
+    fn resume(&mut self, pause: bool);
 }
 
 const FRAME: Duration = Duration::from_millis(50);
@@ -106,7 +107,9 @@ fn run_effects(
             Effect::Interactive { args } => {
                 con.suspend();
                 let code = world.interactive(&args);
-                con.resume();
+                // a sign-in that worked has nothing left to read: the menu comes straight back
+                let signed_in = args.starts_with(&["agent".to_owned(), "connect".to_owned()]);
+                con.resume(!(code == 0 && signed_in));
                 Event::Returned { code }
             }
             Effect::FetchRooms {
@@ -349,9 +352,9 @@ impl Console for Screen {
         self.leave();
     }
 
-    fn resume(&mut self) {
+    fn resume(&mut self, pause: bool) {
         // wait for Enter in the normal screen, so what the command printed can be read
-        {
+        if pause {
             let mut out = io::stdout();
             let _ = write!(out, "\r\n  Enter drücken, um zum Menü zurückzukehren … ");
             let _ = out.flush();
@@ -667,7 +670,7 @@ fn suitable() -> Result<(), &'static str> {
 pub fn main(at_agents: bool) -> ExitCode {
     if let Err(why) = suitable() {
         eprintln!(
-            "stonewave: the full-screen menu is not used here ({why}); showing the plain menu. `stonewave --plain` always shows it."
+            "stonewave: the full-screen menu is not used here ({why}); showing the plain list of coding agents. `stonewave --plain` shows the start page as text, `stonewave agents --plain` this list."
         );
         return super::menu::main(true, super::menu::Lang::De);
     }

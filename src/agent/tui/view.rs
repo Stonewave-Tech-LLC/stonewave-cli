@@ -440,7 +440,8 @@ fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
                 words::WAY_CREATE_NOTE,
             ];
             for (i, way) in WAYS.iter().enumerate() {
-                o.push(p.row(i == a.cursor, way));
+                let soon = if i == 0 { "" } else { " (kommt bald)" };
+                o.push(p.row(i == a.cursor, &format!("{way}{soon}")));
                 o.push(format!(
                     "    {}",
                     p.m.fg(pal::DIM, &clip(notes[i], p.w.saturating_sub(4)))
@@ -471,7 +472,9 @@ fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
         }
         AddStep::Name => {
             let label = a.kind.map_or("", Kind::label);
-            o.push(p.grey(&format!("{label}: Wie soll der Agent heißen?")));
+            o.push(p.grey(&format!(
+                "{label}: Wie soll der Agent heißen? Enter übernimmt den Vorschlag."
+            )));
             o.push(String::new());
             o.push(p.field("Name", &a.name, true));
             o.extend(message_lines(p, &a.message));
@@ -582,7 +585,7 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
             e.typed
         )));
     } else {
-        o.extend(p.note(&format!("Getippt: stonewave server {}", e.typed)));
+        o.extend(p.note(&format!("Als Befehl: stonewave server {}", e.typed)));
     }
     (o, "↑↓ wählen · Enter öffnen · Esc zurück")
 }

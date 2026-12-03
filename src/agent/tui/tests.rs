@@ -200,6 +200,8 @@ struct Term {
     keys: VecDeque<Key>,
     suspended: u32,
     resumed: u32,
+    /// For every resume: whether the menu waited for Enter first.
+    pauses: Vec<bool>,
     size: (usize, usize),
 }
 
@@ -224,8 +226,9 @@ impl Console for Term {
         self.suspended += 1;
     }
 
-    fn resume(&mut self) {
+    fn resume(&mut self, pause: bool) {
         self.resumed += 1;
+        self.pauses.push(pause);
     }
 }
 
@@ -641,6 +644,9 @@ fn disconnecting_signs_off_first_and_only_then_forgets_the_rest() {
 // ------------------------------------------------------------------ "Agent hinzufügen"
 
 fn add(r: &mut Rig) -> &Add {
+    // two programs are here, so the question which one is asked (with exactly one it is skipped)
+    r.app.snap.engines[1].found = true;
+    r.world.snap.as_mut().unwrap().engines[1].found = true;
     // on a main screen without agents the first entry is "Agent hinzufügen"; its first question is answered with "bring one"
     r.press(E);
     assert!(matches!(r.app.top(), Screen::Add(a) if a.step == AddStep::Way));
@@ -673,15 +679,15 @@ fn adding_offers_the_three_programs_and_says_which_are_here() {
 fn a_program_that_is_not_installed_is_said_and_nothing_goes_on() {
     let mut r = Rig::new();
     add(&mut r);
-    r.keys(&[Key::Down, E]); // Codex, not found
+    r.keys(&[Key::Down, Key::Down, E]); // Grok, not found
     let a = match r.app.top() {
         Screen::Add(a) => a.clone(),
         other => panic!("{other:?}"),
     };
     assert_eq!(a.step, AddStep::Kind);
     assert!(
-        r.screen().contains("Codex ist hier nicht installiert")
-            && r.screen().contains("npm install -g @openai/codex"),
+        r.screen().contains("Grok Build ist hier nicht installiert")
+            && r.screen().contains("Installation siehe Anleitung von xAI"),
         "{}",
         r.screen()
     );
@@ -925,9 +931,9 @@ fn a_first_connect_is_a_few_screens_and_asks_for_no_name() {
     // what Wave called the agent is read back
     assert_eq!(r.wizard().step, Step::StationAsk);
     assert!(r.screen().contains("Verbunden: ops-bot"), "{}", r.screen());
-    // the default is "Später": Enter ends it
+    // the default is "Später": Enter ends it, with one status line on the agents page instead of a screen that repeats the line
     r.press(E);
-    assert_eq!(r.wizard().step, Step::Done);
+    assert!(matches!(r.app.top(), Screen::Main { .. }));
     assert!(
         r.screen().contains("ops-bot ist verbunden"),
         "{}",
@@ -937,9 +943,9 @@ fn a_first_connect_is_a_few_screens_and_asks_for_no_name() {
         r.calls().iter().all(|c| !c.starts_with("rooms")),
         "no room was asked"
     );
-    r.press(E);
-    assert!(matches!(r.app.top(), Screen::Main { .. }));
     assert!(r.screen().contains("ops-bot"));
+    // the sign-in worked: the menu came straight back, without waiting for Enter
+    assert_eq!(r.term.pauses, vec![false]);
 }
 
 #[test]
@@ -2120,7 +2126,7 @@ fn the_server_page_lists_the_five_things_and_what_needs_root() {
     }
     // the label and the note never run together
     assert!(
-        screen.contains("Zustand der Leitung   braucht root"),
+        screen.contains("Zugang sperren …      braucht root"),
         "{screen}"
     );
     assert!(r.calls().is_empty());
@@ -2176,7 +2182,7 @@ fn something_that_is_not_the_expected_report_is_shown_as_it_is() {
 
 #[test]
 fn what_needs_root_starts_nothing_without_root_and_names_the_typed_command() {
-    for (down, typed) in [(2, "status"), (3, "setup"), (4, "revoke")] {
+    for (down, typed) in [(3, "setup"), (4, "revoke")] {
         let mut r = Rig::start(snap());
         open_area(&mut r, 1);
         for _ in 0..down {
@@ -2193,6 +2199,24 @@ fn what_needs_root_starts_nothing_without_root_and_names_the_typed_command() {
         r.press(Key::Esc);
         assert!(matches!(r.app.top(), Screen::Server { .. }));
     }
+}
+
+#[test]
+fn the_line_status_needs_no_root_and_says_what_it_could_not_read() {
+    let mut r = Rig::start(snap());
+    r.world.capture_map = vec![(
+        "status --json".into(),
+        0,
+        vec![r#"{"readable":false,"set_up":null}"#.into()],
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, E]);
+    assert_eq!(r.calls(), ["capture status --json"]);
+    let screen = r.screen();
+    for text in ["✗ Zustand", "nicht lesbar", "sudo stonewave server status"] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("braucht root"), "{screen}");
 }
 
 #[test]
@@ -2316,7 +2340,7 @@ fn the_first_question_of_adding_has_three_plain_ways() {
     let screen = r.screen();
     for text in [
         "Einen Agenten mitbringen, den ich schon habe",
-        "Einen Agenten, den Wave für uns betreibt",
+        "Einen Agenten, den Wave für mich betreibt",
         "Einen neuen Agenten in Wave erstellen",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
@@ -2358,6 +2382,7 @@ fn found_programs_come_first_and_enter_alone_gets_to_the_sign_in() {
     s.engines[0].found = false;
     s.engines[1].found = true;
     s.engines[1].version = Some("0.9".into());
+    s.engines[2].found = true; // two found: the question is asked
     let mut r = Rig::start(s);
     open_area(&mut r, 0);
     r.keys(&[E, E]); // add, bring one
@@ -2374,25 +2399,53 @@ fn found_programs_come_first_and_enter_alone_gets_to_the_sign_in() {
 }
 
 #[test]
-fn the_ordinary_way_needs_only_enter_from_the_start_page_to_the_sign_in() {
+fn the_ordinary_way_is_six_enters_from_the_start_page_to_a_connected_agent() {
     let mut r = Rig::start(snap());
-    let mut presses = 0;
-    // Agenten, Agent hinzufügen, mitbringen, the found program, the suggested name
-    for _ in 0..5 {
-        r.press(E);
-        presses += 1;
+    r.world.sign_in_makes = Some("ops-bot".into());
+    // Agenten, Agent hinzufügen, mitbringen: with exactly one program here the question which one is skipped
+    r.keys(&[E, E, E]);
+    match r.app.top() {
+        Screen::Add(a) => assert_eq!(a.step, AddStep::Name),
+        other => panic!("{other:?}"),
     }
-    assert_eq!(r.wizard().step, Step::Connect);
-    assert_eq!(presses, 5);
-    // and one more Enter starts the sign-in
-    r.press(E);
+    let screen = r.screen();
     assert!(
-        r.calls()
-            .iter()
-            .any(|c| c.starts_with("interactive agent connect")),
-        "{:?}",
-        r.calls()
+        screen.contains("Claude Code (box)") && screen.contains("Enter übernimmt den Vorschlag"),
+        "{screen}"
     );
+    // the name: Enter keeps the suggestion
+    r.press(E);
+    assert_eq!(r.wizard().step, Step::Connect);
+    assert_eq!(r.wizard().name.value(), "Claude Code (box)");
+    // the sign-in, then "Später" is the default
+    r.keys(&[E, E]);
+    assert!(matches!(r.app.top(), Screen::Main { .. }));
+    assert!(
+        r.screen().contains("ops-bot ist verbunden"),
+        "{}",
+        r.screen()
+    );
+    assert_eq!(
+        r.term.pauses,
+        vec![false],
+        "no pause after a sign-in that worked"
+    );
+}
+
+#[test]
+fn esc_from_a_skipped_program_question_goes_back_to_the_ways() {
+    let mut r = Rig::start(snap());
+    r.keys(&[E, E, E]);
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Add(a) if a.step == AddStep::Way));
+}
+
+#[test]
+fn a_sign_in_that_failed_still_waits_for_enter_so_the_message_can_be_read() {
+    let mut r = Rig::start(snap());
+    r.world.interactive_code = 1;
+    r.keys(&[E, E, E, E, E]);
+    assert_eq!(r.term.pauses, vec![true]);
 }
 
 // ------------------------------------------------------------------ the plain start page

@@ -126,6 +126,25 @@ pub fn count_note(warn: usize, bad: usize) -> Option<String> {
             "{b} {}",
             if b == 1 { "Problem" } else { "Probleme" }
         )),
-        (w, b) => Some(format!("{b} Problem(e), {w} Warnung(en)")),
+        (w, b) => Some(format!(
+            "{b} {}, {w} {}",
+            if b == 1 { "Problem" } else { "Probleme" },
+            if w == 1 { "Warnung" } else { "Warnungen" }
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_note;
+
+    #[test]
+    fn the_note_counts_in_proper_german() {
+        assert_eq!(count_note(0, 0), None);
+        assert_eq!(count_note(1, 0).as_deref(), Some("1 Warnung"));
+        assert_eq!(count_note(2, 0).as_deref(), Some("2 Warnungen"));
+        assert_eq!(count_note(0, 1).as_deref(), Some("1 Problem"));
+        assert_eq!(count_note(1, 2).as_deref(), Some("2 Probleme, 1 Warnung"));
+        assert_eq!(count_note(3, 1).as_deref(), Some("1 Problem, 3 Warnungen"));
     }
 }

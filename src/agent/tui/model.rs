@@ -431,6 +431,8 @@ pub struct Add {
     pub step: AddStep,
     pub cursor: usize,
     pub kind: Option<Kind>,
+    /// The program question was skipped because exactly one program is installed (Esc from the name goes back to the way).
+    pub skipped_kind: bool,
     pub name: Input,
     pub message: Option<(Level, String)>,
 }
@@ -441,6 +443,7 @@ impl Add {
             step: AddStep::Way,
             cursor: 0,
             kind: None,
+            skipped_kind: false,
             name: Input::default(),
             message: None,
         }
@@ -1482,7 +1485,13 @@ impl App {
                     return vec![];
                 }
                 AddStep::Name => {
-                    a.step = AddStep::Kind;
+                    if a.skipped_kind {
+                        a.step = AddStep::Way;
+                        a.cursor = 0;
+                        a.skipped_kind = false;
+                    } else {
+                        a.step = AddStep::Kind;
+                    }
                     a.message = None;
                     self.stack.push(Screen::Add(Box::new(a)));
                     return vec![];
@@ -1495,8 +1504,24 @@ impl App {
                 if key == Key::Enter {
                     match a.cursor {
                         0 => {
-                            a.step = AddStep::Kind;
-                            a.cursor = 0;
+                            // exactly one program here: no question, straight to the name
+                            let found: Vec<Kind> = kinds(&self.snap)
+                                .into_iter()
+                                .filter(|k| match k {
+                                    Kind::Engine(e) => {
+                                        self.snap.engine(*e).is_some_and(|r| r.found)
+                                    }
+                                })
+                                .collect();
+                            if let [Kind::Engine(e)] = found[..] {
+                                a.kind = Some(Kind::Engine(e));
+                                a.name = Input::with(&suggested_name(e, &self.snap.host));
+                                a.skipped_kind = true;
+                                a.step = AddStep::Name;
+                            } else {
+                                a.step = AddStep::Kind;
+                                a.cursor = 0;
+                            }
                         }
                         1 => a.step = AddStep::Hosted,
                         _ => a.step = AddStep::Create,
@@ -1751,6 +1776,17 @@ impl App {
                     if w.cursor == 1 {
                         self.advance(&mut w, &mut fx);
                     } else {
+                        // the line the person just read ("Verbunden: …") is not repeated on a screen of its own: back on the agents
+                        // page, one status line says where things stand
+                        if w.notes.is_empty() {
+                            let name = w.name.value();
+                            self.say(
+                                Level::Ok,
+                                &format!("{name} ist verbunden. Die Station richtest du jederzeit auf der Seite des Agenten ein."),
+                            );
+                            return vec![Effect::Refresh];
+                        }
+                        // something to read (a step of the sign-in did not work): the screen stays
                         w.step = Step::Done;
                         w.notes.push(
                             "Die Station (der Agent wacht auf, wenn ihn jemand in Wave erwähnt) lässt sich jederzeit auf der Seite des Agenten einrichten."
@@ -2358,7 +2394,7 @@ pub const SERVER_ENTRIES: [ServerEntry; 5] = [
         label: crate::agent::words::SRV_STATUS,
         title: "Zustand der Leitung",
         typed: "status",
-        needs_root: true,
+        needs_root: false,
         about: "Steht die Leitung zu Wave, und läuft der Zugang für Agenten?",
     },
     ServerEntry {
@@ -2385,7 +2421,7 @@ pub const TOOL_ENTRIES: usize = 1;
 /// What the menu says instead of starting something that needs root.
 pub fn needs_root_lines(typed: &str) -> Vec<String> {
     vec![
-        "Das geht nur mit root-Rechten. Das Menü startet nichts mit sudo.".into(),
+        "Das geht nur mit Root-Rechten. Das Menü startet nichts mit sudo.".into(),
         String::new(),
         "Tippe im Terminal:".into(),
         String::new(),

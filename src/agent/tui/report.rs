@@ -105,7 +105,7 @@ pub fn doctor(lines: &[String]) -> Option<Report> {
         "Dieser Server lässt sich so noch nicht einrichten: Behebe die Punkte mit ✗."
     };
     Some(Report {
-        title: "Prüfen: lässt sich dieser Server verbinden?".into(),
+        title: "Prüfen: Lässt sich dieser Server verbinden?".into(),
         rows,
         verdict: verdict.into(),
         scroll: 0,
@@ -204,7 +204,7 @@ pub fn status(lines: &[String]) -> Option<Report> {
         rows.push(row(
             Mark::Bad,
             "Zustand",
-            "nicht lesbar: dafür braucht es root",
+            "nicht lesbar: Dafür braucht es root",
         ));
         return Some(Report {
             title: "Zustand der Leitung".into(),
@@ -217,7 +217,7 @@ pub fn status(lines: &[String]) -> Option<Report> {
         rows.push(row(
             Mark::Open,
             "Eingerichtet",
-            "nein: dieser Server ist noch nicht eingerichtet",
+            "nein (noch nicht eingerichtet)",
         ));
         return Some(Report {
             title: "Zustand der Leitung".into(),
@@ -269,11 +269,16 @@ pub fn status(lines: &[String]) -> Option<Report> {
         },
         label: "Agent-SSH".into(),
         detail: format!(
-            "{} · {devices} vertraute Geräte",
+            "{} · {}",
             if ssh == "active" {
                 "läuft"
             } else {
                 "läuft nicht"
+            },
+            if devices == 1 {
+                "1 vertrautes Gerät".to_owned()
+            } else {
+                format!("{devices} vertraute Geräte")
             }
         ),
     });
@@ -340,8 +345,13 @@ mod tests {
         assert_eq!(r.rows[0].mark, Mark::Bad);
         let r = status(&l(r#"{"readable":true,"set_up":false}"#)).unwrap();
         assert_eq!(r.rows[0].mark, Mark::Open);
-        let r = status(&l(r#"{"readable":true,"set_up":true,"connected":true,"access_revoked":false,"line":{"state":"connected"},"daemon":"active","agent_ssh":{"state":"active","trusted_devices":2},"health":null}"#)).unwrap();
+        let r = status(&l(r#"{"readable":true,"set_up":true,"connected":true,"access_revoked":false,"line":{"state":"connected"},"daemon":"active","agent_ssh":{"state":"active","trusted_devices":1},"health":null}"#)).unwrap();
         assert_eq!(r.count(Mark::Ok), 5);
         assert_eq!(r.count(Mark::Open), 1);
+        assert!(
+            r.rows
+                .iter()
+                .any(|x| x.detail.ends_with("1 vertrautes Gerät"))
+        );
     }
 }

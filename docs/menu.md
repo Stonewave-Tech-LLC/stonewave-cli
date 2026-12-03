@@ -60,7 +60,7 @@ Five entries, each the menu's way to start a command that also exists typed (`st
 |---|---|---|---|
 | Prüfen | `doctor --json` | `stonewave server check` | no |
 | Gesundheit | `doctor --health --json` | `stonewave server health` | no (some checks say so with ○) |
-| Zustand der Leitung | `status --json` | `stonewave server status` | yes |
+| Zustand der Leitung | `status --json` | `stonewave server status` | no (without root it says it cannot read the state and names the sudo command) |
 | Einrichten … | `setup --dry-run`, then (after "Ja") `setup` | `stonewave server setup` | yes |
 | Zugang sperren … | `revoke --dry-run`, then (after two "Ja") `revoke` | `stonewave server revoke` | yes |
 
@@ -87,15 +87,15 @@ it and brings you back), pause / resume, stopping or starting the service, setti
 The first entry under the agents. Arrow keys and Enter, German screens, Esc goes back one step. It starts with one question and three plain ways:
 
 - **Einen Agenten mitbringen, den ich schon habe**: the flow below. It works today.
-- **Einen Agenten, den Wave für uns betreibt** (for example a Gemini agent): one sentence, "Kommt bald: Wave bereitet das gerade vor.", and Esc.
+- **Einen Agenten, den Wave für mich betreibt** (for example a Gemini agent): one sentence, "Kommt bald: Wave bereitet das gerade vor. Bis dahin richtet Stonewave gehostete Agenten für dich ein.", and Esc.
 - **Einen neuen Agenten in Wave erstellen**: one sentence, "Kommt bald: Das Anlegen in Wave wird gerade gebaut.", and Esc.
 
 Bringing one:
 
-1. **Kind**: Claude Code, Codex, Grok Build; the programs found on this computer come first. A program that is not installed here says so and how to install it; nothing goes on.
+1. **Kind**: Claude Code, Codex, Grok Build; the programs found on this computer come first. With exactly one program found the question is skipped. A program that is not installed here says so and how to install it; nothing goes on.
 2. **Name**: a suggestion made of the program and this computer ("Claude Code (box)"), changeable, 1 to 30 characters (Wave keeps 30). The name is
    only **a suggestion for Wave's page** (`stonewave agent connect --name`); the person confirms the agent there. It
-   is never a right, and the menu reads back what the agent is really called.
+   is never a right, and the menu reads back what the agent is really called. Typing it is optional: Enter keeps the suggestion.
 3. **Sign in**: the wizard's sign-in step (see below), with the program and the name chosen. Enter starts `stonewave agent connect --engine <program>
    --name <name> --no-station --lang de`.
 
@@ -117,7 +117,7 @@ The first entry, "Neuen Agenten anmelden", is the default. A first connect is a 
    page shows the same words), and while it waits it says what for and how long: "Warte auf deine Bestätigung im Browser · 0:42 vergangen · der Code gilt
    noch 9:18", then "Wave richtet den Agenten ein · 0:35 von höchstens 10:00". After 90 seconds of "not ready" it says plainly "Wave wartet auf einen
    Admin, der den Plan anwendet" and, at the end of the ten minutes, what to do (tell an admin; the confirmation stays valid; run it again afterwards).
-3. **Station?**: "Später" is the default, and ends the wizard: the agent is connected (**Fertig**). "Ja, jetzt mit den üblichen Einstellungen" goes on:
+3. **Station?**: "Später" is the default, and ends the wizard: the agent is connected (**Fertig**). After a sign-in that worked the menu comes straight back (no "press Enter" pause; after a failure the pause stays so the message can be read), and "Später" ends with one status line on the agents page instead of a screen of its own. "Ja, jetzt mit den üblichen Einstellungen" goes on:
    - **Defaults** (one screen): Wave's address (the one the sign-in made), the rooms (**all** the agent may read, it is only woken where a person
      mentions it; `r` changes the choice), the folder (`~/wave-agents/<name>`, `o`), the limits (20 minutes and 40 turns, 2 USD estimate, 10 per hour,
      50 per day, one session per room, only people of the company, no command tools; shown, not changed here), `w` changes the address. Enter sets it

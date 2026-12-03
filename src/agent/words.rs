@@ -4,7 +4,7 @@
 pub const MAIN_HEADING: &str = "Agenten auf diesem Computer";
 pub const NO_AGENT: &str = "Noch kein Agent verbunden.";
 pub const ADD_AGENT: &str = "Agent hinzufügen …";
-pub const CONNECT_AGENT: &str = "Agent verbinden …";
+pub const CONNECT_AGENT: &str = "Agent verbinden (für Server, fortgeschritten) …";
 pub const STATUS: &str = "Status";
 pub const QUIT: &str = "Beenden";
 
@@ -57,10 +57,11 @@ pub const NEEDS_ROOT: &str = "braucht root";
 // "Agent hinzufügen"
 pub const WAY_QUESTION: &str = "Welchen Agenten möchtest du hinzufügen?";
 pub const WAY_BRING: &str = "Einen Agenten mitbringen, den ich schon habe";
-pub const WAY_HOSTED: &str = "Einen Agenten, den Wave für uns betreibt";
+pub const WAY_HOSTED: &str = "Einen Agenten, den Wave für mich betreibt";
 pub const WAY_CREATE: &str = "Einen neuen Agenten in Wave erstellen";
-pub const WAY_BRING_NOTE: &str = "Claude Code, Codex oder Grok Build auf diesem Computer.";
-pub const WAY_HOSTED_NOTE: &str = "zum Beispiel ein Gemini-Agent";
-pub const WAY_CREATE_NOTE: &str = "zum Beispiel ein neuer Agent für dein Team";
-pub const HOSTED_SOON: &str = "Kommt bald: Wave bereitet das gerade vor.";
+pub const WAY_BRING_NOTE: &str =
+    "Zum Beispiel Claude Code, Codex oder Grok Build auf diesem Computer.";
+pub const WAY_HOSTED_NOTE: &str = "Zum Beispiel ein Gemini-Agent.";
+pub const WAY_CREATE_NOTE: &str = "Zum Beispiel eine Assistentin, die nur in Wave lebt.";
+pub const HOSTED_SOON: &str = "Kommt bald: Wave bereitet das gerade vor. Bis dahin richtet Stonewave gehostete Agenten für dich ein.";
 pub const CREATE_SOON: &str = "Kommt bald: Das Anlegen in Wave wird gerade gebaut.";
