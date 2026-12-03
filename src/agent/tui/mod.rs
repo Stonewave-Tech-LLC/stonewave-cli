@@ -662,7 +662,7 @@ pub fn main() -> ExitCode {
         eprintln!(
             "stonewave: the full-screen menu is not used here ({why}); showing the plain menu. `stonewave --plain` always shows it."
         );
-        return super::menu::main(true);
+        return super::menu::main(true, super::menu::Lang::De);
     }
     let dirs = match Dirs::system() {
         Ok(d) => d,
@@ -689,7 +689,7 @@ pub fn main() -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!("stonewave: cannot take over the terminal: {}", e.kind());
-            return super::menu::main(true);
+            return super::menu::main(true, super::menu::Lang::De);
         }
     };
     // a panic gives the terminal back BEFORE its message is printed, so the message can be read

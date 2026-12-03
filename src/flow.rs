@@ -903,7 +903,6 @@ fn connected(term: &mut Term, host: &Host) -> Result<()> {
             m.fg(pal::GREY, "works offline")
         ),
     ));
-    term.line(&kv(m, DETAIL, "Log", w, &m.fg(pal::CYAN, "stonewave log")));
     term.blank();
     term.line(&dim_note(
         m,

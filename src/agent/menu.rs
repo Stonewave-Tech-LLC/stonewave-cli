@@ -76,25 +76,74 @@ pub fn agents(dirs: &Dirs) -> Vec<AgentRow> {
         .collect()
 }
 
-/// The screen as text: pure, so a test can read it.
+/// The language of the plain screen: German like the full-screen menu unless `--lang en` says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Lang {
+    #[default]
+    De,
+    En,
+}
+
+impl Lang {
+    pub fn parse(s: &str) -> Option<Lang> {
+        match s {
+            "de" => Some(Lang::De),
+            "en" => Some(Lang::En),
+            _ => None,
+        }
+    }
+
+    /// The value `agent connect --lang` takes.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::De => "de",
+            Lang::En => "en",
+        }
+    }
+
+    fn pick(self, de: &'static str, en: &'static str) -> &'static str {
+        match self {
+            Lang::De => de,
+            Lang::En => en,
+        }
+    }
+}
+
+/// The screen as text: pure, so a test can read it. German words come from [`super::words`], the same the full-screen menu shows.
 pub fn render(
     rows: &[EngineRow],
     found_only: &[(String, bool)],
     agents: &[AgentRow],
     is_root: bool,
+    lang: Lang,
 ) -> String {
-    let mut o = String::from("Stonewave · coding agents on this computer\n\n");
+    use super::words as w;
+    let mut o = match lang {
+        Lang::De => format!("Stonewave · {}\n\n", w::MAIN_HEADING),
+        Lang::En => String::from("Stonewave · coding agents on this computer\n\n"),
+    };
     if is_root {
-        o.push_str("  You are running as root. Agents are connected as your normal user: close this and run `stonewave agents` without sudo.\n");
-        o.push_str(
-            "  To connect this SERVER to Wave (module Systems), run: sudo stonewave connect\n",
-        );
+        match lang {
+            Lang::De => {
+                o.push_str(&format!("  {}\n", w::ROOT_HEADING));
+                o.push_str(&format!("  {}\n", w::ROOT_AGENTS));
+                o.push_str(&format!("  {}\n", w::ROOT_SERVER));
+            }
+            Lang::En => {
+                o.push_str("  You are running as root. Agents are connected as your normal user: close this and run `stonewave agents` without sudo.\n");
+                o.push_str(
+                    "  To connect this SERVER to Wave (module Systems), run: sudo stonewave connect\n",
+                );
+            }
+        }
         return o;
     }
+    let found = lang.pick(w::FOUND, "found");
+    let not_found = lang.pick(w::NOT_FOUND, "not found on this computer");
     for (i, r) in rows.iter().enumerate() {
         match &r.program {
             Some(_) => o.push_str(&format!(
-                "  {}  {:<12} found{}\n",
+                "  {}  {:<12} {found}{}\n",
                 i + 1,
                 r.engine.label(),
                 r.version
@@ -102,50 +151,79 @@ pub fn render(
                     .map_or(String::new(), |v| format!(" ({v})"))
             )),
             None => o.push_str(&format!(
-                "  {}  {:<12} not found on this computer\n",
+                "  {}  {:<12} {not_found}\n",
                 i + 1,
                 r.engine.label()
             )),
         }
     }
-    for (name, found) in found_only {
+    for (name, is_found) in found_only {
         o.push_str(&format!(
             "     {:<12} {}\n",
             name,
-            if *found {
-                "found; connecting it comes next"
+            if *is_found {
+                lang.pick(
+                    "gefunden; die Anbindung kommt noch",
+                    "found; connecting it comes next",
+                )
             } else {
-                "not found"
+                not_found
             }
         ));
     }
     o.push('\n');
     if agents.is_empty() {
-        o.push_str("  Nothing is connected to Wave yet. Pick a number to connect that program.\n");
+        match lang {
+            Lang::De => o.push_str(&format!(
+                "  {} Wähle eine Nummer, um dieses Programm zu verbinden.\n",
+                w::NO_AGENT
+            )),
+            Lang::En => o.push_str(
+                "  Nothing is connected to Wave yet. Pick a number to connect that program.\n",
+            ),
+        }
     } else {
-        o.push_str("  Connected to Wave:\n");
+        o.push_str(lang.pick("  Mit Wave verbunden:\n", "  Connected to Wave:\n"));
         for a in agents {
-            let station = if a.paused {
-                "station paused"
-            } else if a.station_started {
-                "station has run"
-            } else {
-                "station not started"
+            let station = match (lang, a.paused, a.station_started) {
+                (Lang::De, true, _) => format!("Station: {}", w::STATION_PAUSED),
+                (Lang::De, false, true) => "Station: ist schon gelaufen".to_owned(),
+                (Lang::De, false, false) => "Station: noch nicht gestartet".to_owned(),
+                (Lang::En, true, _) => "station paused".to_owned(),
+                (Lang::En, false, true) => "station has run".to_owned(),
+                (Lang::En, false, false) => "station not started".to_owned(),
+            };
+            let key_missing = match lang {
+                Lang::De => w::KEY_FILE_MISSING,
+                Lang::En => "KEY FILE MISSING",
             };
             o.push_str(&format!(
                 "    {}  ({}){}  · {station}\n",
                 a.name,
                 a.engine,
                 if a.key_ok {
-                    ""
+                    String::new()
                 } else {
-                    "  · KEY FILE MISSING"
+                    format!("  · {key_missing}")
                 }
             ));
         }
     }
-    o.push_str("\n  [number] connect that program     [c] check the line to Wave     [d] show what a wake would run\n");
-    o.push_str("  [s] start the station here (it keeps running; Ctrl-C stops it)     [q] quit\n");
+    match lang {
+        Lang::De => {
+            o.push_str("\n  [Nummer] ein Programm verbinden     [c] die Verbindung zu Wave prüfen     [d] zeigen, was ein Weckruf starten würde\n");
+            o.push_str(&format!(
+                "  [s] die Station hier starten (sie läuft weiter; Strg-C beendet sie)     [q] {}\n",
+                w::QUIT
+            ));
+        }
+        Lang::En => {
+            o.push_str("\n  [number] connect that program     [c] check the line to Wave     [d] show what a wake would run\n");
+            o.push_str(
+                "  [s] start the station here (it keeps running; Ctrl-C stops it)     [q] quit\n",
+            );
+        }
+    }
     o
 }
 
@@ -167,11 +245,13 @@ impl Actions for Real {
 
 /// One conversation: shows the screen, reads a line, starts what was chosen, shows the screen again. Ends on `q`, on the end of the input, or
 /// after one screen when the input is not a terminal.
+#[allow(clippy::too_many_arguments)]
 pub fn converse(
     exec: &dyn Exec,
     dirs: &Dirs,
     is_root: bool,
     interactive: bool,
+    lang: Lang,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     act: &mut dyn Actions,
@@ -183,7 +263,7 @@ pub fn converse(
             .map(|(n, p)| ((*n).to_owned(), exec.which(p).is_some()))
             .collect();
         let ags = agents(dirs);
-        write!(out, "{}", render(&rows, &found_only, &ags, is_root))?;
+        write!(out, "{}", render(&rows, &found_only, &ags, is_root, lang))?;
         if !interactive || is_root {
             return Ok(());
         }
@@ -207,9 +287,12 @@ pub fn converse(
                         out,
                         "\n  {}",
                         if ags.is_empty() {
-                            "Connect a program first."
+                            lang.pick("Verbinde zuerst ein Programm.", "Connect a program first.")
                         } else {
-                            "Several agents are connected here: use `stonewave agent station run --agent <name>`."
+                            lang.pick(
+                                "Mehrere Agenten sind hier verbunden: nimm `stonewave agent station run --agent <name>`.",
+                                "Several agents are connected here: use `stonewave agent station run --agent <name>`.",
+                            )
                         }
                     )?;
                     Ok(None)
@@ -237,10 +320,16 @@ pub fn converse(
             }
             "s" => {
                 if let Some(a) = need_agent(out)? {
-                    writeln!(
-                        out,
-                        "\n  Starting the station for {a}. Ctrl-C stops it; to keep it running, use a service (see docs/station.md).\n"
-                    )?;
+                    match lang {
+                        Lang::De => writeln!(
+                            out,
+                            "\n  Die Station für {a} startet. Strg-C beendet sie; damit sie weiterläuft, richte einen Dienst ein (siehe docs/station.md).\n"
+                        )?,
+                        Lang::En => writeln!(
+                            out,
+                            "\n  Starting the station for {a}. Ctrl-C stops it; to keep it running, use a service (see docs/station.md).\n"
+                        )?,
+                    }
                     act.run(&["station".into(), "run".into(), "--agent".into(), a]);
                 }
             }
@@ -250,18 +339,39 @@ pub fn converse(
                 .and_then(|i| rows.get(i.wrapping_sub(1)))
             {
                 Some(r) if r.program.is_some() => {
-                    act.run(&["connect".into(), "--engine".into(), r.engine.name().into()]);
+                    act.run(&[
+                        "connect".into(),
+                        "--engine".into(),
+                        r.engine.name().into(),
+                        "--lang".into(),
+                        lang.code().into(),
+                    ]);
                 }
-                Some(r) => writeln!(
-                    out,
-                    "\n  {} is not installed here. Install it first, then come back.",
-                    r.engine.label()
-                )?,
-                None => writeln!(
-                    out,
-                    "\n  I did not understand `{}`. Type a number, c, d, s or q.",
-                    scrub(n).chars().take(20).collect::<String>()
-                )?,
+                Some(r) => match lang {
+                    Lang::De => writeln!(
+                        out,
+                        "\n  {} ist hier nicht installiert. Installiere es zuerst und komm dann zurück.",
+                        r.engine.label()
+                    )?,
+                    Lang::En => writeln!(
+                        out,
+                        "\n  {} is not installed here. Install it first, then come back.",
+                        r.engine.label()
+                    )?,
+                },
+                None => {
+                    let said = scrub(n).chars().take(20).collect::<String>();
+                    match lang {
+                        Lang::De => writeln!(
+                            out,
+                            "\n  Ich habe `{said}` nicht verstanden. Gib eine Nummer, c, d, s oder q ein."
+                        )?,
+                        Lang::En => writeln!(
+                            out,
+                            "\n  I did not understand `{said}`. Type a number, c, d, s or q."
+                        )?,
+                    }
+                }
             },
         }
         writeln!(out)?;
@@ -269,7 +379,7 @@ pub fn converse(
 }
 
 /// `stonewave` with no words on a terminal, or `stonewave agents`.
-pub fn main(interactive: bool) -> ExitCode {
+pub fn main(interactive: bool, lang: Lang) -> ExitCode {
     let dirs = match Dirs::system() {
         Ok(d) => d,
         Err(e) => {
@@ -285,6 +395,7 @@ pub fn main(interactive: bool) -> ExitCode {
         &dirs,
         super::running_as_root(),
         interactive,
+        lang,
         &mut input,
         &mut out,
         &mut Real,
@@ -317,7 +428,8 @@ mod tests {
         Dirs::under(&d)
     }
 
-    fn say(
+    fn say_in(
+        lang: Lang,
         input: &str,
         exec: &Fake,
         d: &Dirs,
@@ -327,8 +439,29 @@ mod tests {
         let mut inp = std::io::Cursor::new(input.as_bytes().to_vec());
         let mut out = Vec::new();
         let mut rec = Rec(vec![]);
-        converse(exec, d, root, interactive, &mut inp, &mut out, &mut rec).unwrap();
+        converse(
+            exec,
+            d,
+            root,
+            interactive,
+            lang,
+            &mut inp,
+            &mut out,
+            &mut rec,
+        )
+        .unwrap();
         (String::from_utf8(out).unwrap(), rec.0)
+    }
+
+    /// The English screen (`--lang en`).
+    fn say(
+        input: &str,
+        exec: &Fake,
+        d: &Dirs,
+        root: bool,
+        interactive: bool,
+    ) -> (String, Vec<Vec<String>>) {
+        say_in(Lang::En, input, exec, d, root, interactive)
     }
 
     fn fake() -> Fake {
@@ -367,7 +500,9 @@ mod tests {
             vec![vec![
                 "connect".to_owned(),
                 "--engine".into(),
-                "claude-code".into()
+                "claude-code".into(),
+                "--lang".into(),
+                "en".into()
             ]]
         );
         assert!(screen.contains("Codex is not installed here"), "{screen}");
@@ -410,6 +545,47 @@ mod tests {
     fn the_end_of_the_input_ends_the_menu() {
         let d = dirs("eof");
         let (_, acts) = say("", &fake(), &d, false, true);
+        assert!(acts.is_empty());
+    }
+
+    #[test]
+    fn the_plain_screen_is_german_unless_english_is_asked_for() {
+        let d = dirs("german");
+        let (de, _) = say_in(Lang::De, "", &fake(), &d, false, false);
+        assert!(de.contains("Agenten auf diesem Computer"), "{de}");
+        assert!(de.contains("gefunden (2.1.321 (Claude Code))"), "{de}");
+        assert!(de.contains("nicht gefunden"), "{de}");
+        assert!(de.contains("Noch kein Agent verbunden."), "{de}");
+        assert!(de.contains("Beenden"), "{de}");
+        for english in ["coding agents", "not found on this", "Nothing is connected"] {
+            assert!(!de.contains(english), "{english} in {de}");
+        }
+        let (en, _) = say_in(Lang::En, "", &fake(), &d, false, false);
+        assert!(en.contains("coding agents on this computer"), "{en}");
+        assert!(!en.contains("Agenten auf diesem Computer"), "{en}");
+    }
+
+    #[test]
+    fn the_german_conversation_answers_in_german_and_connects_in_german() {
+        let d = dirs("german-talk");
+        let (screen, acts) = say_in(Lang::De, "1\n2\nx\nq\n", &fake(), &d, false, true);
+        assert_eq!(acts[0].last().map(String::as_str), Some("de"));
+        assert!(
+            screen.contains("Codex ist hier nicht installiert"),
+            "{screen}"
+        );
+        assert!(screen.contains("Ich habe `x` nicht verstanden"), "{screen}");
+    }
+
+    #[test]
+    fn as_root_the_german_screen_uses_the_full_screen_words() {
+        let d = dirs("german-root");
+        let (screen, acts) = say_in(Lang::De, "1\n", &fake(), &d, true, true);
+        assert!(
+            screen.contains(crate::agent::words::ROOT_HEADING),
+            "{screen}"
+        );
+        assert!(screen.contains("sudo stonewave connect"));
         assert!(acts.is_empty());
     }
 }

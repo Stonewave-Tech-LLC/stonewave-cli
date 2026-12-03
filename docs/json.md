@@ -1,0 +1,51 @@
+# `--json`: the rule for machine-readable output
+
+Agents and scripts read `--json`. People read the screens. So `--json` is a contract: a reader written today must still work after the next
+release. This page is the rule for **every new** `--json` output, and says honestly which of today's outputs already follow it.
+
+## The rule
+
+1. **One object.** Exactly one JSON object on stdout, on one line, then a newline. Never an array at the top, never several objects, never text
+   around it. Everything else (progress, warnings, errors) goes to stderr or is a field in the object.
+2. **No colours, no cursor codes.** Nothing in the output depends on whether stdout is a terminal. `NO_COLOR`, `TERM` and the terminal width do
+   not change it.
+3. **No secrets.** No key, token, password or device code. A key may only be described (that it exists, when it expires),
+   never shown. Text taken from the machine or the network is cleaned and cut before it goes in.
+4. **A `schema` field.** `"schema": "stonewave.<area>/<n>"`, for example `stonewave.health/1`. `<area>` is the area of the tool (`health`, `status`,
+   `agent`, ...), `<n>` a whole number starting at 1.
+5. **An exit code that means something.** `0` when the command did its job and the report could be made. Say in the command's help what `1` means
+   (a finding to act on, as `doctor --health` does for `high` and `critical`; or that the command itself failed). `2` is a wrong command line. A
+   command never exits `0` after printing something that is not the object described here.
+6. **Breaking changes get a new number.** Adding a field is not breaking: readers must ignore fields they do not know. Removing or renaming a field,
+   changing a type or a meaning, or changing what an exit code says is breaking: the schema becomes `stonewave.<area>/2`. While a reader may still
+   depend on `/1`, `/1` stays available (for example behind its own flag), and the change is written in the release notes.
+7. **What could not be read is said, never guessed.** A field that could not be collected says so (`null`, a `"readable": false`, or a list of what
+   was not collected with the reason), instead of looking like "fine".
+8. **A test per output** that runs the real binary, parses stdout as one JSON object, checks the schema and the field names, checks that the output has
+   no escape codes, and checks the exit code.
+
+## The pattern: `stonewave.health/1`
+
+`stonewave doctor --health --json` (`src/health_checks.rs`) is the model for new outputs:
+
+- one object with `schema`, `stonewave` (the program's version), `host`, `ts` (seconds since the epoch) and a `summary` an agent can read first
+  (`highest`, counts per severity, how many checks were not fully collected);
+- the details as a list of `checks`, each with its own findings and a list `not_collected` (what, why, what would be needed);
+- an exit code that means something: `1` when a finding is `high` or `critical`, otherwise `0`; gaps do not change it, they are in the report.
+
+## Where today's outputs stand
+
+| Output | `schema` | One object, no colours, no secrets | Exit code | Follows the rule? |
+|---|---|---|---|---|
+| `doctor --health --json` | `stonewave.health/1` | yes | `1` for `high`/`critical`, else `0` | yes, this is the pattern |
+| `status --json` | no | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed | partly: **no `schema` field yet** |
+| `doctor --json` | no | yes | `0` when no check failed, `1` otherwise | partly: **no `schema` field yet** |
+| `agent status --json` | no | yes | always `0`; "not connected" is `"connected": false` with a `reason` | partly: **no `schema` field yet** |
+
+None of these three outputs is changed by the page you are reading: adding a `schema` field to them comes with its own change and its own review,
+because readers exist. Until then they stay as they are, and are described only in the README.
+
+## For a new `--json`
+
+Start from the rule above and from `stonewave.health/1`. A new area is also shown as plain text with `--plain` (the same areas, nothing asked), so a
+person and an agent see the same facts. Name the area in the schema after what the output is about, not after the command that happens to print it.

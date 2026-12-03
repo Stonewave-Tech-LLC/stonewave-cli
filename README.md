@@ -32,7 +32,7 @@ rights an admin gave, every action logged with the person it was done for.
 
 ```bash
 stonewave doctor          # checks, shown on screen
-stonewave doctor --json   # one JSON object, for agents and scripts
+stonewave doctor --json   # one JSON object, for agents and scripts (the rule for every --json output: docs/json.md)
 ```
 
 Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.conf`, runs `uname -m`, `sshd -V`,
@@ -203,7 +203,7 @@ stonewave agent station run --agent <name>             # wake the agent when a p
 The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`): it lists the agents on this computer and walks
 through connecting one and setting up its station in a few steps, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
-`--plain`, with `TERM=dumb` or on a terminal smaller than 50x16, the plain menu is used, in which a script cannot trip over a question.
+`--plain`, with `TERM=dumb` or on a terminal smaller than 50x16, the plain menu is used, in which a script cannot trip over a question. It speaks German like the menu; `stonewave --plain --lang en` gives English.
 How it works, step by step: [docs/menu.md](docs/menu.md). **Agent hinzufügen** (kind, name, sign in) cannot create the agent in Wave yet: create it in the Wave app and press "Gerät verbinden" there first. Hosted agents are not available from the CLI yet.
 
 The **station** keeps one long session per room for the agent and continues it on every wake, instead of starting a fresh run for each mention. A wake
