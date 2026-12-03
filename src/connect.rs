@@ -344,9 +344,15 @@ impl Started {
 }
 
 /// The token never shows up in `Debug` or `Display`.
+#[derive(Clone)]
 pub struct Token(String);
 
 impl Token {
+    /// A token from text that came out of the keychain (shape checked like an answer of the account).
+    pub(crate) fn parse(s: &str) -> Option<Token> {
+        token_shaped(s).then(|| Token(s.to_owned()))
+    }
+
     pub(crate) fn secret(&self) -> &str {
         &self.0
     }
@@ -368,8 +374,19 @@ pub struct Approved {
     pub token: Token,
     pub company: String,
     pub company_name: String,
+    /// Only for a sign-in with `purpose: "cli"`: what the account sent beside the token (all optional).
+    pub cli: Option<Box<CliGrant>>,
     /// Only for a sign-in with `purpose: "agent"`.
     pub agent: Option<Box<AgentGrant>>,
+}
+
+/// What the account sends with a `purpose: "cli"` token. Every field is optional: the CLI asks Wave who it is and does not trust these.
+#[derive(Debug, Clone)]
+pub struct CliGrant {
+    /// For the renewal (`POST /v1/auth/refresh`), when the account hands one out.
+    pub refresh_token: Option<Token>,
+    pub expires_in: Option<u64>,
+    pub wave_url: Option<String>,
 }
 
 /// What the account confirmed for an agent sign-in (all text is shaped or tamed).
@@ -389,6 +406,8 @@ pub struct AgentGrant {
 pub enum Purpose {
     Server,
     Agent,
+    /// `stonewave login`: a read-only token for the CLI (`purpose: "cli"`).
+    Cli,
 }
 
 /// A slug as Wave makes them for agents: `^[a-z0-9][a-z0-9-]{1,39}$`.
@@ -473,6 +492,15 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str, ConnectError> {
         .ok_or_else(|| ConnectError::Protocol(format!("field {k} missing")))
 }
 
+/// The longest token the CLI keeps: the Windows Credential Manager takes about 1280 characters per entry.
+pub(crate) const MAX_CLI_TOKEN: usize = 1280;
+
+pub(crate) fn token_shaped(s: &str) -> bool {
+    (20..=MAX_CLI_TOKEN).contains(&s.len())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 fn shaped(
     s: &str,
     ok: impl Fn(char) -> bool,
@@ -515,6 +543,16 @@ pub fn start(
     start_with(http, acct, host, os, None)
 }
 
+/// `stonewave login`: a sign-in whose token is for the CLI's read access (`purpose: "cli"`, no `want`).
+pub fn start_cli(
+    http: &dyn Http,
+    acct: &Account,
+    host: &str,
+    os: &str,
+) -> Result<Started, ConnectError> {
+    start_as(http, acct, host, os, None, true)
+}
+
 /// [`start`], or with `want` a sign-in for an agent (`purpose` and `want` are sent only then).
 pub fn start_with(
     http: &dyn Http,
@@ -522,6 +560,17 @@ pub fn start_with(
     host: &str,
     os: &str,
     want: Option<&Want>,
+) -> Result<Started, ConnectError> {
+    start_as(http, acct, host, os, want, false)
+}
+
+fn start_as(
+    http: &dyn Http,
+    acct: &Account,
+    host: &str,
+    os: &str,
+    want: Option<&Want>,
+    cli: bool,
 ) -> Result<Started, ConnectError> {
     let mut body =
         json!({ "client_id": CLIENT_ID, "host": host, "os": os, "version": crate::VERSION });
@@ -535,6 +584,9 @@ pub fn start_with(
         }
         body["purpose"] = json!("agent");
         body["want"] = x;
+    }
+    if cli {
+        body["purpose"] = json!("cli");
     }
     let body = body.to_string();
     let r = http.send("POST", &acct.url("/v1/device/code"), None, Some(&body))?;
@@ -618,29 +670,68 @@ pub fn poll_once_as(
     }
     let v = json(&r)?;
     if r.status == 200 {
+        let token = Token(shaped(
+            str_field(&v, "access_token")?,
+            |c| c.is_ascii_alphanumeric() || "-_.".contains(c),
+            20,
+            // a CLI token must fit one entry of the Windows Credential Manager (about 1280 characters)
+            if purpose == Purpose::Cli {
+                MAX_CLI_TOKEN
+            } else {
+                2048
+            },
+            "token",
+        )?);
+        // a CLI sign-in does not need the company fields (Wave tells who it is); when they come they are checked the same way
+        let (company, company_name) = if purpose == Purpose::Cli {
+            (
+                v.get("company")
+                    .and_then(Value::as_str)
+                    .filter(|c| is_agent_slug(c))
+                    .unwrap_or("")
+                    .to_owned(),
+                tame(
+                    v.get("company_name").and_then(Value::as_str).unwrap_or(""),
+                    120,
+                ),
+            )
+        } else {
+            (
+                shaped(
+                    str_field(&v, "company")?,
+                    |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-',
+                    2,
+                    40,
+                    "company",
+                )?,
+                tame(
+                    v.get("company_name").and_then(Value::as_str).unwrap_or(""),
+                    120,
+                ),
+            )
+        };
         return Ok(Poll::Approved(Approved {
-            token: Token(shaped(
-                str_field(&v, "access_token")?,
-                |c| c.is_ascii_alphanumeric() || "-_.".contains(c),
-                20,
-                2048,
-                "token",
-            )?),
-            company: shaped(
-                str_field(&v, "company")?,
-                |c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-',
-                2,
-                40,
-                "company",
-            )?,
-            company_name: tame(
-                v.get("company_name").and_then(Value::as_str).unwrap_or(""),
-                120,
-            ),
+            token,
+            company,
+            company_name,
             agent: match purpose {
-                Purpose::Server => None,
+                Purpose::Server | Purpose::Cli => None,
                 Purpose::Agent => Some(Box::new(agent_grant(&v)?)),
             },
+            cli: (purpose == Purpose::Cli).then(|| {
+                Box::new(CliGrant {
+                    refresh_token: v
+                        .get("refresh_token")
+                        .and_then(Value::as_str)
+                        .and_then(Token::parse),
+                    expires_in: v.get("expires_in").and_then(Value::as_u64),
+                    wave_url: v
+                        .get("wave_url")
+                        .and_then(Value::as_str)
+                        .filter(|u| u.len() <= 200)
+                        .map(str::to_owned),
+                })
+            }),
         }));
     }
     match error_code(&v).as_str() {
@@ -1363,6 +1454,69 @@ mod tests {
         start_with(&f, &acct(), "mac", "macOS", Some(&want)).unwrap();
         let v: Value = serde_json::from_str(f.seen.borrow()[1].3.as_ref().unwrap()).unwrap();
         assert_eq!(v["want"], json!({"engine": "codex"}));
+    }
+
+    #[test]
+    fn the_cli_sign_in_asks_for_a_cli_token_and_reads_the_answer_leniently() {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        let f = Fake::new(&clock, vec![ok(STARTED), ok(STARTED)]);
+        start_cli(&f, &acct(), "mac", "macOS").unwrap();
+        let v: Value = serde_json::from_str(f.seen.borrow()[0].3.as_ref().unwrap()).unwrap();
+        assert_eq!(v["purpose"], "cli");
+        assert!(v.get("want").is_none());
+        // the other sign-ins are unchanged: no purpose for a server
+        start(&f, &acct(), "mac", "macOS").unwrap();
+        let v: Value = serde_json::from_str(f.seen.borrow()[1].3.as_ref().unwrap()).unwrap();
+        assert!(v.get("purpose").is_none());
+
+        let poll = |body: &str| {
+            let clock = Rc::new(Cell::new(Duration::ZERO));
+            poll_once_as(
+                &Fake::new(&clock, vec![ok(body)]),
+                &acct(),
+                "dc",
+                Purpose::Cli,
+            )
+        };
+        // only the token is needed; the rest is optional and never trusted
+        let Poll::Approved(a) = poll(r#"{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc","token_type":"Bearer"}"#).unwrap() else {
+            panic!("approved")
+        };
+        assert!(a.agent.is_none() && a.company.is_empty());
+        let g = a.cli.expect("the grant");
+        assert!(g.refresh_token.is_none() && g.expires_in.is_none() && g.wave_url.is_none());
+        let Poll::Approved(a) = poll(r#"{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc","refresh_token":"rrrrrrrrrrrrrrrrrrrrrrrr","expires_in":900,"wave_url":"https://wave.test","company":"acme","company_name":"Acme GmbH"}"#).unwrap() else {
+            panic!("approved")
+        };
+        assert_eq!(a.company, "acme");
+        let g = a.cli.unwrap();
+        assert_eq!(
+            g.refresh_token.unwrap().secret(),
+            "rrrrrrrrrrrrrrrrrrrrrrrr"
+        );
+        assert_eq!(
+            (g.expires_in, g.wave_url.as_deref()),
+            (Some(900), Some("https://wave.test"))
+        );
+        // a token that would not fit the Windows Credential Manager is refused, as is a token with odd characters
+        let long = format!(r#"{{"access_token":"{}"}}"#, "a".repeat(MAX_CLI_TOKEN + 1));
+        assert!(matches!(poll(&long), Err(ConnectError::Protocol(_))));
+        assert!(poll(r#"{"access_token":"aaaaaaaaaaaaaaaa bbbbbbbbbbbbbbb"}"#).is_err());
+        // the server sign-in still wants its company
+        assert!(
+            poll_server(r#"{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc"}"#)
+                .is_err()
+        );
+    }
+
+    fn poll_server(body: &str) -> Result<Poll, ConnectError> {
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        poll_once_as(
+            &Fake::new(&clock, vec![ok(body)]),
+            &acct(),
+            "dc",
+            Purpose::Server,
+        )
     }
 
     const AGENT_TOKEN: &str = r#"{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc","token_type":"Bearer","expires_in":900,"scope":"agent:connect","company":"acme","company_name":"Acme GmbH","team":"ops","team_name":"Ops","agent":"agent-demo","agent_name":"Grok (Mac)","engine":"grok","wave_url":"https://wave.test"}"#;

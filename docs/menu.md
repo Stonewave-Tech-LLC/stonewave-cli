@@ -36,18 +36,24 @@ the restrictions of the wake command are all in `station run`, and the preview i
 
 ## The start page
 
-The banner, one line for the state ("nicht angemeldet" until the sign-in of the next step exists), and six areas, each with a short summary on the right
-that the menu reads again every few seconds. The summaries are cheap: files of this user only, no network, no root. Where a summary would need a
-sign-in it says "nicht angemeldet".
+The banner, one line for the sign-in (`angemeldet · <Firma>`, or `nicht angemeldet`, with `· kein Schlüsselbund` where this computer has none and `· Anmeldung abgelaufen`
+when it ran out), and six areas, each with a short summary on the right that the menu reads again every few seconds. The summaries are cheap: files of
+this user and the plain facts of the sign-in in the keychain (never the token itself), no network, no root. Where a summary would need a sign-in it
+says "nicht angemeldet".
 
 | Area | Summary (example) | What the page does |
 |---|---|---|
 | **Agenten** | `2 verbunden · Station läuft` | the agents page below |
 | **Server** | `dieser Rechner · nicht eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
-| **Firma** | `nicht angemeldet` | one sentence about what it will show and what is missing; nothing to press |
-| **Flotte** | `nicht angemeldet` | the same |
-| **Anmelden** | `nicht angemeldet` | the same |
+| **Firma** | `<Firma>` when signed in, else `nicht angemeldet` | signed in: runs `stonewave company show` and shows name, members, modules and units; not signed in: one sentence and Enter signs in |
+| **Flotte** | `kommt bald` (signed in) or `nicht angemeldet` | one sentence: it comes next; nothing to press |
+| **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |
 | **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and **Nach Updates suchen**: it runs `stonewave update --check` and shows the answer; when there is a newer release it asks *Jetzt aktualisieren?* (*Nein* is the default) and only then starts `stonewave update` with the terminal handed over, so its checks and refusals are seen as they are |
+
+When nobody is signed in (and this computer has a keychain, and the menu does not run as root) the cursor of the start page already waits on **Anmelden**: signing in is
+one key, Enter. The menu steps aside while `stonewave login` has the terminal (the browser opens, the code and the four words stay on the screen) and comes
+straight back when it worked. On a computer without a keychain the Anmelden and Firma pages say so in one sentence and offer nothing; `stonewave whoami`
+and `stonewave company show` then sign in for that one call.
 
 Esc on any of these pages is one step back to the start page; `q` on the start page (or "Beenden") ends the menu. **As root** the start page shows only
 the server area (the agent commands refuse root anyway).

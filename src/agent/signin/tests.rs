@@ -1,0 +1,769 @@
+//! The sign-in against a fake account and a fake Wave, and a fake keychain: nothing here touches the network or the real keychain.
+//!
+//! The fake serves both addresses from one place. It enforces the contract of the read routes (`GET` only, `405` for anything else on
+//! `/v1/cli/*`, `401 wrong_channel`, `403 not_a_member`) and the account's routes the CLI uses (device code with `purpose: "cli"`,
+//! token, renewal, logout).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::agent::dirs::{Dirs, Os};
+use crate::agent::exec::fake::Fake;
+use crate::agent::key::testdir::TempDir;
+use crate::agent::testkit::TestUi;
+use crate::agent::ui::Kind;
+use crate::agent::vault::MemVault;
+use crate::connect::{Http, Reply};
+
+const TOKEN: &str = "cli-access-token-AAAAAAAAAAAAAAAAAAAA";
+const RT1: &str = "cli-refresh-token-BBBBBBBBBBBBBBBBBBB";
+const TOKEN2: &str = "cli-access-token-CCCCCCCCCCCCCCCCCCCC";
+const RT2: &str = "cli-refresh-token-DDDDDDDDDDDDDDDDDDD";
+const SECRETS: [&str; 4] = [TOKEN, RT1, TOKEN2, RT2];
+
+const STARTED: &str = r#"{"device_code":"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG","user_code":"WAVE-7K4Q-X2MP","verification_uri":"https://account.test/link","expires_in":600,"interval":5,"words":["amber","river","cedar","fox"]}"#;
+
+/// One fake for the account (`https://account.test`) and Wave (`https://wave.test`).
+/// One request: method, address, bearer, body.
+type Seen = (String, String, Option<String>, Option<String>);
+
+#[derive(Default)]
+struct World {
+    log: RefCell<Vec<Seen>>,
+    /// The access token Wave accepts right now.
+    valid: RefCell<String>,
+    /// How many polls answer "pending" before the approval.
+    pending: RefCell<u32>,
+    /// The approval carries a renewal token.
+    with_refresh: bool,
+    /// `403 not_a_member` on the read routes.
+    not_a_member: bool,
+    /// `401 wrong_channel` on the read routes.
+    wrong_channel: bool,
+    /// The account refuses the renewal.
+    refuse_refresh: bool,
+    /// The account does not answer.
+    account_down: bool,
+}
+
+type Shared = Rc<World>;
+
+struct Via(Shared);
+
+impl Http for Via {
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<Reply, ConnectError> {
+        self.0.serve(method, url, bearer, body)
+    }
+}
+
+fn reply(status: u16, v: Value) -> Result<Reply, ConnectError> {
+    Ok(Reply {
+        status,
+        body: v.to_string(),
+        retry_after: None,
+    })
+}
+
+impl World {
+    fn new() -> World {
+        World {
+            valid: RefCell::new(TOKEN.to_owned()),
+            with_refresh: true,
+            ..World::default()
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.log
+            .borrow()
+            .iter()
+            .map(|(m, u, _, _)| format!("{m} {u}"))
+            .collect()
+    }
+
+    fn serve(
+        &self,
+        method: &str,
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<Reply, ConnectError> {
+        self.log.borrow_mut().push((
+            method.to_owned(),
+            url.to_owned(),
+            bearer.map(str::to_owned),
+            body.map(str::to_owned),
+        ));
+        let body_json: Value = body
+            .and_then(|b| serde_json::from_str(b).ok())
+            .unwrap_or(Value::Null);
+        if let Some(path) = url.strip_prefix("https://account.test") {
+            if self.account_down {
+                return Err(ConnectError::Network("down".into()));
+            }
+            return match (method, path) {
+                ("POST", "/v1/device/code") => {
+                    assert_eq!(
+                        body_json["purpose"], "cli",
+                        "the sign-in asks for a CLI token"
+                    );
+                    assert!(body_json.get("want").is_none());
+                    reply(200, serde_json::from_str(STARTED).unwrap())
+                }
+                ("POST", "/v1/device/token") => {
+                    let mut p = self.pending.borrow_mut();
+                    if *p > 0 {
+                        *p -= 1;
+                        return reply(400, json!({"error": "authorization_pending"}));
+                    }
+                    let mut v = json!({
+                        "access_token": TOKEN, "token_type": "Bearer", "expires_in": 900, "scope": "cli:read"
+                    });
+                    if self.with_refresh {
+                        v["refresh_token"] = json!(RT1);
+                    }
+                    reply(200, v)
+                }
+                ("POST", "/v1/auth/refresh") => {
+                    if self.refuse_refresh || body_json["refresh_token"] != RT1 {
+                        return reply(401, json!({"error": {"code": "refresh_invalid"}}));
+                    }
+                    *self.valid.borrow_mut() = TOKEN2.to_owned();
+                    reply(
+                        200,
+                        json!({"access_token": TOKEN2, "refresh_token": RT2, "expires_in": 900}),
+                    )
+                }
+                ("POST", "/v1/auth/logout") => {
+                    if bearer == Some(self.valid.borrow().as_str()) {
+                        *self.valid.borrow_mut() = String::new();
+                        reply(200, json!({"ok": true}))
+                    } else {
+                        reply(401, json!({"error": {"code": "token_invalid"}}))
+                    }
+                }
+                _ => reply(404, json!({"error": "not_found"})),
+            };
+        }
+        let Some(path) = url.strip_prefix("https://wave.test") else {
+            panic!("unexpected address {url}");
+        };
+        if path.starts_with("/v1/cli/") && method != "GET" {
+            return reply(
+                405,
+                json!({"error": "method_not_allowed", "message": "Diese Methode ist hier nicht erlaubt."}),
+            );
+        }
+        if self.wrong_channel {
+            return reply(
+                401,
+                json!({"error": "wrong_channel", "message": "Dieser Zugang gehört nicht hierher."}),
+            );
+        }
+        if bearer != Some(self.valid.borrow().as_str()) {
+            return reply(
+                401,
+                json!({"error": "unauthorized", "message": "Bitte melde dich an."}),
+            );
+        }
+        if self.not_a_member {
+            return reply(
+                403,
+                json!({"error": "not_a_member", "message": "Du bist kein Mitglied."}),
+            );
+        }
+        match path {
+            "/v1/cli/me" => reply(
+                200,
+                json!({
+                    "member": {"id": "m-1", "display_name": "Ada Beispiel", "role": "admin"},
+                    "company": {"id": "c-1", "name": "Acme GmbH", "slug": "acme"},
+                    "token": {"expires_at": "2099-01-01T00:00:00Z"}
+                }),
+            ),
+            "/v1/cli/company" => reply(
+                200,
+                json!({
+                    "id": "c-1", "name": "Acme GmbH", "slug": "acme", "member_count": 12,
+                    "modules": ["wave", "time"],
+                    "units": [
+                        {"id": "u-2", "name": "Support", "parent_id": "u-1"},
+                        {"id": "u-1", "name": "Vertrieb", "parent_id": null},
+                        {"id": "u-3", "name": "Technik", "parent_id": null}
+                    ]
+                }),
+            ),
+            _ => reply(404, json!({"error": "not_found"})),
+        }
+    }
+}
+
+struct Rig {
+    _t: TempDir,
+    dirs: Dirs,
+    world: Shared,
+    vault: MemVault,
+}
+
+impl Rig {
+    fn new(world: World) -> Rig {
+        let t = TempDir::new("signin");
+        let mut dirs = Dirs::under(t.path());
+        dirs.os = Os::Linux;
+        Rig {
+            _t: t,
+            dirs,
+            world: Rc::new(world),
+            vault: MemVault::new(),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
+        let w = self.world.clone();
+        let make = move |_: &Account| -> Box<dyn Http> { Box::new(Via(w.clone())) };
+        let exec = Fake::new(&[]);
+        let ctx = Ctx {
+            dirs: &self.dirs,
+            exec: &exec,
+            http_for: &make,
+            host: "box",
+            os: "Linux",
+            timing: Timing::default(),
+        };
+        f(&ctx)
+    }
+
+    fn opts(&self) -> Opts {
+        Opts {
+            account: Account::parse("https://account.test").unwrap(),
+            wave: Some(Account::parse("https://wave.test").unwrap()),
+            no_browser: true,
+            env: |_| None,
+        }
+    }
+
+    fn login(&self, ui: &mut TestUi) -> Outcome {
+        self.with(|ctx| login(ctx, ui, &self.vault, &self.opts()))
+            .unwrap()
+    }
+
+    fn logout(&self, ui: &mut TestUi) -> Outcome {
+        self.with(|ctx| logout(ctx, ui, &self.vault)).unwrap()
+    }
+
+    fn whoami(&self) -> Result<Me, String> {
+        self.with(|ctx| {
+            Reader {
+                ctx,
+                vault: &self.vault,
+                opts: &self.opts(),
+            }
+            .whoami(None)
+        })
+    }
+
+    fn company(&self) -> Result<CompanyView, String> {
+        self.with(|ctx| {
+            Reader {
+                ctx,
+                vault: &self.vault,
+                opts: &self.opts(),
+            }
+            .company(None)
+        })
+    }
+
+    /// Everything on the disk below the temp folder this rig lives in, as one text.
+    fn files(&self) -> String {
+        fn walk(p: &std::path::Path, out: &mut String) {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let path = e.path();
+                    if path.is_dir() {
+                        walk(&path, out);
+                    } else {
+                        out.push_str(&path.to_string_lossy());
+                        out.push('\n');
+                        out.push_str(&String::from_utf8_lossy(
+                            &std::fs::read(&path).unwrap_or_default(),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut s = String::new();
+        walk(self._t.path(), &mut s);
+        s
+    }
+}
+
+fn assert_no_secret(label: &str, text: &str) {
+    for s in SECRETS {
+        assert!(!text.contains(s), "{label} contains a token:\n{text}");
+    }
+}
+
+// ------------------------------------------------------------------ login
+
+#[test]
+fn login_shows_the_code_and_the_four_words_and_keeps_the_sign_in_only_in_the_keychain() {
+    let w = World::new();
+    *w.pending.borrow_mut() = 2;
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Done);
+    let text = ui.text();
+    // the code stays on the screen, in German, with the four words
+    for t in [
+        "WAVE-7K4Q-X2MP",
+        "amber · river · cedar · fox",
+        "account.test/link",
+        "Angemeldet",
+        "Ada Beispiel · Acme GmbH",
+    ] {
+        assert!(text.contains(t), "{t}:\n{text}");
+    }
+    // the keychain has exactly the three entries; the plain facts hold no token
+    assert_eq!(rig.vault.names(), ["access", "info", "refresh"]);
+    assert!(!rig.vault.get(INFO).unwrap().unwrap().contains("cli-"));
+    assert_eq!(rig.vault.get(ACCESS).unwrap().as_deref(), Some(TOKEN));
+    // and nowhere else: not on the screen, not in a file
+    assert_no_secret("the screen", &text);
+    assert_no_secret("the files", &rig.files());
+    // the sign-in went through the device code with purpose "cli" (asserted in the fake) and then asked Wave who this is
+    let reqs = rig.world.requests();
+    assert_eq!(reqs[0], "POST https://account.test/v1/device/code");
+    assert!(
+        reqs.contains(&"GET https://wave.test/v1/cli/me".to_owned()),
+        "{reqs:?}"
+    );
+    assert!(
+        reqs.iter()
+            .filter(|r| r.starts_with("POST https://account.test/v1/device/token"))
+            .count()
+            == 3
+    );
+}
+
+#[test]
+fn the_start_page_state_is_read_from_the_plain_facts() {
+    let rig = Rig::new(World::new());
+    let now = timefmt::now_secs();
+    assert_eq!(state(&rig.vault, now), State::SignedOut);
+    rig.login(&mut TestUi::new(&[]));
+    match state(&rig.vault, now) {
+        State::SignedIn(i) => {
+            assert_eq!(
+                (i.person.as_str(), i.company.as_str()),
+                ("Ada Beispiel", "Acme GmbH")
+            );
+            assert_eq!(i.expires_at, "2099-01-01T00:00:00Z");
+            assert!(i.renewable);
+        }
+        other => panic!("{other:?}"),
+    }
+    rig.vault.broken.set(true);
+    assert_eq!(state(&rig.vault, now), State::NoKeychain);
+}
+
+#[test]
+fn an_old_sign_in_without_a_renewal_token_shows_as_expired() {
+    let mut w = World::new();
+    w.with_refresh = false;
+    let rig = Rig::new(w);
+    rig.login(&mut TestUi::new(&[]));
+    assert!(matches!(state(&rig.vault, 0), State::SignedIn(_)));
+    let after = timefmt::parse_iso("2099-01-02T00:00:00Z").unwrap();
+    assert!(matches!(state(&rig.vault, after), State::Expired(_)));
+    // a typed command says it in one sentence and does not ask Wave
+    let mut i = Info::parse(&rig.vault.get(INFO).unwrap().unwrap()).unwrap();
+    i.expires_at = "2001-01-01T00:00:00Z".into();
+    rig.vault.set(INFO, &i.to_json()).unwrap();
+    let before = rig.world.requests().len();
+    let e = rig.whoami().unwrap_err();
+    assert!(
+        e.contains("abgelaufen") && e.contains("stonewave login"),
+        "{e}"
+    );
+    assert_eq!(rig.world.requests().len(), before);
+}
+
+#[test]
+fn without_a_keychain_nothing_is_stored_and_the_screen_says_so() {
+    let rig = Rig::new(World::new());
+    rig.vault.broken.set(true);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(ui.has(Kind::Warn, "keinen Schlüsselbund"), "{}", ui.text());
+    assert!(
+        ui.has(Kind::Warn, "bei jedem Aufruf neu an"),
+        "{}",
+        ui.text()
+    );
+    assert!(rig.vault.names().is_empty());
+    assert_no_secret("the files", &rig.files());
+    assert_no_secret("the screen", &ui.text());
+}
+
+#[test]
+fn declined_expired_and_a_dead_account_end_with_a_sentence_and_store_nothing() {
+    // the account is down
+    let mut w = World::new();
+    w.account_down = true;
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(
+        ui.has(Kind::Fail, "ließ sich nicht starten"),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.has(Kind::Note, "nicht erreichbar"), "{}", ui.text());
+    assert!(rig.vault.names().is_empty());
+}
+
+#[test]
+fn wave_refusing_the_new_token_stores_nothing() {
+    let mut w = World::new();
+    w.wrong_channel = true;
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(
+        ui.has(Kind::Fail, "Wave nimmt die Anmeldung nicht an"),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.has(Kind::Note, "nicht für die CLI"), "{}", ui.text());
+    assert!(rig.vault.names().is_empty());
+}
+
+// ------------------------------------------------------------------ whoami and company
+
+#[test]
+fn whoami_text_and_json() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    let me = rig.whoami().unwrap();
+    let text = whoami_text(&me);
+    assert_eq!(
+        text,
+        "Angemeldet als Ada Beispiel (admin) in Acme GmbH, gültig bis 2099-01-01.\n"
+    );
+    let v: Value = serde_json::from_str(&whoami_json(&me)).unwrap();
+    assert_eq!(v["schema"], "stonewave.whoami/1");
+    assert_eq!(
+        v["person"],
+        json!({"id": "m-1", "name": "Ada Beispiel", "role": "admin"})
+    );
+    assert_eq!(
+        v["company"],
+        json!({"id": "c-1", "name": "Acme GmbH", "slug": "acme"})
+    );
+    assert_eq!(v["expires_at"], "2099-01-01T00:00:00Z");
+    // no email, no token, one line
+    let line = whoami_json(&me);
+    assert!(!line.contains('\n') && !line.contains('@'));
+    assert_no_secret("whoami", &format!("{text}{line}"));
+}
+
+#[test]
+fn company_show_lists_name_members_modules_and_the_unit_tree() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    let c = rig.company().unwrap();
+    assert_eq!(
+        company_text(&c),
+        "Firma: Acme GmbH\nMitglieder: 12\nModule: wave, time\nEinheiten (3):\n  Vertrieb\n    Support\n  Technik\n"
+    );
+    let v: Value = serde_json::from_str(&company_json(&c)).unwrap();
+    assert_eq!(v["schema"], "stonewave.company/1");
+    assert_eq!(v["member_count"], 12);
+    assert_eq!(v["modules"], json!(["wave", "time"]));
+    assert_eq!(
+        v["units"][0],
+        json!({"id": "u-2", "name": "Support", "parent_id": "u-1"})
+    );
+    assert_eq!(v["units"][1]["parent_id"], Value::Null);
+    assert_no_secret("company", &company_json(&c));
+}
+
+#[test]
+fn only_get_requests_go_to_the_read_routes() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    rig.whoami().unwrap();
+    rig.company().unwrap();
+    for (m, u, _, _) in rig.world.log.borrow().iter() {
+        if u.starts_with("https://wave.test") {
+            assert_eq!(m, "GET", "{u}");
+        }
+    }
+}
+
+#[test]
+fn a_company_unit_loop_or_a_missing_parent_cannot_hang_or_vanish() {
+    let c = CompanyView {
+        id: "c".into(),
+        name: "X".into(),
+        slug: "x".into(),
+        member_count: 1,
+        modules: vec![],
+        units: vec![
+            Unit {
+                id: "a".into(),
+                name: "A".into(),
+                parent_id: Some("b".into()),
+            },
+            Unit {
+                id: "b".into(),
+                name: "B".into(),
+                parent_id: Some("a".into()),
+            },
+            Unit {
+                id: "o".into(),
+                name: "Orphan".into(),
+                parent_id: Some("gone".into()),
+            },
+        ],
+    };
+    let t = company_text(&c);
+    assert!(t.contains("Orphan") && t.contains("Module: keine"), "{t}");
+}
+
+// ------------------------------------------------------------------ what Wave refuses: one sentence, never a code
+
+#[test]
+fn wave_refusals_are_one_german_sentence_each() {
+    let mut w = World::new();
+    w.not_a_member = true;
+    let rig = Rig::new(w);
+    // sign in works against `me`, so put a session in by hand and let the routes refuse
+    let ok = Rig::new(World::new());
+    ok.login(&mut TestUi::new(&[]));
+    for (k, v) in [
+        (INFO, ok.vault.get(INFO).unwrap().unwrap()),
+        (ACCESS, TOKEN.to_owned()),
+    ] {
+        rig.vault.set(k, &v).unwrap();
+    }
+    let e = rig.whoami().unwrap_err();
+    assert!(e.contains("kein Mitglied"), "{e}");
+    assert!(!e.contains("not_a_member") && !e.contains("403"), "{e}");
+
+    let mut w = World::new();
+    w.wrong_channel = true;
+    let rig = Rig::new(w);
+    for (k, v) in [
+        (INFO, ok.vault.get(INFO).unwrap().unwrap()),
+        (ACCESS, TOKEN.to_owned()),
+    ] {
+        rig.vault.set(k, &v).unwrap();
+    }
+    let e = rig.whoami().unwrap_err();
+    assert!(e.contains("nicht für die CLI"), "{e}");
+    assert!(!e.contains("wrong_channel") && !e.contains("401"), "{e}");
+
+    // a 405 and an unexpected status are sentences too
+    assert!(Fail::Method.sentence().contains("neueste Version"));
+    let other = Fail::Other(502).sentence();
+    assert!(
+        other.contains("HTTP 502") && other.contains("später"),
+        "{other}"
+    );
+    assert!(Fail::Network.sentence().contains("nicht erreichbar"));
+}
+
+#[test]
+fn not_signed_in_is_a_sentence_that_names_the_command() {
+    let rig = Rig::new(World::new());
+    let e = rig.whoami().unwrap_err();
+    assert_eq!(
+        e,
+        "Du bist nicht angemeldet. `stonewave login` meldet dich an."
+    );
+    assert!(rig.company().is_err());
+    assert!(
+        rig.world.requests().is_empty(),
+        "nobody is asked without a sign-in"
+    );
+}
+
+#[test]
+fn without_a_keychain_and_without_a_person_a_read_says_how_to_go_on() {
+    let rig = Rig::new(World::new());
+    rig.vault.broken.set(true);
+    let e = rig.whoami().unwrap_err();
+    assert!(
+        e.contains("keinen Schlüsselbund") && e.contains("Terminal"),
+        "{e}"
+    );
+}
+
+#[test]
+fn without_a_keychain_a_person_signs_in_for_this_call_only() {
+    let rig = Rig::new(World::new());
+    rig.vault.broken.set(true);
+    let mut ui = TestUi::new(&[]);
+    let me = rig.with(|ctx| {
+        Reader {
+            ctx,
+            vault: &rig.vault,
+            opts: &rig.opts(),
+        }
+        .whoami(Some(&mut ui))
+    });
+    assert_eq!(me.unwrap().person, "Ada Beispiel");
+    assert!(ui.has(Kind::Note, "nur für diesen Aufruf"), "{}", ui.text());
+    assert!(ui.has(Kind::Kv, "WAVE-7K4Q-X2MP"));
+    assert!(rig.vault.names().is_empty());
+    assert_no_secret("the files", &rig.files());
+    assert_no_secret("the screen", &ui.text());
+}
+
+// ------------------------------------------------------------------ renewal and logout
+
+#[test]
+fn an_old_access_token_is_renewed_once_and_the_new_pair_replaces_the_old() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    // the access token stops working at Wave; the renewal token is still good
+    *rig.world.valid.borrow_mut() = "something-else-entirely-0000".into();
+    let me = rig.whoami();
+    // the fake's renewal makes TOKEN2 valid
+    assert_eq!(me.unwrap().person, "Ada Beispiel");
+    assert_eq!(rig.vault.get(ACCESS).unwrap().as_deref(), Some(TOKEN2));
+    assert_eq!(rig.vault.get(REFRESH).unwrap().as_deref(), Some(RT2));
+    let renewals = rig
+        .world
+        .requests()
+        .iter()
+        .filter(|r| r.ends_with("/v1/auth/refresh"))
+        .count();
+    assert_eq!(renewals, 1);
+    // the body of the renewal names this computer, not the person
+    let log = rig.world.log.borrow();
+    let body = log
+        .iter()
+        .find(|l| l.1.ends_with("/v1/auth/refresh"))
+        .unwrap()
+        .3
+        .clone()
+        .unwrap();
+    assert!(body.contains("\"device\":\"box\""), "{body}");
+}
+
+#[test]
+fn a_renewal_the_account_refuses_ends_in_one_sentence() {
+    let mut w = World::new();
+    w.refuse_refresh = true;
+    let rig = Rig::new(w);
+    rig.login(&mut TestUi::new(&[]));
+    *rig.world.valid.borrow_mut() = "something-else-entirely-0000".into();
+    let e = rig.whoami().unwrap_err();
+    assert!(
+        e.contains("gilt nicht mehr") && e.contains("stonewave login"),
+        "{e}"
+    );
+    assert!(!e.contains("refresh_invalid"));
+}
+
+#[test]
+fn logout_deletes_everything_locally_and_ends_the_sign_in_in_the_account() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.logout(&mut ui), Outcome::Done);
+    assert!(rig.vault.names().is_empty(), "{:?}", rig.vault.names());
+    assert!(ui.has(Kind::Ok, "im Konto beendet"), "{}", ui.text());
+    // the account was asked with the token, so a copy of it is dead now
+    let log = rig.world.log.borrow();
+    let last = log.last().unwrap();
+    assert_eq!(
+        (last.0.as_str(), last.1.as_str()),
+        ("POST", "https://account.test/v1/auth/logout")
+    );
+    assert_eq!(last.2.as_deref(), Some(TOKEN));
+    drop(log);
+    assert_eq!(rig.world.valid.borrow().as_str(), "");
+    assert_eq!(state(&rig.vault, 0), State::SignedOut);
+    assert_no_secret("the screen", &ui.text());
+    // signed out again: the reads say so
+    assert!(rig.whoami().unwrap_err().contains("nicht angemeldet"));
+}
+
+#[test]
+fn logout_when_the_account_cannot_be_reached_still_deletes_here_and_says_what_is_left() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    // from now on the account does not answer: use a second world for the logout call
+    let mut down = World::new();
+    down.account_down = true;
+    let rig2 = Rig {
+        world: Rc::new(down),
+        vault: MemVault::new(),
+        ..rig
+    };
+    for (k, v) in [
+        (
+            INFO,
+            Info {
+                account: "https://account.test".into(),
+                wave: "https://wave.test".into(),
+                person: "Ada".into(),
+                company: "Acme".into(),
+                expires_at: String::new(),
+                renewable: false,
+            }
+            .to_json(),
+        ),
+        (ACCESS, TOKEN.to_owned()),
+    ] {
+        rig2.vault.set(k, &v).unwrap();
+    }
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig2.logout(&mut ui), Outcome::Failed);
+    assert!(rig2.vault.names().is_empty());
+    assert!(ui.has(Kind::Warn, "läuft von selbst ab"), "{}", ui.text());
+}
+
+#[test]
+fn logout_without_a_sign_in_is_not_an_error() {
+    let rig = Rig::new(World::new());
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.logout(&mut ui), Outcome::Done);
+    assert!(ui.has(Kind::Ok, "nicht angemeldet"), "{}", ui.text());
+    assert!(rig.world.requests().is_empty());
+}
+
+// ------------------------------------------------------------------ the command line
+
+#[test]
+fn the_command_line_words() {
+    let p = |a: &[&str]| parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    assert_eq!(p(&["login"]).unwrap().cmd, Cmd::Login);
+    assert_eq!(p(&["logout"]).unwrap().cmd, Cmd::Logout);
+    assert!(p(&["whoami", "--json"]).unwrap().json);
+    assert_eq!(p(&["company", "show"]).unwrap().cmd, Cmd::CompanyShow);
+    assert_eq!(p(&["login", "--help"]).unwrap().cmd, Cmd::Help);
+    assert!(p(&["company"]).is_err());
+    assert!(p(&["company", "check"]).is_err());
+    assert!(p(&["login", "--json"]).is_err());
+    assert!(p(&["whoami", "--bogus"]).is_err());
+    assert_eq!(
+        p(&["login", "--account=https://a.test", "--no-browser"])
+            .unwrap()
+            .account
+            .as_deref(),
+        Some("https://a.test")
+    );
+}

@@ -42,6 +42,8 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `doctor --json` | no | yes | `0` when no check failed, `1` otherwise | partly: **no `schema` field yet** |
 | `agent status --json` | no | yes | always `0`; "not connected" is `"connected": false` with a `reason` | partly: **no `schema` field yet** |
 | `update --check --json` | `stonewave.update/1` | yes | `0` up to date (also when this program is newer), `1` a newer release exists, `3` it could not be checked (the object says why: `checked: false`, `error`); `2` is a wrong command line | yes |
+| `whoami --json` | `stonewave.whoami/1` | yes: `person` {id, name, role}, `company` {id, name, slug}, `expires_at`; no email, no token | `0` when Wave answered; `1` with nothing on stdout and one German sentence on stderr when nobody is signed in or Wave refused | yes |
+| `company show --json` | `stonewave.company/1` | yes: `id`, `name`, `slug`, `member_count`, `modules`, `units` [{id, name, parent_id}] | the same as `whoami --json` | yes |
 
 `update --check --json` (`src/update.rs`): `current` and `latest` are `{version, commit}` (`latest` is `null` when the manifest could not be read), `update_available`, `relation` (`current`, `newer_available`, `ahead`, `other_build`: the same version from another commit, an own build; `update_available` is false then),
 `checked`, `error`, `target` and `replace_allowed` (false on a server install, where `install.sh` replaces). The command line `update --json` without `--check` is refused (2).

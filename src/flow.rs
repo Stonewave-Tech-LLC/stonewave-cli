@@ -31,6 +31,7 @@ const DEMO_DEVICE: &str = "Office PC";
 /// Width that right-aligned parts of a screen line up to.
 const SCREEN_W: usize = 72;
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done,
     /// The person said no; nothing happened.

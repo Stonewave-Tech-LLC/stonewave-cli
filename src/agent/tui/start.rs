@@ -6,6 +6,7 @@
 
 use super::model::Snapshot;
 use crate::agent::menu::Lang;
+use crate::agent::signin::State;
 use crate::agent::words as w;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,14 +104,70 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
                 None => format!("{host} · {state}"),
             }
         }
-        Area::Company | Area::Fleet | Area::SignIn => {
+        Area::Company => match &s.sign_in {
+            State::SignedIn(i) => i.company.clone(),
+            _ => signed_out(s, de),
+        },
+        Area::Fleet => match &s.sign_in {
+            State::SignedIn(_) => if de { "kommt bald" } else { "coming soon" }.to_owned(),
+            _ => signed_out(s, de),
+        },
+        Area::SignIn => match &s.sign_in {
+            State::SignedIn(i) => i.person.clone(),
+            _ => signed_out(s, de),
+        },
+        Area::Tool => format!("Version {}", crate::VERSION),
+    }
+}
+
+/// What the sign-in areas say when nobody is signed in.
+fn signed_out(s: &Snapshot, de: bool) -> String {
+    match (&s.sign_in, de) {
+        (State::NoKeychain, true) => "kein Schlüsselbund".to_owned(),
+        (State::NoKeychain, false) => "no keychain".to_owned(),
+        (State::Expired(_), true) => w::SIGN_IN_EXPIRED.to_owned(),
+        (State::Expired(_), false) => "sign-in expired".to_owned(),
+        (_, true) => w::NOT_SIGNED_IN.to_owned(),
+        (_, false) => "not signed in".to_owned(),
+    }
+}
+
+/// The line under the banner: whether somebody is signed in, and the words for it (German, or English for `--plain --lang en`).
+pub fn status_line(s: &Snapshot, lang: Lang) -> (bool, String) {
+    let de = lang == Lang::De;
+    match &s.sign_in {
+        State::SignedIn(i) => (
+            true,
+            format!(
+                "{} · {}",
+                if de { w::SIGNED_IN } else { "signed in" },
+                i.company
+            ),
+        ),
+        State::Expired(_) => (
+            false,
+            if de {
+                format!("nicht angemeldet · {}", w::SIGN_IN_EXPIRED)
+            } else {
+                "not signed in · sign-in expired".to_owned()
+            },
+        ),
+        State::NoKeychain => (
+            false,
+            if de {
+                format!("{} · kein Schlüsselbund", w::NOT_SIGNED_IN)
+            } else {
+                "not signed in · no keychain".to_owned()
+            },
+        ),
+        State::SignedOut => (
+            false,
             if de {
                 w::NOT_SIGNED_IN.to_owned()
             } else {
                 "not signed in".to_owned()
-            }
-        }
-        Area::Tool => format!("Version {}", crate::VERSION),
+            },
+        ),
     }
 }
 

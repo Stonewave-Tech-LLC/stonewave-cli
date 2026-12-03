@@ -18,6 +18,7 @@ use super::report::{Mark, Report};
 use super::service::{self, ServiceState};
 use super::start::{self, Area};
 use crate::agent::menu::Lang;
+use crate::agent::signin::State;
 
 /// Below this the menu does not draw (it says so instead).
 pub const MIN_WIDTH: usize = 50;
@@ -350,7 +351,8 @@ fn screen_body(app: &App, p: &P, rows: usize) -> (Vec<String>, &'static str) {
     match app.top() {
         Screen::Start { cursor } => start_screen(app, p, *cursor, rows),
         Screen::Server { cursor } => server_screen(app, p, *cursor),
-        Screen::Info(area) => info_screen(p, *area),
+        Screen::Info(area) => info_screen(app, p, *area),
+        Screen::Account { cursor } => account_screen(app, p, *cursor),
         Screen::Tool { cursor } => tool_screen(app, p, *cursor),
         Screen::Report(r) => report_screen(p, r, rows),
         Screen::Main { cursor } => main_screen(app, p, *cursor, rows),
@@ -539,10 +541,15 @@ fn start_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &
         o.extend(p.paragraph(words::ROOT_ONLY_SERVER));
     } else {
         o.push(p.heading(words::START_HEADING));
+        let (signed_in, line) = start::status_line(s, Lang::De);
         o.push(format!(
             "{} {}",
-            p.m.fg(pal::DIM, "○"),
-            p.grey(words::NOT_SIGNED_IN)
+            if signed_in {
+                p.m.fg(pal::GREEN, "●")
+            } else {
+                p.m.fg(pal::DIM, "○")
+            },
+            if signed_in { line } else { p.grey(&line) }
         ));
     }
     o.push(String::new());
@@ -590,17 +597,44 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
     (o, "↑↓ wählen · Enter öffnen · Esc zurück")
 }
 
-fn info_screen(p: &P, area: Area) -> (Vec<String>, &'static str) {
+fn info_screen(app: &App, p: &P, area: Area) -> (Vec<String>, &'static str) {
     let mut o = vec![p.heading(area.label(Lang::De)), String::new()];
-    let (what, missing) = match area {
-        Area::Company => (words::COMPANY_SOON, words::READ_ACCESS_MISSING),
-        Area::Fleet => (words::FLEET_SOON, words::READ_ACCESS_MISSING),
-        _ => (words::SIGN_IN_SOON, words::SIGN_IN_MISSING),
-    };
-    o.extend(p.paragraph(what));
+    let keychain = app.snap.sign_in != State::NoKeychain;
+    let mut hint = "Esc zurück";
+    match area {
+        Area::Company if keychain => {
+            o.extend(p.paragraph(words::COMPANY_SIGN_IN));
+            o.push(String::new());
+            o.extend(p.paragraph(words::SIGN_IN_PROMPT));
+            hint = "Enter anmelden · Esc zurück";
+        }
+        Area::Fleet => {
+            o.extend(p.paragraph(words::FLEET_SOON));
+            o.push(String::new());
+            o.extend(p.paragraph(words::FLEET_MISSING));
+        }
+        _ => o.extend(p.paragraph(words::NO_KEYCHAIN)),
+    }
+    (o, hint)
+}
+
+fn account_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
+    let mut o = vec![p.heading(words::AREA_SIGN_IN), String::new()];
+    if let State::SignedIn(i) = &app.snap.sign_in {
+        o.push(p.kv("Person", &i.person));
+        o.push(p.kv("Firma", &i.company));
+        if !i.expires_at.is_empty() {
+            o.push(p.kv("Gültig bis", &crate::agent::timefmt::date_of(&i.expires_at)));
+        }
+    }
     o.push(String::new());
-    o.extend(p.paragraph(missing));
-    (o, "Esc zurück")
+    o.push(p.row(cursor == 0, words::SIGN_IN_AGAIN));
+    o.push(p.row(cursor == 1, words::SIGN_OUT));
+    o.push(String::new());
+    o.extend(p.note(
+        "Die Anmeldung liegt nur im Schlüsselbund dieses Computers. Als Befehl: stonewave logout",
+    ));
+    (o, "↑↓ wählen · Enter öffnen · Esc zurück")
 }
 
 fn tool_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {

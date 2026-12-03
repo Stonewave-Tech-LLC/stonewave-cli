@@ -253,10 +253,7 @@ pub fn render_start(
             }
         }
     } else {
-        o.push_str(&format!(
-            "  {}\n\n",
-            lang.pick(w::NOT_SIGNED_IN, "not signed in")
-        ));
+        o.push_str(&format!("  {}\n\n", start::status_line(snap, lang).1));
     }
     for a in areas {
         o.push_str(&format!(

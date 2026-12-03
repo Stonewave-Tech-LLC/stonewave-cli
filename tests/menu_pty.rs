@@ -317,6 +317,8 @@ fn menu(home: &Dir, bin: &Dir, wave: Option<&str>) -> Command {
         .env("HOME", &home.0)
         .env("TERM", "xterm-256color")
         .env("NO_COLOR", "1")
+        // the keychain of whoever runs the tests is never touched, and the start page is the same everywhere
+        .env("STONEWAVE_KEYCHAIN", "off")
         .env("DEMO_KEY", KEY);
     if let Some(w) = wave {
         c.env("STONEWAVE_WAVE_URL", w);
@@ -764,9 +766,9 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
     let areas = [
         "Agenten auf diesem Computer",
         "Zugang sperren …",
-        "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
-        "Kommt mit der Anmeldung: Wave stellt dafür gerade den Lesezugang bereit.",
-        "Kommt bald: Die Anmeldung für das ganze Menü",
+        "Dieser Computer hat keinen Schlüsselbund",
+        "Kommt als Nächstes.",
+        "Dieser Computer hat keinen Schlüsselbund",
         "Hilfe anzeigen",
     ];
     let mut pages = Vec::new();

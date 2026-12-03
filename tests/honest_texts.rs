@@ -36,6 +36,7 @@ fn stonewave(home: &Path, args: &[&str]) -> Output {
         .env("LOCALAPPDATA", home)
         .env("PATH", home)
         .env("NO_COLOR", "1")
+        .env("STONEWAVE_KEYCHAIN", "off")
         .env("TERM", "dumb")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -224,7 +225,8 @@ fn the_help_says_what_is_real_and_what_is_a_demo() {
     let t = text_of(&o);
     assert!(!t.contains("the rest is a demo"), "{t}");
     for real in [
-        "doctor", "connect", "setup", "revoke", "status", "daemon", "agent", "agents",
+        "doctor", "connect", "setup", "revoke", "status", "daemon", "agent", "agents", "login",
+        "logout", "whoami", "company",
     ] {
         assert!(
             t.lines().any(|l| l.starts_with("Real") && l.contains(real)),
@@ -359,4 +361,17 @@ fn the_plain_start_page_names_the_six_areas_in_both_languages() {
     );
     // no question is asked: it ends by itself, with nothing on stdin
     assert!(stonewave(&home.0, &["--plain"]).status.success());
+}
+
+#[test]
+fn the_plain_start_page_says_where_the_sign_in_stands_and_that_there_is_no_keychain() {
+    let home = Scratch::new("signin-state");
+    let de = text_of(&stonewave(&home.0, &["--plain"]));
+    if de.contains("Du bist als root angemeldet") {
+        return;
+    }
+    // (the helper switches the keychain off: the same words on every machine)
+    assert!(de.contains("nicht angemeldet · kein Schlüsselbund"), "{de}");
+    let en = text_of(&stonewave(&home.0, &["--plain", "--lang", "en"]));
+    assert!(en.contains("not signed in · no keychain"), "{en}");
 }
