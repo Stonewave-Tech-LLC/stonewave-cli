@@ -264,13 +264,13 @@ fn open_new(path: &Path, _mode: u32) -> io::Result<fs::File> {
 /// after the write is returned as a warning, because the private folder already keeps others out.
 pub fn write_private_file(path: &Path, data: &[u8], acl: &Acl<'_>) -> io::Result<Option<String>> {
     atomic_write(path, data, 0o600)?;
-    if cfg!(windows) {
-        if let Err(e) = icacls(acl, path, false) {
-            return Ok(Some(format!(
-                "could not tighten the rights of {}: {e}",
-                path.display()
-            )));
-        }
+    if cfg!(windows)
+        && let Err(e) = icacls(acl, path, false)
+    {
+        return Ok(Some(format!(
+            "could not tighten the rights of {}: {e}",
+            path.display()
+        )));
     }
     Ok(None)
 }

@@ -564,10 +564,10 @@ pub fn check_workdir_place(
             ));
         }
     }
-    if let Some(k) = key_file {
-        if starts_with_place(&real(k), &canon) {
-            return Err("the key file lies inside the working folder".into());
-        }
+    if let Some(k) = key_file
+        && starts_with_place(&real(k), &canon)
+    {
+        return Err("the key file lies inside the working folder".into());
     }
     Ok(())
 }
@@ -1061,12 +1061,13 @@ impl<'a> Station<'a> {
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
         let mut s = self.sessions.get(room);
-        if s.session.is_some() && s.wakes >= self.cfg.session_max_wakes {
-            if let Some(ns) = self.rotate(room, &s, &dir) {
-                s = ns;
-                self.sessions.put(room, s.clone());
-                let _ = self.sessions.save(&self.paths.sessions);
-            }
+        if s.session.is_some()
+            && s.wakes >= self.cfg.session_max_wakes
+            && let Some(ns) = self.rotate(room, &s, &dir)
+        {
+            s = ns;
+            self.sessions.put(room, s.clone());
+            let _ = self.sessions.save(&self.paths.sessions);
         }
         let note = s.note.clone().filter(|n| claude::plain_note(n));
         let prompt = claude::wake_prompt(room, entries, note.as_deref());

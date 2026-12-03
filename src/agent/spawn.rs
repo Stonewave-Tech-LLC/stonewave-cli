@@ -253,11 +253,11 @@ impl Spawn for RealSpawn {
                     asked = Some(now);
                     ask_to_end(&mut child);
                 }
-            } else if let Some(t) = asked {
-                if now.duration_since(t) >= req.grace {
-                    end_for_good(&mut child);
-                    break child.wait().ok();
-                }
+            } else if let Some(t) = asked
+                && now.duration_since(t) >= req.grace
+            {
+                end_for_good(&mut child);
+                break child.wait().ok();
             }
             thread::sleep(Duration::from_millis(50));
         };
