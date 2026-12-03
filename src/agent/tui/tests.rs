@@ -2118,6 +2118,11 @@ fn the_server_page_lists_the_five_things_and_what_needs_root() {
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
+    // the label and the note never run together
+    assert!(
+        screen.contains("Zustand der Leitung  braucht root"),
+        "{screen}"
+    );
     assert!(r.calls().is_empty());
 }
 

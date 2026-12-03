@@ -63,7 +63,7 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
     let de = lang == Lang::De;
     match area {
         Area::Agents => {
-            let n = s.agents.iter().filter(|a| a.connected).count();
+            let n = s.agents.len();
             let running = s.agents.iter().any(|a| a.running);
             let base = match (n, de) {
                 (0, true) => "noch keiner verbunden".to_owned(),

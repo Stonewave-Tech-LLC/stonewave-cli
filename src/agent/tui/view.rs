@@ -502,8 +502,7 @@ fn add_screen(app: &App, p: &P, a: &Add) -> (Vec<String>, &'static str) {
 
 impl P {
     /// A row with a label and a short summary on the right (the start page, the server area).
-    fn row2(&self, on: bool, label: &str, note: &str) -> String {
-        let label_w: usize = 11;
+    fn row2(&self, on: bool, label_w: usize, label: &str, note: &str) -> String {
         let pad = " ".repeat(label_w.saturating_sub(label.chars().count()));
         let room = self.w.saturating_sub(2 + label_w);
         if on {
@@ -557,7 +556,7 @@ fn start_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &
     entries.push((words::QUIT.to_owned(), String::new()));
     let room = rows.saturating_sub(o.len());
     for i in window(entries.len(), cursor, room) {
-        o.push(p.row2(i == cursor, &entries[i].0, &entries[i].1));
+        o.push(p.row2(i == cursor, 11, &entries[i].0, &entries[i].1));
     }
     (o, "↑↓ wählen · Enter öffnen · q beenden")
 }
@@ -572,7 +571,7 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
         } else {
             ""
         };
-        o.push(p.row2(i == cursor, e.label, note));
+        o.push(p.row2(i == cursor, 22, e.label, note));
     }
     o.push(String::new());
     let e = &SERVER_ENTRIES[cursor.min(SERVER_ENTRIES.len() - 1)];

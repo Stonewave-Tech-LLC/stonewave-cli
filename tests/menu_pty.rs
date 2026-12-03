@@ -758,7 +758,7 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
         return;
     }
     let (home, bin) = rig();
-    let mut t = Pty::spawn(menu(&home, &bin, None), 24, 80);
+    let mut t = Pty::spawn(menu(&home, &bin, None), 36, 100);
     t.expect("Was möchtest du tun?");
     t.expect("Werkzeug");
     let start = shown(&mut t);
@@ -788,7 +788,7 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
     // for the pull request: the screens as a real terminal showed them (printed when asked for)
     if std::env::var_os("STONEWAVE_PRINT_SCREENS").is_some() || true {
         panic!(
-            "=== start page (80x24) ===\n{start}\n=== server area ===\n{}",
+            "=== start page (100x36) ===\n{start}\n=== server area ===\n{}",
             pages[1]
         );
     }
