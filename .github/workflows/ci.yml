@@ -53,14 +53,6 @@ jobs:
             cargo-${{ matrix.os }}-stable-
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: probe node (temporary)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set +e; which node; node --version
-          env | grep -i proxy || echo "no proxy env"
-          WAVE_MCP_URL=http://127.0.0.1:9/mcp WAVE_AGENT_KEY=wak_probe0000000000000 node assets/fleet-watch.mjs --once --state /tmp/probe-state.json || echo "exit=$?"
-          node -e "const s=require('http').createServer((q,r)=>{r.statusCode=302;r.setHeader('location','http://127.0.0.1:1/x');r.end()}).listen(0,'127.0.0.1',()=>{const p=s.address().port;const c=require('child_process').spawn('node',['assets/fleet-watch.mjs','--once','--state','/tmp/probe2.json'],{env:{...process.env,WAVE_MCP_URL:'http://127.0.0.1:'+p+'/mcp',WAVE_AGENT_KEY:'wak_probe0000000000000'}});let o='',e='';c.stdout.on('data',d=>o+=d);c.stderr.on('data',d=>e+=d);c.on('close',(code,sig)=>{console.log('status',code,sig,'out',JSON.stringify(o),'err',JSON.stringify(e));process.exit(0)});setTimeout(()=>{console.log('TIMEOUT out',JSON.stringify(o),'err',JSON.stringify(e));process.exit(0)},20000)})"
       - name: test
         run: cargo test --all-targets 2>&1 | tee test.log
         shell: bash
