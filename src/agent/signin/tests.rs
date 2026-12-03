@@ -43,6 +43,10 @@ struct World {
     not_a_member: bool,
     /// `401 wrong_channel` on the read routes.
     wrong_channel: bool,
+    /// An older Wave server: the `/v1/cli/*` routes do not exist (404).
+    no_cli_routes: bool,
+    /// An older Wave server that knows the routes' paths but not the CLI's role: `403 wrong_role`.
+    wrong_role: bool,
     /// The account refuses the renewal.
     refuse_refresh: bool,
     /// The account does not answer.
@@ -223,6 +227,15 @@ impl World {
             return reply(
                 405,
                 json!({"error": "method_not_allowed", "message": "Diese Methode ist hier nicht erlaubt."}),
+            );
+        }
+        if self.no_cli_routes && path.starts_with("/v1/cli/") {
+            return reply(404, json!({"error": "not_found"}));
+        }
+        if self.wrong_role {
+            return reply(
+                403,
+                json!({"error": "wrong_role", "message": "Diese Rolle darf das nicht."}),
             );
         }
         if self.wrong_channel {
@@ -500,7 +513,7 @@ fn wave_refusing_the_new_token_stores_nothing() {
         "{}",
         ui.text()
     );
-    assert!(ui.has(Kind::Note, "nicht für die CLI"), "{}", ui.text());
+    assert!(ui.has(Kind::Note, "noch nicht verfügbar"), "{}", ui.text());
     assert!(rig.vault.names().is_empty());
 }
 
@@ -627,8 +640,10 @@ fn wave_refusals_are_one_german_sentence_each() {
         rig.vault.set(k, &v).unwrap();
     }
     let e = rig.whoami().unwrap_err();
-    assert!(e.contains("nicht für die CLI"), "{e}");
+    assert!(e.contains("noch nicht verfügbar"), "{e}");
     assert!(!e.contains("wrong_channel") && !e.contains("401"), "{e}");
+    // signing in again would not help, so the sentence does not send the person to `stonewave login`
+    assert!(!e.contains("stonewave login"), "{e}");
 
     // a 405 and an unexpected status are sentences too
     assert!(Fail::Method.sentence().contains("neueste Version"));
@@ -1137,4 +1152,59 @@ fn an_unusable_renewal_token_is_a_sentence_at_sign_in_and_at_renewal() {
     let e = rig.whoami().unwrap_err();
     assert!(e.contains("stonewave login"), "{e}");
     assert_eq!(rig.vault.get(ACCESS).unwrap().as_deref(), Some(TOKEN));
+}
+
+/// The next release may reach people before the Wave server knows the CLI's read access. Every way an older server can say so is one
+/// honest sentence: "noch nicht verfügbar", never a code, never "kein Mitglied", never "melde dich neu an".
+#[test]
+fn an_older_wave_server_says_not_yet_available() {
+    let ok = Rig::new(World::new());
+    ok.login(&mut TestUi::new(&[]));
+    let kept = ok.vault.get(INFO).unwrap().unwrap();
+    for (what, set) in [
+        (
+            "404",
+            (|w: &mut World| w.no_cli_routes = true) as fn(&mut World),
+        ),
+        ("403 wrong_role", |w: &mut World| w.wrong_role = true),
+        ("401 wrong_channel", |w: &mut World| w.wrong_channel = true),
+    ] {
+        // reading with a kept sign-in
+        let mut w = World::new();
+        set(&mut w);
+        let rig = Rig::new(w);
+        rig.vault.set(INFO, &kept).unwrap();
+        rig.vault.set(ACCESS, TOKEN).unwrap();
+        for e in [rig.whoami().unwrap_err(), rig.company().unwrap_err()] {
+            assert!(e.contains("noch nicht verfügbar"), "{what}: {e}");
+            for bad in [
+                "404",
+                "403",
+                "401",
+                "wrong_",
+                "kein Mitglied",
+                "stonewave login",
+                "HTTP",
+            ] {
+                assert!(!e.contains(bad), "{what}: `{bad}` in {e}");
+            }
+        }
+        // signing in: the account approves, Wave does not know the CLI yet; nothing is kept
+        let mut w = World::new();
+        set(&mut w);
+        let rig = Rig::new(w);
+        let mut ui = TestUi::new(&[]);
+        assert_eq!(rig.login(&mut ui), Outcome::Failed, "{what}");
+        assert!(
+            ui.has(Kind::Fail, "Wave nimmt die Anmeldung nicht an"),
+            "{what}: {}",
+            ui.text()
+        );
+        assert!(
+            ui.has(Kind::Note, "noch nicht verfügbar"),
+            "{what}: {}",
+            ui.text()
+        );
+        assert!(rig.vault.names().is_empty(), "{what}");
+    }
 }

@@ -140,12 +140,13 @@ fn forget(vault: &dyn Vault) -> Result<(), VaultError> {
 #[derive(Debug, PartialEq, Eq)]
 enum Fail {
     Network,
-    /// 401. `wrong_channel`: the token is not one for the CLI.
-    Unauthorized {
-        wrong_channel: bool,
-    },
-    /// 403
+    /// 401: the sign-in is no longer valid (renewal is tried once).
+    Unauthorized,
+    /// 403 `not_a_member`
     NotAMember,
+    /// This Wave server does not know the CLI's read access yet: 404 (no such route), 401 `wrong_channel` or 403 `wrong_role` (it does
+    /// not accept the CLI's token). It comes with a server update; signing in again would not help, so the sentence says so.
+    NotYet,
     /// 405
     Method,
     Other(u16),
@@ -157,9 +158,9 @@ impl Fail {
     fn sentence(&self) -> String {
         match self {
             Fail::Network => "Wave ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
-            Fail::Unauthorized { wrong_channel: true } => "Diese Anmeldung ist nicht für die CLI gemacht. Melde dich mit `stonewave login` neu an.".into(),
-            Fail::Unauthorized { wrong_channel: false } => "Deine Anmeldung gilt nicht mehr. Melde dich mit `stonewave login` neu an.".into(),
+            Fail::Unauthorized => "Deine Anmeldung gilt nicht mehr. Melde dich mit `stonewave login` neu an.".into(),
             Fail::NotAMember => "Du bist in dieser Firma kein Mitglied, deshalb zeigt Wave dir nichts. Frag einen Admin der Firma.".into(),
+            Fail::NotYet => "Das ist auf diesem Wave-Server noch nicht verfügbar: Er kennt die Anmeldung der CLI noch nicht. Es kommt mit dem nächsten Server-Update.".into(),
             Fail::Method => "Wave hat diese Anfrage dieser Version der CLI abgelehnt. Installiere die neueste Version und versuche es noch einmal.".into(),
             Fail::Other(s) => format!("Wave hat unerwartet geantwortet (HTTP {s}). Versuche es später noch einmal."),
             Fail::Shape => "Wave hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
@@ -178,15 +179,17 @@ fn read_json(
         .map_err(|_| Fail::Network)?;
     match r.status {
         200 => serde_json::from_str(&r.body).map_err(|_| Fail::Shape),
-        401 => {
+        401 | 403 => {
             let code = serde_json::from_str::<Value>(&r.body)
                 .map(|v| error_code(&v))
                 .unwrap_or_default();
-            Err(Fail::Unauthorized {
-                wrong_channel: code == "wrong_channel",
+            Err(match (r.status, code.as_str()) {
+                (401, "wrong_channel") | (403, "wrong_role") => Fail::NotYet,
+                (401, _) => Fail::Unauthorized,
+                _ => Fail::NotAMember,
             })
         }
-        403 => Err(Fail::NotAMember),
+        404 => Err(Fail::NotYet),
         405 => Err(Fail::Method),
         s => Err(Fail::Other(s)),
     }
@@ -612,9 +615,9 @@ fn get(
     let wave = Account::parse_as("Wave", &s.info.wave).map_err(|_| Fail::Shape)?;
     let http = (ctx.http_for)(&wave);
     match read_json(&*http, &wave, path, &s.token) {
-        Err(Fail::Unauthorized {
-            wrong_channel: false,
-        }) if renew(ctx, s, vault).is_some() => read_json(&*http, &wave, path, &s.token),
+        Err(Fail::Unauthorized) if renew(ctx, s, vault).is_some() => {
+            read_json(&*http, &wave, path, &s.token)
+        }
         other => other,
     }
 }

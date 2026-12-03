@@ -165,7 +165,7 @@ fn check_says_neu_for_a_newer_release_and_exits_1() {
 #[test]
 fn check_says_aktuell_for_the_same_version_and_commit() {
     let s = Scratch::new("same");
-    let line = own_version_line(); // stonewave 0.3.0 (abcdef12)
+    let line = own_version_line(); // stonewave <version> (<commit>)
     let (version, commit) = {
         let rest = line.strip_prefix("stonewave ").unwrap();
         let (v, c) = rest.split_once(" (").unwrap();
@@ -215,7 +215,7 @@ fn check_json_is_one_object_with_the_schema_and_a_meaning_in_the_exit_code() {
     );
     let v: serde_json::Value = serde_json::from_str(&t).expect("one JSON object");
     assert_eq!(v["schema"], "stonewave.update/1");
-    assert_eq!(v["current"]["version"], "0.3.0");
+    assert_eq!(v["current"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(v["current"]["commit"].is_string());
     assert_eq!(v["latest"]["version"], NEW_VERSION);
     assert_eq!(v["latest"]["commit"], NEW_COMMIT);
@@ -439,11 +439,25 @@ fn a_program_in_a_system_folder_is_only_checked() {
 fn the_same_version_from_another_commit_is_an_own_build_and_is_not_replaced() {
     let s = Scratch::new("other-build");
     let before = std::fs::read(s.program()).unwrap();
-    release(&s.rel(), "0.3.0", "cafe0123", b"x", &sha_hex(b"x"), 1);
+    release(
+        &s.rel(),
+        env!("CARGO_PKG_VERSION"),
+        "cafe0123",
+        b"x",
+        &sha_hex(b"x"),
+        1,
+    );
     let o = run(&s.program(), &s.rel(), &["update", "--check"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    assert!(out(&o).contains("Eigener Build 0.3.0"), "{}", out(&o));
-    assert!(out(&o).contains("veröffentlicht ist 0.3.0 (cafe0123)"));
+    assert!(
+        out(&o).contains(&format!("Eigener Build {}", env!("CARGO_PKG_VERSION"))),
+        "{}",
+        out(&o)
+    );
+    assert!(out(&o).contains(&format!(
+        "veröffentlicht ist {} (cafe0123)",
+        env!("CARGO_PKG_VERSION")
+    )));
     let o = run(&s.program(), &s.rel(), &["update", "--check", "--json"]);
     assert_eq!(o.status.code(), Some(0));
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
