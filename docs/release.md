@@ -55,7 +55,7 @@ runs the builds it can run here to see that they say what the manifest says.
   to Windows as extra material for building the chain, so it works on a machine that is offline and has never seen the authority (they are only candidates: every
   link must still be signed by the one above, up to a root in the machine's own store).
 - **macOS:** the team id: `codesign -dv --verbose=4 stonewave | grep TeamIdentifier`. Ours is **`TV5R62BGRZ`** ("Developer ID Application: Stonewave Tech LLC",
-  hardened runtime, timestamped, notarized): `STONEWAVE_MAC_TEAM_ID=TV5R62BGRZ`. Like the Windows pin it goes in when the bundle is made, not into the repository.
+  hardened runtime, timestamped, notarized): `STONEWAVE_MAC_TEAM_ID=TV5R62BGRZ`. Like the Windows pin it is written into the installers when the bundle is made; `stonewave update` has the same public values as defaults in `src/update.rs`, replaceable at build time with `STONEWAVE_MAC_TEAM_ID` and `STONEWAVE_WIN_CA_THUMBPRINTS`.
 
 **Known pin values (0.2.0 and the Azure signing in use):** `STONEWAVE_MAC_TEAM_ID=TV5R62BGRZ`, `STONEWAVE_WIN_CA_THUMBPRINTS=8E750F459DAF9A79D6370DB747AD2226866AD818`.
 

@@ -169,8 +169,10 @@ fn version_key(v: &str) -> (u64, u64, u64) {
 enum Relation {
     /// The same version and the same commit.
     Current,
-    /// A newer version, or the same version built from another commit (as the installers treat it).
+    /// A newer version.
     Newer,
+    /// The same version from another commit: an own build, not something the release should replace.
+    OtherBuild,
     /// This program is newer than the latest release.
     Ahead,
 }
@@ -181,7 +183,7 @@ fn relate(have_v: &str, have_c: &str, new_v: &str, new_c: &str) -> Relation {
         Greater => Relation::Newer,
         Less => Relation::Ahead,
         Equal if have_c == new_c => Relation::Current,
-        Equal => Relation::Newer,
+        Equal => Relation::OtherBuild,
     }
 }
 
@@ -359,6 +361,24 @@ try {\r\n\
     exit 3\r\n\
 }\r\n";
 
+/// The system folder as Windows itself says it (not the environment, which anyone can change).
+#[cfg(windows)]
+fn system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: the buffer is 260 wide and that is what is announced.
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), 260) } as usize;
+    (n > 0 && n < buf.len()).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..n])))
+}
+
+#[cfg(not(windows))]
+fn system_directory() -> Option<PathBuf> {
+    None
+}
+
 /// Windows: the installer's check, run by PowerShell. Ok(lines to show) or Err(why).
 fn check_windows_signature(file: &Path, work: &Path, version: &str) -> Result<Vec<String>, String> {
     let part = windows_installer_part()
@@ -368,8 +388,11 @@ fn check_windows_signature(file: &Path, work: &Path, version: &str) -> Result<Ve
     std::fs::write(work.join("installer-part.ps1"), format!("{bom}{part}"))
         .and_then(|()| std::fs::write(work.join("check.ps1"), format!("{bom}{WINDOWS_RUN}")))
         .map_err(|e| format!("kann die Signaturprüfung nicht vorbereiten: {e}"))?;
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let ps = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps = system_directory()
+        .ok_or("kann den Windows-Ordner nicht finden, die Signatur kann nicht geprüft werden")?
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
     let out = Command::new(ps)
         .args([
             "-NoProfile",
@@ -672,6 +695,7 @@ fn json_report(f: &Facts) -> String {
     let relation = f.relation.map(|r| match r {
         Relation::Current => "current",
         Relation::Newer => "newer_available",
+        Relation::OtherBuild => "other_build",
         Relation::Ahead => "ahead",
     });
     json!({
@@ -756,6 +780,10 @@ fn check(opts: &Opts, f: &Facts) -> ExitCode {
     match (&f.error, &f.latest, f.relation) {
         (Some(e), _, _) => eprintln!("  Die Suche nach Updates hat nicht geklappt: {e}"),
         (None, Some(_), Some(Relation::Current)) => say(&format!("aktuell: stonewave {have}")),
+        (None, Some(m), Some(Relation::OtherBuild)) => say(&format!(
+            "Eigener Build {have}; veröffentlicht ist {} ({}).",
+            m.version, m.commit
+        )),
         (None, Some(m), Some(Relation::Ahead)) => say(&format!(
             "aktuell: du hast {have}, das ist neuer als die letzte Veröffentlichung {} ({})",
             m.version, m.commit
@@ -798,10 +826,13 @@ fn install(source: &Source, exe: &Path, facts: Facts) -> ExitCode {
         }
         Relation::Ahead => {
             return refuse(&format!(
-                "Du hast {}, das ist neuer als die letzte Veröffentlichung {}. Zurück gehst du nur mit dem Installer und --version",
+                "Du hast {}, das ist neuer als die letzte Veröffentlichung {}. Zurück gehst du nur mit dem Installer (sh: --version, PowerShell: -Version)",
                 crate::VERSION,
                 m.version
             ));
+        }
+        Relation::OtherBuild => {
+            return refuse("Das ist ein eigener Build. Ersetzen nur mit dem Installer");
         }
         Relation::Newer => {}
     }
@@ -943,7 +974,7 @@ mod tests {
         // the same version from another commit is another build: it is offered, as the installers do
         assert_eq!(
             relate("0.3.0", "aaaa1111-dirty", "0.3.0", "bbbb2222"),
-            Newer
+            OtherBuild
         );
         assert_eq!(relate("0.4.0", "aaaa1111", "0.3.0", "bbbb2222"), Ahead);
         assert_eq!(relate("1.0.0", "a", "0.99.99", "b"), Ahead);

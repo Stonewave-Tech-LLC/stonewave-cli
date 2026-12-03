@@ -434,3 +434,26 @@ fn a_program_in_a_system_folder_is_only_checked() {
         .unwrap_or(false);
     assert_eq!(v["replace_allowed"], !root);
 }
+
+#[test]
+fn the_same_version_from_another_commit_is_an_own_build_and_is_not_replaced() {
+    let s = Scratch::new("other-build");
+    let before = std::fs::read(s.program()).unwrap();
+    release(&s.rel(), "0.3.0", "cafe0123", b"x", &sha_hex(b"x"), 1);
+    let o = run(&s.program(), &s.rel(), &["update", "--check"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(out(&o).contains("Eigener Build 0.3.0"), "{}", out(&o));
+    assert!(out(&o).contains("veröffentlicht ist 0.3.0 (cafe0123)"));
+    let o = run(&s.program(), &s.rel(), &["update", "--check", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["relation"], "other_build");
+    assert_eq!(v["update_available"], false);
+    let o = run(&s.program(), &s.rel(), &["update"]);
+    assert_refused(
+        &s,
+        &before,
+        &o,
+        "Das ist ein eigener Build. Ersetzen nur mit dem Installer",
+    );
+}

@@ -29,7 +29,11 @@ you have. On Linux the only check is the SHA-256 over HTTPS, with the limit name
 `.exe` is renamed to `stonewave.exe.old-<number>` first and removed the next time). On a **server** install (root, `/usr/local/bin`) only `--check`
 works; `install.sh` replaces there. The menu has the same under **Werkzeug**, "Nach Updates suchen", and asks *Jetzt aktualisieren?* with *Nein* as the default.
 
-A build of unpublished code (a commit that is not in the manifest) is offered the release too, as the installers do for the same version from another commit.
+The same version from another commit is an own build: `--check` says "Eigener Build ..." (exit 0, `relation: other_build`) and `update` refuses (exit 3); replace such a build with the installer.
+
+### `STONEWAVE_UPDATE_TEST_DIR` (for tests)
+
+This environment variable makes `stonewave update` read `latest/manifest.txt` and `<version>/<file>` from a folder instead of stonewavetech.com. It exists for the tests and the release gate, is not in the help, and works in release builds too. It skips the HTTPS origin, so on Linux (where the checksum from that origin is the only protection) the folder is trusted as much as the site would be; on Windows and macOS the size, checksum and signature checks stay on, so a folder cannot bring a file that is not signed by the company. Do not set it for a real update.
 
 ## What the installer does
 
