@@ -81,10 +81,10 @@ fn read_hostname() -> Option<String> {
 
 /// "Ubuntu 24.04" from `/etc/os-release`, else the OS family.
 fn read_os() -> String {
-    if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
-        if let Some(os) = parse_os_release(&text) {
-            return os;
-        }
+    if let Ok(text) = std::fs::read_to_string("/etc/os-release")
+        && let Some(os) = parse_os_release(&text)
+    {
+        return os;
     }
     match std::env::consts::OS {
         "linux" => "Linux",

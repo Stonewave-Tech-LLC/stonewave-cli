@@ -91,17 +91,16 @@ impl World for Fake {
         self.log.push(format!("interactive {}", args.join(" ")));
         if args.get(1).map(String::as_str) == Some("connect")
             && (self.interactive_code == 0 || self.late_failure)
+            && let Some(n) = &self.sign_in_makes
         {
-            if let Some(n) = &self.sign_in_makes {
-                let s = self.snap.get_or_insert_with(snap);
-                let at = format!("2026-11-24T10:{:02}:00Z", self.log.len() % 60);
-                match s.agents.iter_mut().find(|a| a.name == *n) {
-                    Some(a) => a.connected_at = at,
-                    None => {
-                        let mut a = row(n);
-                        a.connected_at = at;
-                        s.agents.push(a);
-                    }
+            let s = self.snap.get_or_insert_with(snap);
+            let at = format!("2026-11-24T10:{:02}:00Z", self.log.len() % 60);
+            match s.agents.iter_mut().find(|a| a.name == *n) {
+                Some(a) => a.connected_at = at,
+                None => {
+                    let mut a = row(n);
+                    a.connected_at = at;
+                    s.agents.push(a);
                 }
             }
         }

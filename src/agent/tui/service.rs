@@ -324,10 +324,10 @@ pub fn install(
                 "-p".into(),
                 "Linger".into(),
             ],
-        ) {
-            if o.ok && o.stdout.contains("Linger=no") {
-                notes.push("The service stops when you log out. To keep it running, run once: loginctl enable-linger".into());
-            }
+        ) && o.ok
+            && o.stdout.contains("Linger=no")
+        {
+            notes.push("The service stops when you log out. To keep it running, run once: loginctl enable-linger".into());
         }
         Ok(notes)
     }

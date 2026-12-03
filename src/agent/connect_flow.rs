@@ -267,27 +267,27 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     );
 
     // what the person confirmed on the page wins over what the command line suggested
-    if let Some(confirmed) = Engine::parse(&grant.engine) {
-        if confirmed != engine {
-            ui.note(&format!(
-                "Wave has {} for this agent (the command line said {}): setting up {}.",
-                confirmed.label(),
-                engine.label(),
-                confirmed.label()
-            ));
-            engine = confirmed;
-            program = match engine::locate(engine, ctx.exec) {
-                Ok(p) => p,
-                Err(m) => {
-                    return stop(
-                        ui,
-                        &format!("Cannot connect {}", engine.label()),
-                        &m,
-                        "No key was made and nothing was changed. This sign-in is used up; run connect again.",
-                    );
-                }
-            };
-        }
+    if let Some(confirmed) = Engine::parse(&grant.engine)
+        && confirmed != engine
+    {
+        ui.note(&format!(
+            "Wave has {} for this agent (the command line said {}): setting up {}.",
+            confirmed.label(),
+            engine.label(),
+            confirmed.label()
+        ));
+        engine = confirmed;
+        program = match engine::locate(engine, ctx.exec) {
+            Ok(p) => p,
+            Err(m) => {
+                return stop(
+                    ui,
+                    &format!("Cannot connect {}", engine.label()),
+                    &m,
+                    "No key was made and nothing was changed. This sign-in is used up; run connect again.",
+                );
+            }
+        };
     }
 
     // ---- where is Wave?

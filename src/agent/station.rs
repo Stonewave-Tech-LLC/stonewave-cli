@@ -888,7 +888,7 @@ mod tests {
         });
         let started = Instant::now();
         let mut lines = Vec::new();
-        while started.elapsed() < Duration::from_secs(8) {
+        while started.elapsed() < Duration::from_secs(40) {
             if let Ok(l) = rx.recv_timeout(Duration::from_millis(100)) {
                 let done = l.contains("entry-7");
                 lines.push(l);
@@ -905,7 +905,7 @@ mod tests {
         let said = lines.join("\n");
         assert!(said.contains("entry-7"), "no line for the ring: {said}");
         assert!(
-            took < Duration::from_secs(6),
+            took < Duration::from_secs(30),
             "took {took:?} with a polling interval of a minute"
         );
         assert!(

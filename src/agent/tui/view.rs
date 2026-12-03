@@ -939,12 +939,12 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
             keys = "Enter zurück zum Menü";
         }
     }
-    if matches!(w.step, Step::Mode | Step::Engine | Step::Rooms) {
-        if let Some((l, m)) = &w.message {
-            o.push(String::new());
-            for line in wrap(m, p.w.saturating_sub(2)) {
-                o.push(p.level(*l, &line));
-            }
+    if matches!(w.step, Step::Mode | Step::Engine | Step::Rooms)
+        && let Some((l, m)) = &w.message
+    {
+        o.push(String::new());
+        for line in wrap(m, p.w.saturating_sub(2)) {
+            o.push(p.level(*l, &line));
         }
     }
     (o, keys)

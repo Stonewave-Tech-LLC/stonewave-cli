@@ -36,7 +36,7 @@ pub fn encode_url(data: &[u8]) -> String {
 fn decode_with(alphabet: &[u8; 64], text: &str, padded: bool) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
     let body = if padded {
-        if bytes.len() % 4 != 0 {
+        if !bytes.len().is_multiple_of(4) {
             return None;
         }
         let pads = bytes.iter().rev().take_while(|&&b| b == b'=').count();

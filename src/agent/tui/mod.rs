@@ -496,12 +496,12 @@ impl World for Real {
             Some(n) => KeySource::Env(n.to_owned()),
             None => KeySource::File(self.dirs.key_file(agent)),
         };
-        if let Some(n) = key_env {
-            if !model::real_env_probe(n) {
-                return Err(format!(
-                    "Die Variable {n} ist in dieser Shell nicht gesetzt. Beende das Menü und starte es durch den Befehl deines Secret-Stores."
-                ));
-            }
+        if let Some(n) = key_env
+            && !model::real_env_probe(n)
+        {
+            return Err(format!(
+                "Die Variable {n} ist in dieser Shell nicht gesetzt. Beende das Menü und starte es durch den Befehl deines Secret-Stores."
+            ));
         }
         let key = station_run::load_key(&src, &|n| std::env::var(n).ok())
             .map_err(|e| format!("Der Schlüssel ist nicht lesbar: {}", scrub(&e)))?;

@@ -114,7 +114,7 @@ pub fn frame(mode: ColorMode, crest: Option<f32>) -> Vec<String> {
     }
 
     let mut lines = Vec::with_capacity(ROWS + 1);
-    for pair in canvas.chunks_exact(2) {
+    for pair in canvas.as_chunks::<2>().0 {
         let mut s = String::new();
         for (&top, &bottom) in pair[0].iter().zip(&pair[1]) {
             match (top, bottom) {

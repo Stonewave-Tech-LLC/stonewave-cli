@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c rustfmt && rustup default stable
+      - run: cargo fmt --all -- --check
+
+  check:
+    name: clippy + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      TERM: xterm-256color
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+        shell: bash
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ matrix.os }}-stable-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ matrix.os }}-stable-
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test --all-targets 2>&1 | tee test.log
+        shell: bash
+      - name: unix-only suites really ran
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          # Each suite must report at least one passed test; "Running" alone also appears with 0 tests.
+          sed 's/\x1b\[[0-9;]*m//g' test.log > test.plain.log
+          for suite in menu_pty station_e2e; do
+            result=$(awk -v s="tests/$suite.rs" 'index($0, s) && /Running/ { f = 1; next } f && /^test result:/ { print; exit }' test.plain.log)
+            echo "$suite: ${result:-no result}"
+            if ! echo "$result" | grep -qE '^test result: ok\. [1-9][0-9]* passed'; then
+              echo "$suite did not run any test"
+              exit 1
+            fi
+          done
+
+  msrv:
+    name: MSRV 1.88 build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88 --profile minimal
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-msrv-1.88-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-msrv-1.88-
+      - run: cargo +1.88 build --locked --all-targets
+
+  smoke:
+    name: smoke (linux release)
+    runs-on: ubuntu-latest
+    needs: [check]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-smoke-stable-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-smoke-stable-
+      - run: cargo build --release
+      - name: version and help
+        run: |
+          ./target/release/stonewave --version
+          ./target/release/stonewave --help
+      - name: doctor --json is valid JSON
+        run: |
+          # doctor may exit non-zero on a runner when a check fails; only the JSON must be valid.
+          ./target/release/stonewave doctor --json > doctor.json || echo "doctor exit code: $?"
+          python3 -m json.tool doctor.json
+
+  # Installer tests. Not run on macOS for now: the sh test is Linux-only (GNU script/sha256sum).
+  installers:
+    name: installers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: user install test (sh)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sh scripts/test-user-install.sh 2>&1 | tee installer.log
+          # The script exits 0 on its skip paths (not Linux, root), so require its final count.
+          if ! grep -qE '^[1-9][0-9]* passed, 0 failed$' installer.log; then
+            echo "installer test did not run; a skip must not count as a pass"
+            exit 1
+          fi
+      - name: user install test (PowerShell)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-user-install.ps1

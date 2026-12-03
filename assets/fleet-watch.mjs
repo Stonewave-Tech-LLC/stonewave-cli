@@ -11,7 +11,7 @@
 // What it remembers (next number, tasks already told) goes into a small file, so a restart prints nothing twice.
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -353,4 +353,6 @@ async function main() {
   return watch({ url: s.url, key: s.key, session: a.session, once: a.once, stream: a.stream, fromStart: a.fromStart, intervalMs: a.intervalMs, statePath: a.statePath || defaultStatePath(s.url, s.key), stopped: () => stop });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().then((c) => { process.exitCode = c; });
+// realpath on both sides: a symlinked folder (macOS /tmp and /var) must not stop the script from running
+const isMain = () => { try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; } catch { return false; } };
+if (process.argv[1] && isMain()) main().then((c) => { process.exitCode = c; });

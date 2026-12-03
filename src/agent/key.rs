@@ -264,13 +264,13 @@ fn open_new(path: &Path, _mode: u32) -> io::Result<fs::File> {
 /// after the write is returned as a warning, because the private folder already keeps others out.
 pub fn write_private_file(path: &Path, data: &[u8], acl: &Acl<'_>) -> io::Result<Option<String>> {
     atomic_write(path, data, 0o600)?;
-    if cfg!(windows) {
-        if let Err(e) = icacls(acl, path, false) {
-            return Ok(Some(format!(
-                "could not tighten the rights of {}: {e}",
-                path.display()
-            )));
-        }
+    if cfg!(windows)
+        && let Err(e) = icacls(acl, path, false)
+    {
+        return Ok(Some(format!(
+            "could not tighten the rights of {}: {e}",
+            path.display()
+        )));
     }
     Ok(None)
 }
@@ -583,6 +583,11 @@ mod tests {
                 .lines()
                 .map(str::trim)
                 .filter(|l| l.contains(":(") && l.contains(')'))
+                // SYSTEM and the Administrators group can always get in on Windows, and an elevated process (such as a CI
+                // runner) gets them as explicit default entries that `/inheritance:r` leaves alone; this test is about no other account.
+                .filter(|l| {
+                    !l.contains("NT AUTHORITY\\SYSTEM:") && !l.contains("BUILTIN\\Administrators:")
+                })
                 .collect();
             assert_eq!(entries.len(), 1, "only one account: {:?}", out.stdout);
             assert!(
