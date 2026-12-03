@@ -320,7 +320,8 @@ fn main() -> ExitCode {
                 return agent::menu::main(false, lang);
             }
             if on_terminal {
-                if req.lang.is_some() {
+                // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
+                if req.lang == Some(agent::menu::Lang::En) {
                     eprintln!(
                         "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\nTry `stonewave --help`."
                     );

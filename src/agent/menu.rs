@@ -187,8 +187,8 @@ pub fn render(
         for a in agents {
             let station = match (lang, a.paused, a.station_started) {
                 (Lang::De, true, _) => format!("Station: {}", w::STATION_PAUSED),
-                (Lang::De, false, true) => "Station: hat schon gelaufen".to_owned(),
-                (Lang::De, false, false) => format!("Station: {}", w::NO_STATION),
+                (Lang::De, false, true) => "Station: ist schon gelaufen".to_owned(),
+                (Lang::De, false, false) => "Station: noch nicht gestartet".to_owned(),
                 (Lang::En, true, _) => "station paused".to_owned(),
                 (Lang::En, false, true) => "station has run".to_owned(),
                 (Lang::En, false, false) => "station not started".to_owned(),
@@ -211,7 +211,7 @@ pub fn render(
     }
     match lang {
         Lang::De => {
-            o.push_str("\n  [Nummer] dieses Programm verbinden     [c] die Verbindung zu Wave prüfen     [d] zeigen, was ein Weckruf starten würde\n");
+            o.push_str("\n  [Nummer] ein Programm verbinden     [c] die Verbindung zu Wave prüfen     [d] zeigen, was ein Weckruf starten würde\n");
             o.push_str(&format!(
                 "  [s] die Station hier starten (sie läuft weiter; Strg-C beendet sie)     [q] {}\n",
                 w::QUIT
@@ -323,7 +323,7 @@ pub fn converse(
                     match lang {
                         Lang::De => writeln!(
                             out,
-                            "\n  Starte die Station für {a}. Strg-C beendet sie; damit sie weiterläuft, richte einen Dienst ein (siehe docs/station.md).\n"
+                            "\n  Die Station für {a} startet. Strg-C beendet sie; damit sie weiterläuft, richte einen Dienst ein (siehe docs/station.md).\n"
                         )?,
                         Lang::En => writeln!(
                             out,

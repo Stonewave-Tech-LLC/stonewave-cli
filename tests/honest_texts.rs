@@ -63,16 +63,15 @@ fn commands_in(text: &str) -> BTreeSet<Vec<String>> {
     while let Some(at) = text[from..].find(needle) {
         let start = from + at;
         from = start + needle.len();
-        // Only where it is written as a command: in backticks or quotes, after `sudo `, after `$ `, or at the start of a line.
-        // Prose ("a stonewave marker"), paths (`/var/lib/stonewave `) and names (`x-stonewave `) are not commands.
+        // Anywhere it stands as a word: at the start of a text or line, after a space, a colon, a bracket or a quote. Inside
+        // a path (`/var/lib/stonewave `), a name (`x-stonewave `) or a word it is not a command. Prose that starts with the
+        // program's name ("a stonewave marker") is read too; the words that follow there are in PROSE below, so a screen
+        // that writes "Protokoll: stonewave log" or "mit stonewave log" is still caught.
         let before = &text[..start];
-        let as_command = match before.chars().next_back() {
-            None | Some('`' | '"' | '\n') => true,
-            Some(' ') => {
-                before.ends_with("sudo ") || before.ends_with("$ ") || before.ends_with("  ")
-            }
-            _ => false,
-        };
+        let as_command = matches!(
+            before.chars().next_back(),
+            None | Some('`' | '"' | '\'' | '\n' | ' ' | ':' | '(' | '[')
+        );
         if !as_command {
             continue;
         }
@@ -99,7 +98,10 @@ fn commands_in(text: &str) -> BTreeSet<Vec<String>> {
         };
         words.truncate(depth);
         // a sentence that starts with the program's name ("stonewave is not installed ...") is prose, not a command
-        const PROSE: [&str; 8] = ["is", "was", "has", "does", "can", "will", "needs", "and"];
+        const PROSE: [&str; 14] = [
+            "is", "was", "has", "does", "can", "cannot", "will", "needs", "and", "itself", "begin",
+            "end", "block", "marker",
+        ];
         if words.first().is_some_and(|w| !PROSE.contains(&w.as_str())) {
             found.insert(words);
         }
@@ -109,11 +111,16 @@ fn commands_in(text: &str) -> BTreeSet<Vec<String>> {
 
 #[test]
 fn the_finder_reads_commands_and_leaves_prose_alone() {
-    let t = "Run `sudo stonewave setup --dry-run` or `stonewave agent station run --agent x`, then a stonewave status marker. See /var/lib/stonewave and Stonewave connect. `stonewave agent --help` and sudo stonewave";
+    let t = "Run `sudo stonewave setup --dry-run` or `stonewave agent station run --agent x`, then a stonewave begin marker. See /var/lib/stonewave and Stonewave connect. `stonewave agent --help` and sudo stonewave";
     let got: Vec<String> = commands_in(t).iter().map(|w| w.join(" ")).collect();
     // the line the connect demo used to show: a column of text, then a command that does not exist
     assert!(commands_in("Log          stonewave log").contains(&vec!["log".to_owned()]));
     assert!(commands_in(r#"m.fg(pal::CYAN, "stonewave log")"#).contains(&vec!["log".to_owned()]));
+    // written as prose on a screen, it is still a command the person would type
+    assert!(commands_in("Protokoll: stonewave log").contains(&vec!["log".to_owned()]));
+    assert!(
+        commands_in("q beenden · Protokoll mit stonewave log").contains(&vec!["log".to_owned()])
+    );
     assert_eq!(got, ["agent", "agent station run", "setup"], "{got:?}");
 }
 
@@ -224,6 +231,25 @@ fn the_help_says_what_is_real_and_what_is_a_demo() {
             "{real} is real: {t}"
         );
     }
+    // and every word the "Real" line lists is a command the parser knows (a word added there must exist)
+    let real_line = t
+        .lines()
+        .find(|l| l.starts_with("Real"))
+        .expect("a real line");
+    let listed = real_line
+        .split_once("):")
+        .expect("a list after the colon")
+        .1;
+    let mut n = 0;
+    for item in listed.split(',') {
+        let word = item.trim().trim_end_matches('…').trim();
+        assert!(
+            exists(&home.0, &[word.to_owned()]),
+            "the help lists `{word}` as real, which does not exist"
+        );
+        n += 1;
+    }
+    assert!(n >= 8, "read the real line: {real_line}");
     let demo = t
         .lines()
         .find(|l| l.starts_with("Demo only"))
