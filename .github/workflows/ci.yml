@@ -151,3 +151,32 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-user-install.ps1
+
+  # The static Linux program of a release, built and run on Linux from the exact commit (on a push to main: that commit). The artifact is what
+  # scripts/release-bundle.sh takes as --x86_64-linux; nothing is published from here.
+  linux-release:
+    name: linux release build (musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -t x86_64-unknown-linux-musl && rustup default stable
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: the build is static, runs and names its version and commit
+        run: |
+          b=target/x86_64-unknown-linux-musl/release/stonewave
+          file "$b"
+          file "$b" | grep -Eq 'statically linked|static-pie linked'
+          v=$("$b" --version)
+          want="stonewave $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1) ($(git rev-parse --short=8 HEAD))"
+          echo "$v"
+          [ "$v" = "$want" ] || { echo "expected: $want"; exit 1; }
+          "$b" doctor --json > /dev/null || true
+          sha256sum "$b"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stonewave-x86_64-linux
+          path: target/x86_64-unknown-linux-musl/release/stonewave
+          retention-days: 14
+          if-no-files-found: error
