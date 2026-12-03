@@ -35,9 +35,9 @@ fn snap() -> Snapshot {
         root: false,
         os: Os::Linux,
         exe: "/opt/sw/stonewave".into(),
-        home: "/home/neo".into(),
-        config_dir: "/home/neo/.config/wave".into(),
-        state_dir: "/home/neo/.local/state/wave".into(),
+        home: "/home/person".into(),
+        config_dir: "/home/person/.config/wave".into(),
+        state_dir: "/home/person/.local/state/wave".into(),
         wave_hint: Some("https://wave.test".into()),
         claude: Some("/usr/bin/claude".into()),
         path_env: Some("/usr/bin".into()),
@@ -1070,7 +1070,7 @@ fn the_station_with_the_usual_settings_takes_one_screen_and_one_enter() {
     let screen = r.screen();
     for needle in [
         "alle 3: Team room, Company room, Random",
-        "/home/neo/wave-agents/ops-bot",
+        "/home/person/wave-agents/ops-bot",
         "https://wave.test",
         "20 Min · 40 Züge · 2 USD",
         "ohne Befehls-Werkzeuge",
@@ -1085,7 +1085,7 @@ fn the_station_with_the_usual_settings_takes_one_screen_and_one_enter() {
     // the preview ran, was clean, was saved, and the next question is the service (default Nein)
     let calls = r.calls();
     assert!(
-        calls[2].starts_with("capture agent station run --agent ops-bot --wave https://wave.test --workdir /home/neo/wave-agents/ops-bot --rooms room-1,room-2,room-3 --claude /usr/bin/claude --dry-run"),
+        calls[2].starts_with("capture agent station run --agent ops-bot --wave https://wave.test --workdir /home/person/wave-agents/ops-bot --rooms room-1,room-2,room-3 --claude /usr/bin/claude --dry-run"),
         "{calls:?}"
     );
     assert_eq!(calls[3], "save ops-bot");
@@ -1309,9 +1309,9 @@ fn where_there_is_no_service_installer_the_simple_way_ends_with_a_hint() {
     let mut s = snap();
     s.os = Os::Windows;
     s.home = if cfg!(windows) {
-        "C:\\Users\\neo"
+        "C:\\Users\\person"
     } else {
-        "/home/neo"
+        "/home/person"
     }
     .into();
     let mut r = Rig::with(s);
@@ -1337,7 +1337,7 @@ fn a_mac_gets_a_launch_agent_and_the_question_says_so() {
     let mut s = snap();
     s.os = Os::Mac;
     let mut a = with_profile(row("claude"));
-    a.profile.as_mut().unwrap().workdir = "/Users/neo/wave-agents/claude".into();
+    a.profile.as_mut().unwrap().workdir = "/Users/person/wave-agents/claude".into();
     s.agents = vec![a.clone()];
     let mut r = Rig::with(s);
     open_action(&mut r, &a, AgentAction::InstallService);

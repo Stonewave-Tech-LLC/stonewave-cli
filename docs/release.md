@@ -83,8 +83,8 @@ fail here, which is the point.
 
 ## Putting it online
 
-The folder is deployed by Ace to the web server, **outside the site's git repository** (binaries do not belong in git), so that
-`https://stonewavetech.com/cli/...` serves it as plain static files, only after Neo's yes:
+The folder is deployed by operations to the web server, **outside the site's git repository** (binaries do not belong in git), so that
+`https://stonewavetech.com/cli/...` serves it as plain static files, only after the company's explicit approval:
 
 - `install.sh`, `install.ps1`, `latest/manifest.txt`: `Cache-Control: no-cache` (they change; `latest` must never be stale)
 - `<version>/...`: long cache is fine (they never change); `Content-Type: application/octet-stream` for the programs, `text/plain; charset=utf-8` for
