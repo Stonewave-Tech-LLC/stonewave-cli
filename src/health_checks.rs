@@ -547,10 +547,10 @@ pub fn is_private(addr: &str) -> bool {
     if a.starts_with("169.254.") || a.to_ascii_lowercase().starts_with("fe80") {
         return true;
     }
-    if let Some(rest) = a.strip_prefix("172.") {
-        if let Some(second) = rest.split('.').next().and_then(|s| s.parse::<u8>().ok()) {
-            return (16..=31).contains(&second);
-        }
+    if let Some(rest) = a.strip_prefix("172.")
+        && let Some(second) = rest.split('.').next().and_then(|s| s.parse::<u8>().ok())
+    {
+        return (16..=31).contains(&second);
     }
     false
 }
