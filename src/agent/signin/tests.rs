@@ -47,6 +47,16 @@ struct World {
     refuse_refresh: bool,
     /// The account does not answer.
     account_down: bool,
+    /// The device code answer is refused with this error code (400).
+    refuse_start: Option<&'static str>,
+    /// The approval carries Wave's address.
+    wave_url: bool,
+    /// The renewal token that is live now.
+    rt_live: RefCell<String>,
+    /// The session ended in the account (only the renewal token ends it).
+    session_ended: RefCell<bool>,
+    /// The approval carries a token of this length instead.
+    long_token: Option<usize>,
 }
 
 type Shared = Rc<World>;
@@ -77,6 +87,7 @@ impl World {
     fn new() -> World {
         World {
             valid: RefCell::new(TOKEN.to_owned()),
+            rt_live: RefCell::new(RT1.to_owned()),
             with_refresh: true,
             ..World::default()
         }
@@ -112,6 +123,9 @@ impl World {
             }
             return match (method, path) {
                 ("POST", "/v1/device/code") => {
+                    if let Some(c) = self.refuse_start {
+                        return reply(400, json!({"error": c}));
+                    }
                     assert_eq!(
                         body_json["purpose"], "cli",
                         "the sign-in asks for a CLI token"
@@ -131,13 +145,23 @@ impl World {
                     if self.with_refresh {
                         v["refresh_token"] = json!(RT1);
                     }
+                    if self.wave_url {
+                        v["wave_url"] = json!("https://wave.test");
+                    }
+                    if let Some(n) = self.long_token {
+                        v["access_token"] = json!("a".repeat(n));
+                    }
                     reply(200, v)
                 }
                 ("POST", "/v1/auth/refresh") => {
-                    if self.refuse_refresh || body_json["refresh_token"] != RT1 {
+                    if self.refuse_refresh
+                        || *self.session_ended.borrow()
+                        || body_json["refresh_token"] != self.rt_live.borrow().as_str()
+                    {
                         return reply(401, json!({"error": {"code": "refresh_invalid"}}));
                     }
                     *self.valid.borrow_mut() = TOKEN2.to_owned();
+                    *self.rt_live.borrow_mut() = RT2.to_owned();
                     reply(
                         200,
                         json!({"access_token": TOKEN2, "refresh_token": RT2, "expires_in": 900}),
@@ -146,6 +170,10 @@ impl World {
                 ("POST", "/v1/auth/logout") => {
                     if bearer == Some(self.valid.borrow().as_str()) {
                         *self.valid.borrow_mut() = String::new();
+                        // like the real account: the session ends only with its renewal token
+                        if body_json["refresh_token"] == self.rt_live.borrow().as_str() {
+                            *self.session_ended.borrow_mut() = true;
+                        }
                         reply(200, json!({"ok": true}))
                     } else {
                         reply(401, json!({"error": {"code": "token_invalid"}}))
@@ -422,12 +450,7 @@ fn declined_expired_and_a_dead_account_end_with_a_sentence_and_store_nothing() {
     let rig = Rig::new(w);
     let mut ui = TestUi::new(&[]);
     assert_eq!(rig.login(&mut ui), Outcome::Failed);
-    assert!(
-        ui.has(Kind::Fail, "ließ sich nicht starten"),
-        "{}",
-        ui.text()
-    );
-    assert!(ui.has(Kind::Note, "nicht erreichbar"), "{}", ui.text());
+    assert!(ui.has(Kind::Fail, "nicht erreichbar"), "{}", ui.text());
     assert!(rig.vault.names().is_empty());
 }
 
@@ -650,6 +673,7 @@ fn an_old_access_token_is_renewed_once_and_the_new_pair_replaces_the_old() {
         .filter(|r| r.ends_with("/v1/auth/refresh"))
         .count();
     assert_eq!(renewals, 1);
+    assert_no_secret("the files after a renewal", &rig.files());
     // the body of the renewal names this computer, not the person
     let log = rig.world.log.borrow();
     let body = log
@@ -695,6 +719,10 @@ fn logout_deletes_everything_locally_and_ends_the_sign_in_in_the_account() {
     assert_eq!(last.2.as_deref(), Some(TOKEN));
     drop(log);
     assert_eq!(rig.world.valid.borrow().as_str(), "");
+    assert!(
+        *rig.world.session_ended.borrow(),
+        "the renewal token was sent, so the session is over"
+    );
     assert_eq!(state(&rig.vault, 0), State::SignedOut);
     assert_no_secret("the screen", &ui.text());
     // signed out again: the reads say so
@@ -765,5 +793,178 @@ fn the_command_line_words() {
             .account
             .as_deref(),
         Some("https://a.test")
+    );
+}
+
+// ------------------------------------------------------------------ review fixes
+
+fn expire_access(rig: &Rig) {
+    // the access token ran out: Wave and the account refuse it; the stored facts say so too
+    *rig.world.valid.borrow_mut() = "something-else-entirely-0000".into();
+    let mut i = Info::parse(&rig.vault.get(INFO).unwrap().unwrap()).unwrap();
+    i.expires_at = "2001-01-01T00:00:00Z".into();
+    rig.vault.set(INFO, &i.to_json()).unwrap();
+}
+
+#[test]
+fn logout_after_expiry_renews_first_and_ends_the_session_with_the_renewal_token() {
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    expire_access(&rig);
+    // the fake accepts the renewed access token at logout
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.logout(&mut ui), Outcome::Done);
+    assert!(ui.has(Kind::Ok, "im Konto beendet"), "{}", ui.text());
+    assert!(*rig.world.session_ended.borrow());
+    let reqs = rig.world.requests();
+    let n = reqs.len();
+    assert!(
+        reqs[n - 2].ends_with("/v1/auth/refresh") && reqs[n - 1].ends_with("/v1/auth/logout"),
+        "{reqs:?}"
+    );
+    let log = rig.world.log.borrow();
+    let body = log.last().unwrap().3.clone().unwrap();
+    assert!(
+        body.contains(RT2),
+        "the logout names the renewal token: {body}"
+    );
+    drop(log);
+    assert!(rig.vault.names().is_empty());
+    assert_no_secret("the screen", &ui.text());
+}
+
+#[test]
+fn a_401_at_logout_is_never_reported_as_ended() {
+    let mut w = World::new();
+    w.with_refresh = false;
+    let rig = Rig::new(w);
+    rig.login(&mut TestUi::new(&[]));
+    expire_access(&rig);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.logout(&mut ui), Outcome::Failed);
+    assert!(!ui.text().contains("im Konto beendet"), "{}", ui.text());
+    assert!(ui.has(Kind::Warn, "nicht beenden"), "{}", ui.text());
+    assert!(ui.has(Kind::Warn, "60 Tagen"), "{}", ui.text());
+    assert!(!*rig.world.session_ended.borrow());
+    assert!(rig.vault.names().is_empty());
+}
+
+#[test]
+fn a_logout_without_the_renewal_token_in_the_body_would_not_end_the_session() {
+    // the fake models the account: a 200 without the renewal token revokes only the access token
+    let rig = Rig::new(World::new());
+    let r = rig.world.serve(
+        "POST",
+        "https://account.test/v1/auth/logout",
+        Some("x"),
+        Some("{}"),
+    );
+    assert_eq!(r.unwrap().status, 401);
+    *rig.world.valid.borrow_mut() = TOKEN.into();
+    let r = rig.world.serve(
+        "POST",
+        "https://account.test/v1/auth/logout",
+        Some(TOKEN),
+        Some("{}"),
+    );
+    assert_eq!(r.unwrap().status, 200);
+    assert!(!*rig.world.session_ended.borrow());
+}
+
+#[test]
+fn every_account_refusal_while_signing_in_is_one_german_sentence() {
+    let mut w = World::new();
+    w.refuse_start = Some("invalid_request");
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(
+        ui.has(
+            Kind::Fail,
+            "Anmelden geht noch nicht: Das Konto bietet die Anmeldung für die CLI noch nicht an."
+        ),
+        "{}",
+        ui.text()
+    );
+    assert!(!ui.text().contains("invalid_request"), "{}", ui.text());
+    for (e, want) in [
+        (ConnectError::Server("server_error".into()), "abgelehnt"),
+        (
+            ConnectError::Server("too many tries from this address; wait a few minutes".into()),
+            "Zu viele Versuche",
+        ),
+        (
+            ConnectError::Protocol("words missing".into()),
+            "neueste Version",
+        ),
+        (ConnectError::Network("x".into()), "nicht erreichbar"),
+    ] {
+        let s = account_sentence(&e);
+        assert!(s.contains(want), "{s}");
+        assert!(
+            !s.contains("words missing") && !s.contains("server_error"),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn without_a_wave_address_from_anywhere_the_sign_in_refuses_and_stores_nothing() {
+    let rig = Rig::new(World::new());
+    let mut o = rig.opts();
+    o.wave = None;
+    let mut ui = TestUi::new(&[]);
+    let out = rig.with(|ctx| login(ctx, &mut ui, &rig.vault, &o)).unwrap();
+    assert_eq!(out, Outcome::Failed);
+    assert!(
+        ui.has(Kind::Note, "nicht gesagt, wo Wave ist"),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.text().contains("--wave"));
+    assert!(rig.vault.names().is_empty());
+    assert!(
+        !rig.world.requests().iter().any(|r| r.contains("wave.test")),
+        "the token went nowhere"
+    );
+}
+
+#[test]
+fn the_address_the_account_sends_is_used_and_a_flag_beats_it() {
+    let mut w = World::new();
+    w.wave_url = true;
+    let rig = Rig::new(w);
+    let mut o = rig.opts();
+    o.wave = None;
+    let mut ui = TestUi::new(&[]);
+    let out = rig.with(|ctx| login(ctx, &mut ui, &rig.vault, &o)).unwrap();
+    assert_eq!(out, Outcome::Done, "{}", ui.text());
+    assert!(
+        rig.vault
+            .get(INFO)
+            .unwrap()
+            .unwrap()
+            .contains("https://wave.test")
+    );
+}
+
+#[test]
+fn a_token_too_long_for_the_keychain_is_a_sentence_not_a_silent_drop() {
+    let mut w = World::new();
+    w.long_token = Some(crate::connect::MAX_CLI_TOKEN + 10);
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(ui.has(Kind::Fail, "zu lang"), "{}", ui.text());
+    assert!(rig.vault.names().is_empty());
+    // exactly the limit still fits
+    let mut w = World::new();
+    w.long_token = Some(crate::connect::MAX_CLI_TOKEN);
+    *w.valid.borrow_mut() = "a".repeat(crate::connect::MAX_CLI_TOKEN);
+    let rig = Rig::new(w);
+    assert_eq!(rig.login(&mut TestUi::new(&[])), Outcome::Done);
+    assert_eq!(
+        rig.vault.get(ACCESS).unwrap().unwrap().len(),
+        crate::connect::MAX_CLI_TOKEN
     );
 }

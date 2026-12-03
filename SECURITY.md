@@ -61,7 +61,8 @@ This tool will give software agents scoped access to servers, so we take reports
   without a session bus, a locked keychain that does not answer within 10 seconds, `STONEWAVE_KEYCHAIN=off`) nothing is stored: `login` says so, and `whoami` and
   `company show` sign in for that one call on a terminal and refuse to ask anybody else. When Wave answers 401 the CLI renews once with the renewal token
   (`POST /v1/auth/refresh`); a renewal token is used once and replaced. `logout` deletes the three entries first and then asks the account to end the sign-in
-  (`POST /v1/auth/logout`); if the account cannot be reached it says so and the token runs out by itself. `whoami` and `company show` only send `GET` to
+  (`POST /v1/auth/logout`, with the renewal token in the body, because the account ends a session only for that token; an access token that ran out is
+  renewed first). Only a 200 or 204 counts as "ended"; a 401 or an unreachable account is reported as not ended, and the tokens then run out by themselves. `whoami` and `company show` only send `GET` to
   `/v1/cli/me` and `/v1/cli/company`; a 401 or 403 becomes one German sentence, never a code.
 - `status` and `doctor` read local files and run report-only commands; `doctor` also opens one TCP connection to
   `account.stonewavetech.com:443` without sending data.

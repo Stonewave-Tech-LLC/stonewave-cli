@@ -353,6 +353,10 @@ impl Token {
         token_shaped(s).then(|| Token(s.to_owned()))
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub(crate) fn secret(&self) -> &str {
         &self.0
     }
@@ -493,7 +497,9 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str, ConnectError> {
 }
 
 /// The longest token the CLI keeps: the Windows Credential Manager takes about 1280 characters per entry.
-pub(crate) const MAX_CLI_TOKEN: usize = 1280;
+pub(crate) const MAX_CLI_TOKEN: usize = 2560;
+/// What a poll answer may carry for a CLI token before it is refused outright; between the two limits the sign-in says "too long to keep".
+const MAX_CLI_TOKEN_SEEN: usize = 4096;
 
 pub(crate) fn token_shaped(s: &str) -> bool {
     (20..=MAX_CLI_TOKEN).contains(&s.len())
@@ -674,9 +680,9 @@ pub fn poll_once_as(
             str_field(&v, "access_token")?,
             |c| c.is_ascii_alphanumeric() || "-_.".contains(c),
             20,
-            // a CLI token must fit one entry of the Windows Credential Manager (about 1280 characters)
+            // a CLI token over MAX_CLI_TOKEN is read, so the sign-in can say that it cannot be kept
             if purpose == Purpose::Cli {
-                MAX_CLI_TOKEN
+                MAX_CLI_TOKEN_SEEN
             } else {
                 2048
             },
@@ -723,7 +729,12 @@ pub fn poll_once_as(
                     refresh_token: v
                         .get("refresh_token")
                         .and_then(Value::as_str)
-                        .and_then(Token::parse),
+                        .filter(|t| {
+                            (20..=MAX_CLI_TOKEN_SEEN).contains(&t.len())
+                                && t.chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                        })
+                        .map(|t| Token(t.to_owned())),
                     expires_in: v.get("expires_in").and_then(Value::as_u64),
                     wave_url: v
                         .get("wave_url")
@@ -1499,7 +1510,10 @@ mod tests {
             (Some(900), Some("https://wave.test"))
         );
         // a token that would not fit the Windows Credential Manager is refused, as is a token with odd characters
-        let long = format!(r#"{{"access_token":"{}"}}"#, "a".repeat(MAX_CLI_TOKEN + 1));
+        let long = format!(
+            r#"{{"access_token":"{}"}}"#,
+            "a".repeat(MAX_CLI_TOKEN_SEEN + 1)
+        );
         assert!(matches!(poll(&long), Err(ConnectError::Protocol(_))));
         assert!(poll(r#"{"access_token":"aaaaaaaaaaaaaaaa bbbbbbbbbbbbbbb"}"#).is_err());
         // the server sign-in still wants its company

@@ -26,12 +26,18 @@ impl Home {
     }
 
     fn command(&self) -> Command {
+        let tmp = self.0.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
         c.env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
             .env("APPDATA", self.0.join("roaming"))
             .env("LOCALAPPDATA", self.0.join("local"))
             .env("STONEWAVE_KEYCHAIN", "off")
+            // whatever the program writes to a temporary folder lands here, where the test looks
+            .env("TMPDIR", &tmp)
+            .env("TMP", &tmp)
+            .env("TEMP", &tmp)
             .env("STONEWAVE_NO_ANIM", "1")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("NO_COLOR")

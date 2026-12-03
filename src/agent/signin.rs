@@ -18,7 +18,9 @@ use super::timefmt;
 use super::ui::Ui;
 use super::vault::{Keychain, Vault, VaultError};
 use super::{Ctx, Timing, exec, real_http};
-use crate::connect::{self, Account, ConnectError, Purpose, Token, Wait, error_code, tame};
+use crate::connect::{
+    self, Account, ConnectError, MAX_CLI_TOKEN, Purpose, Token, Wait, error_code, tame,
+};
 use crate::flow::{Host, Outcome};
 use crate::term;
 
@@ -287,12 +289,26 @@ pub struct Opts {
     pub env: fn(&str) -> Option<String>,
 }
 
-fn wave_address(o: &Opts, grant: Option<&str>, stored: Option<&str>) -> Result<Account, String> {
+/// Where Wave is: `--wave` or `STONEWAVE_WAVE_URL`, else what the account says. There is no built-in address: a guess could send the token to the wrong place.
+fn wave_address(o: &Opts, grant: Option<&str>) -> Result<Account, String> {
     if let Some(w) = &o.wave {
         return Ok(w.clone());
     }
-    let from = grant.or(stored).unwrap_or(super::tui::model::DEFAULT_WAVE);
-    Account::parse_as("Wave", from).map_err(|e| e.to_string())
+    let Some(from) = grant else {
+        return Err("Das Konto hat nicht gesagt, wo Wave ist. Gib die Adresse mit --wave an (oder setze STONEWAVE_WAVE_URL).".into());
+    };
+    Account::parse_as("Wave", from).map_err(|_| "Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar. Gib sie mit --wave an.".to_owned())
+}
+
+/// One plain German sentence for whatever the account refused or did wrong while signing in; never a raw code.
+fn account_sentence(e: &ConnectError) -> String {
+    match e {
+        ConnectError::Network(_) => "Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
+        ConnectError::Server(c) if c == "invalid_request" => "Anmelden geht noch nicht: Das Konto bietet die Anmeldung für die CLI noch nicht an.".into(),
+        ConnectError::Server(m) if m.contains("too many") => "Zu viele Versuche von dieser Adresse. Warte ein paar Minuten und versuche es noch einmal.".into(),
+        ConnectError::Server(_) => "Das Konto hat das Anmelden abgelehnt. Versuche es später noch einmal.".into(),
+        ConnectError::Protocol(_) | ConnectError::BadAddress(_) => "Das Konto hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
+    }
 }
 
 fn stop(ui: &mut dyn Ui, what: &str, detail: &str) -> term::Result<Outcome> {
@@ -310,15 +326,7 @@ fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Sess
     let started = match connect::start_cli(&*http, &o.account, ctx.host, ctx.os) {
         Ok(s) => s,
         Err(e) => {
-            let detail = match e {
-                ConnectError::Network(_) => "Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".to_owned(),
-                other => other.to_string(),
-            };
-            return Ok(Err(stop(
-                ui,
-                "Das Anmelden ließ sich nicht starten",
-                &detail,
-            )?));
+            return Ok(Err(stop(ui, &account_sentence(&e), "")?));
         }
     };
     let mark = ui.mark();
@@ -344,13 +352,7 @@ fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Sess
     let waited = match waited? {
         Ok(w) => w,
         Err(e) => {
-            let detail = match e {
-                ConnectError::Network(_) => {
-                    "Die Verbindung zum Konto ist abgebrochen. Versuche es noch einmal.".to_owned()
-                }
-                other => other.to_string(),
-            };
-            return Ok(Err(stop(ui, "Das Anmelden wurde unterbrochen", &detail)?));
+            return Ok(Err(stop(ui, &account_sentence(&e), "")?));
         }
     };
     match waited.end {
@@ -370,14 +372,22 @@ fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Sess
     }
     let approved = waited.approved.expect("approved comes with the answer");
     let grant = approved.cli.expect("a CLI sign-in comes with its grant");
-    let wave = match wave_address(o, grant.wave_url.as_deref(), None) {
+    if approved.token.len() > MAX_CLI_TOKEN
+        || grant
+            .refresh_token
+            .as_ref()
+            .is_some_and(|r| r.len() > MAX_CLI_TOKEN)
+    {
+        return Ok(Err(stop(
+            ui,
+            "Die Anmeldung ist zu lang für den Schlüsselbund dieses Computers.",
+            "Das Konto hat ein Token geschickt, das hier nicht gespeichert werden kann. Es wurde nichts gespeichert.",
+        )?));
+    }
+    let wave = match wave_address(o, grant.wave_url.as_deref()) {
         Ok(w) => w,
         Err(e) => {
-            return Ok(Err(stop(
-                ui,
-                "Die Adresse von Wave ist nicht brauchbar",
-                &e,
-            )?));
+            return Ok(Err(stop(ui, "Die Anmeldung kann nicht weitergehen", &e)?));
         }
     };
     let mut session = Session {
@@ -482,24 +492,49 @@ pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result
             &format!("Der Schlüsselbund sagt: {}. Versuche es noch einmal.", e.0),
         );
     }
-    // the account ends the sign-in: afterwards the token is dead even if somebody had a copy
-    let revoked = match Account::parse(&session.info.account) {
+    // the account ends the session only for the renewal token (the access token alone ends nothing but itself), and an access token
+    // is good for minutes: so an old one is renewed first. Only a 200 or 204 counts as "ended"; a 401 never does.
+    let mut session = session;
+    let ended = match Account::parse(&session.info.account) {
         Ok(acct) => {
             let http = (ctx.http_for)(&acct);
-            matches!(
-                http.send("POST", &acct.url("/v1/auth/logout"), Some(session.token.secret()), Some("{}")),
-                Ok(r) if r.status == 200 || r.status == 204 || r.status == 401
-            )
+            let call = |s: &Session| {
+                let body = match &s.refresh {
+                    Some(r) => json!({ "refresh_token": r.secret() }),
+                    None => json!({}),
+                }
+                .to_string();
+                http.send(
+                    "POST",
+                    &acct.url("/v1/auth/logout"),
+                    Some(s.token.secret()),
+                    Some(&body),
+                )
+            };
+            let old = timefmt::parse_iso(&session.info.expires_at)
+                .is_some_and(|t| t <= timefmt::now_secs());
+            if old {
+                // nothing is kept again: the vault was emptied above
+                let _ = renew(ctx, &mut session, None);
+            }
+            let mut r = call(&session);
+            if matches!(&r, Ok(x) if x.status == 401)
+                && !old
+                && renew(ctx, &mut session, None).is_some()
+            {
+                r = call(&session);
+            }
+            matches!(r, Ok(x) if (x.status == 200 || x.status == 204) && session.refresh.is_some())
         }
         Err(_) => false,
     };
-    if revoked {
+    if ended {
         ui.ok("Abgemeldet", "Hier gelöscht und im Konto beendet.");
         ui.flush()?;
         Ok(Outcome::Done)
     } else {
         ui.ok("Abgemeldet", "Hier gelöscht.");
-        ui.warn("Im Konto ließ sich die Anmeldung gerade nicht beenden. Sie läuft von selbst ab.");
+        ui.warn("Im Konto ließ sich die Anmeldung nicht beenden; sie läuft von selbst ab (das Zugriffs-Token nach Minuten, die Erneuerung nach den Angaben des Kontos spätestens nach 60 Tagen).");
         ui.flush()?;
         Ok(Outcome::Failed)
     }

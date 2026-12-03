@@ -95,8 +95,10 @@ impl Vault for Keychain {
         let name = name.to_owned();
         self.run(move |service| {
             let entry = keyring::Entry::new(service, &name).map_err(|e| why(&e))?;
-            match entry.get_password() {
-                Ok(v) => Ok(Some(v)),
+            match entry.get_secret() {
+                Ok(v) => String::from_utf8(v)
+                    .map(Some)
+                    .map_err(|_| VaultError("der Eintrag im Schlüsselbund ist beschädigt".into())),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(e) => Err(why(&e)),
             }
@@ -107,7 +109,7 @@ impl Vault for Keychain {
         let (name, value) = (name.to_owned(), value.to_owned());
         self.run(move |service| {
             keyring::Entry::new(service, &name)
-                .and_then(|e| e.set_password(&value))
+                .and_then(|e| e.set_secret(value.as_bytes()))
                 .map_err(|e| why(&e))
         })
     }
@@ -227,8 +229,8 @@ mod tests {
             k.get("access").unwrap().as_deref(),
             Some("second-fake-value-0123456789")
         );
-        // the longest token the CLI keeps (1280 characters) fits
-        let long = "a".repeat(1280);
+        // the longest token the CLI keeps (2560 characters) fits
+        let long = "a".repeat(2560);
         k.set("access", &long).unwrap();
         assert_eq!(k.get("access").unwrap().as_deref(), Some(long.as_str()));
         k.delete("access").unwrap();
