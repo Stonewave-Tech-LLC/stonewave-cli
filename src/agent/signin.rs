@@ -12,6 +12,14 @@ use std::process::ExitCode;
 
 use serde_json::{Value, json};
 
+mod fleet;
+#[cfg(test)]
+pub use fleet::{Approval, FleetAgent};
+pub use fleet::{
+    FleetErr, FleetState, FleetView, agent_line, fleet_json, fleet_text, open_in_browser,
+    read_fleet,
+};
+
 use super::connect_flow::open_link;
 use super::dirs::Dirs;
 use super::timefmt;
@@ -765,15 +773,16 @@ pub fn company_text(c: &CompanyView) -> String {
 // ------------------------------------------------------------------ the typed commands
 
 pub const HELP: &str = "\
-Usage: stonewave login | logout | whoami [--json] | company show [--json]
+Usage: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
 
   login             Sign in once with your Stonewave account (the browser opens, the four words stay on the screen)
   logout            Delete the sign-in from this computer and end it in the account
   whoami            Who you are and which company: `--json` prints {schema: \"stonewave.whoami/1\", person, company, expires_at}
   company show      Name, members, modules and units of your company: `--json` prints `stonewave.company/1`
+  fleet             The agents you may see (kind, how they are, what they work on) and the open approvals, read only: `--json` prints `stonewave.fleet/1`. Approvals are decided in Wave, never here
 
 The sign-in lives only in the keychain of this computer (never in a file or the environment). Without a keychain nothing is kept and
-you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show).
+you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet).
 Exit codes: 0 done, 1 not signed in or Wave said no (one sentence on stderr), 2 wrong command line.
 ";
 
@@ -791,6 +800,7 @@ enum Cmd {
     Logout,
     Whoami,
     CompanyShow,
+    Fleet,
     Help,
 }
 
@@ -829,13 +839,14 @@ fn parse(raw: &[String]) -> Result<Args, String> {
         ["login"] => Cmd::Login,
         ["logout"] => Cmd::Logout,
         ["whoami"] => Cmd::Whoami,
+        ["fleet"] => Cmd::Fleet,
         ["company", "show"] => Cmd::CompanyShow,
         ["company"] => return Err("company needs `show`".into()),
         ["company", other, ..] => return Err(format!("unknown command company {other}")),
         _ => return Err("unexpected arguments".into()),
     };
-    if a.json && !matches!(a.cmd, Cmd::Whoami | Cmd::CompanyShow) {
-        return Err("--json only works with whoami and company show".into());
+    if a.json && !matches!(a.cmd, Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet) {
+        return Err("--json only works with whoami, company show and fleet".into());
     }
     Ok(a)
 }
@@ -921,7 +932,7 @@ pub fn main(raw: &[String]) -> ExitCode {
             Cmd::Login => login(&ctx, ui, &vault, &opts),
             _ => logout(&ctx, ui, &vault),
         }),
-        Cmd::Whoami | Cmd::CompanyShow => {
+        Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet => {
             let reader = Reader {
                 ctx: &ctx,
                 vault: &vault,
@@ -948,6 +959,16 @@ pub fn main(raw: &[String]) -> ExitCode {
                             whoami_text(&me)
                         }
                     }),
+                    Cmd::Fleet => reader
+                        .fleet(ui)
+                        .map(|f| {
+                            if args.json {
+                                format!("{}\n", fleet_json(&f))
+                            } else {
+                                fleet_text(&f)
+                            }
+                        })
+                        .map_err(|e| e.sentence()),
                     _ => reader.company(ui).map(|c| {
                         if args.json {
                             format!("{}\n", company_json(&c))

@@ -7,13 +7,14 @@
 use crate::agent::dirs::Os;
 use crate::agent::engine::Engine;
 use crate::agent::key::is_invisible;
+use crate::agent::words;
 use crate::connect::{Account, is_agent_slug};
 
 use super::profile::{Profile, plain_word};
 use super::report::{self, Report};
 use super::service::{self, ServiceState};
 use super::start::{AREAS, Area, ROOT_AREAS, ServerState};
-use crate::agent::signin::State;
+use crate::agent::signin::{FleetErr, FleetState, FleetView, State};
 
 /// Where Wave is when nothing else is known (the wizard offers it, editable).
 pub const DEFAULT_WAVE: &str = "https://wave-dev.preview.stonewavetech.com";
@@ -168,6 +169,8 @@ pub struct Snapshot {
     pub server: ServerState,
     /// Whether somebody is signed in (the plain facts from the keychain; no secret, no network).
     pub sign_in: State,
+    /// What the last read of the fleet found (the menu reads it again every few seconds while the start page or the Flotte page shows).
+    pub fleet: FleetState,
 }
 
 impl Snapshot {
@@ -218,6 +221,12 @@ pub enum Effect {
     Forget {
         agent: String,
     },
+    /// Reads the fleet from Wave (two GETs).
+    FetchFleet,
+    /// Opens a link of Wave's in the browser (nothing comes back).
+    OpenLink {
+        url: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +236,7 @@ pub enum Event {
     Returned { code: i32 },
     Rooms(Result<Vec<Room>, String>),
     Done(Result<Vec<String>, String>),
+    Fleet(Result<FleetView, FleetErr>),
 }
 
 /// What the menu is waiting for: how the next result is to be read.
@@ -365,6 +375,11 @@ pub enum Screen {
     },
     /// Company, fleet and sign-in: one plain sentence, nothing to press.
     Info(Area),
+    /// The fleet: the agents, then the open approvals to choose from (Enter shows the link into Wave).
+    Fleet {
+        cursor: usize,
+        link: Option<String>,
+    },
     /// Signed in: who, which company, and the two things to do (sign out, sign in again).
     Account {
         cursor: usize,
@@ -831,6 +846,9 @@ pub fn install_hint(e: Engine) -> &'static str {
 
 // ------------------------------------------------------------------ the app
 
+/// Idle ticks (5 s each) between two reads of the fleet after one failed: 60 s.
+pub const FLEET_RETRY_TICKS: u32 = 12;
+
 #[derive(Debug, Clone)]
 pub struct App {
     pub snap: Snapshot,
@@ -838,6 +856,8 @@ pub struct App {
     pub notice: Option<(Level, String)>,
     pub busy: Option<String>,
     pub quit: bool,
+    /// Idle ticks to wait before the fleet is read again after a failed read (a frozen screen is the worst case, so no hammering).
+    pub fleet_wait: u32,
     /// While the banner plays: where the crest of the wave is.
     pub crest: Option<f32>,
     /// Whether an environment variable is set in the menu's own shell (never its value).
@@ -862,6 +882,7 @@ impl App {
             stack: vec![Screen::Main { cursor: 0 }],
             notice: None,
             busy: None,
+            fleet_wait: 0,
             quit: false,
             crest: None,
             env_probe: real_env_probe,
@@ -933,6 +954,7 @@ impl App {
             Screen::Server { cursor } => self.key_server(cursor, key),
             Screen::Info(area) => self.key_info(area, key),
             Screen::Account { cursor } => self.key_account(cursor, key),
+            Screen::Fleet { cursor, link } => self.key_fleet(cursor, link, key),
             Screen::Tool { cursor } => self.key_tool(cursor, key),
             Screen::Report(r) => self.key_report(*r, key),
             Screen::Main { cursor } => self.key_main(cursor, key),
@@ -1015,10 +1037,24 @@ impl App {
                     vec![]
                 }
             },
-            Area::Fleet => {
-                self.stack.push(Screen::Info(area));
-                vec![]
-            }
+            Area::Fleet => match self.snap.sign_in {
+                State::SignedIn(_) => {
+                    self.stack.push(Screen::Fleet {
+                        cursor: 0,
+                        link: None,
+                    });
+                    // the first read shows a line while it runs; a later one just replaces what is there
+                    self.fleet_wait = 0;
+                    if self.snap.fleet == FleetState::Unknown {
+                        self.busy = Some(words::FLEET_LOADING.into());
+                    }
+                    vec![Effect::FetchFleet]
+                }
+                _ => {
+                    self.stack.push(Screen::Info(area));
+                    vec![]
+                }
+            },
             Area::Tool => {
                 self.stack.push(Screen::Tool { cursor: 0 });
                 vec![]
@@ -1033,7 +1069,7 @@ impl App {
             return vec![];
         }
         if key == Key::Enter
-            && area == Area::Company
+            && matches!(area, Area::Company | Area::Fleet)
             && matches!(self.snap.sign_in, State::SignedOut | State::Expired(_))
         {
             return self.sign_in();
@@ -1048,6 +1084,82 @@ impl App {
         vec![Effect::Interactive {
             args: vec!["login".into()],
         }]
+    }
+
+    /// The fleet page: Up and Down choose an open approval, Enter shows its link (and opens it when it is Wave's own), Esc goes back.
+    /// Nothing here changes anything in Wave: approvals are decided there.
+    fn key_fleet(&mut self, cursor: usize, link: Option<String>, key: Key) -> Vec<Effect> {
+        if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
+            return vec![];
+        }
+        let mut fx = vec![];
+        // a key on a page that could not be read is a new try
+        if matches!(
+            self.snap.fleet,
+            FleetState::Failed(_) | FleetState::Unavailable
+        ) {
+            self.fleet_wait = 0;
+            fx.push(Effect::FetchFleet);
+        }
+        let items = match &self.snap.fleet {
+            FleetState::Loaded(f) => f.approvals.clone(),
+            _ => Vec::new(),
+        };
+        let cursor =
+            App::move_cursor(cursor, items.len().max(1), key).min(items.len().saturating_sub(1));
+        let mut link = link;
+        if key == Key::Enter
+            && let Some(a) = items.get(cursor)
+        {
+            link = Some(a.url.clone());
+            if let FleetState::Loaded(f) = &self.snap.fleet
+                && f.link_is_waves(&a.url)
+            {
+                fx.push(Effect::OpenLink { url: a.url.clone() });
+            }
+        }
+        self.stack.push(Screen::Fleet { cursor, link });
+        fx
+    }
+
+    /// The fleet is read again where it is shown: on the start page and the fleet page, when somebody is signed in.
+    /// One idle tick: whether the fleet is read now. After a failed read it waits `FLEET_RETRY_TICKS` ticks (60 s).
+    pub fn fleet_tick(&mut self) -> bool {
+        if !self.wants_fleet() {
+            return false;
+        }
+        if self.fleet_wait > 0 {
+            self.fleet_wait -= 1;
+            return false;
+        }
+        true
+    }
+
+    pub fn wants_fleet(&self) -> bool {
+        matches!(self.snap.sign_in, State::SignedIn(_))
+            && matches!(self.top(), Screen::Start { .. } | Screen::Fleet { .. })
+    }
+
+    /// What the menu reads right after it opened: the fleet, so the start page can say how it is.
+    pub fn first_effects(&self) -> Vec<Effect> {
+        if self.wants_fleet() && self.snap.fleet == FleetState::Unknown {
+            vec![Effect::FetchFleet]
+        } else {
+            vec![]
+        }
+    }
+
+    fn fleet_read(&mut self, r: Result<FleetView, FleetErr>) {
+        if self.busy.as_deref() == Some(words::FLEET_LOADING) {
+            self.busy = None;
+        }
+        self.fleet_wait = if r.is_ok() { 0 } else { FLEET_RETRY_TICKS };
+        self.snap.fleet = match r {
+            Ok(f) => FleetState::Loaded(f),
+            Err(FleetErr::Unavailable) => FleetState::Unavailable,
+            Err(FleetErr::Other(s)) => FleetState::Failed(s),
+        };
+        self.fix_cursors();
     }
 
     /// Signed in: "Neu anmelden" and "Abmelden …" (a question with Nein as the default).
@@ -2140,13 +2252,24 @@ impl App {
     // ---------------------------------------------------------------- results
 
     pub fn on_event(&mut self, ev: Event) -> Vec<Effect> {
+        if let Event::Fleet(r) = ev {
+            self.fleet_read(r);
+            return vec![];
+        }
         let awaiting = std::mem::replace(&mut self.awaiting, Await::Nothing);
         if !matches!(ev, Event::Snapshot(_)) {
             self.busy = None;
         }
         match ev {
             Event::Snapshot(s) => {
+                let fleet = std::mem::take(&mut self.snap.fleet);
                 self.snap = *s;
+                // a fleet read belongs to a sign-in: without one there is nothing to show
+                self.snap.fleet = if matches!(self.snap.sign_in, State::SignedIn(_)) {
+                    fleet
+                } else {
+                    FleetState::Unknown
+                };
                 self.fix_cursors();
                 if awaiting == Await::ConnectDone {
                     self.finish_connect();
@@ -2419,6 +2542,8 @@ impl App {
                     return vec![Effect::Refresh];
                 }
             },
+            // read before the awaited result is looked at
+            Event::Fleet(_) => {}
         }
         vec![]
     }
@@ -2491,6 +2616,13 @@ impl App {
         for s in &mut self.stack {
             match s {
                 Screen::Main { cursor } => *cursor = (*cursor).min(n - 1),
+                Screen::Fleet { cursor, .. } => {
+                    let len = match &snap.fleet {
+                        FleetState::Loaded(f) => f.approvals.len(),
+                        _ => 0,
+                    };
+                    *cursor = (*cursor).min(len.saturating_sub(1));
+                }
                 Screen::Agent { name, cursor } => {
                     if let Some(row) = snap.agent(name) {
                         let len = agent_actions(row, snap.os).len();

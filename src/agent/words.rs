@@ -39,11 +39,14 @@ pub const ROOT_ONLY_SERVER: &str = "Als root zeigt das Menü nur den Server-Bere
 
 /// One plain sentence per area that has nothing to press yet. No dead buttons: the page says this and offers Esc.
 pub const COMPANY_SIGN_IN: &str = "Hier siehst du deine Firma in Wave: ihren Namen, die Mitglieder, die Module und die Einheiten. Dafür musst du dich einmal anmelden.";
-pub const FLEET_SOON: &str = "Hier siehst du bald alle Agenten deiner Firma: wer online ist, woran er arbeitet und was auf eine Freigabe wartet.";
+pub const FLEET_SIGN_IN: &str = "Hier siehst du alle Agenten deiner Firma: wer gerade arbeitet, woran, und was auf eine Freigabe wartet. Dafür musst du dich einmal anmelden.";
 pub const SIGN_IN_PROMPT: &str =
     "Drücke Enter: Der Browser öffnet sich, du bestätigst dort den Code, der hier stehen bleibt.";
-pub const FLEET_MISSING: &str = "Kommt als Nächstes. Die Anmeldung dafür gibt es schon: Sobald die Flotte da ist, siehst du sie hier ohne neue Anmeldung.";
-pub const NO_KEYCHAIN: &str = "Dieser Computer hat keinen Schlüsselbund, deshalb merkt sich das Werkzeug keine Anmeldung. `stonewave whoami` und `stonewave company show` melden dich dann für den einen Aufruf an.";
+pub const FLEET_LOADING: &str = "Die Flotte wird gelesen …";
+pub const FLEET_NOT_YET: &str = "Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.";
+pub const FLEET_NOT_YET_SHORT: &str = "noch nicht verfügbar";
+pub const FLEET_APPROVALS_IN_WAVE: &str = "Freigaben entscheidest du in Wave, nicht hier.";
+pub const NO_KEYCHAIN: &str = "Dieser Computer hat keinen Schlüsselbund, deshalb merkt sich das Werkzeug keine Anmeldung. `stonewave whoami`, `stonewave company show` und `stonewave fleet` melden dich dann für den einen Aufruf an.";
 pub const SIGNED_IN: &str = "angemeldet";
 pub const SIGN_IN_EXPIRED: &str = "Anmeldung abgelaufen";
 pub const SIGN_IN_AGAIN: &str = "Neu anmelden";

@@ -88,7 +88,7 @@ struct Args {
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
 const HELP_STATUS: &str = "\
-Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
 const HELP: &str = "\
@@ -113,6 +113,7 @@ Commands:
   logout         Delete the sign-in from this computer and end it in the account
   whoami         Who you are and which company (--json: stonewave.whoami/1); `stonewave login --help` has the details
   company show   Name, members, modules and units of your company (--json: stonewave.company/1)
+  fleet          Your agents (kind, how they are, what they work on) and the open approvals, read only (--json: stonewave.fleet/1)
 
 Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
@@ -450,7 +451,7 @@ Try `stonewave --help`."
     // sign in, sign out, who am I, my company: `login`, `logout`, `whoami`, `company show`
     if matches!(
         raw.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "company")
+        Some("login" | "logout" | "whoami" | "company" | "fleet")
     ) {
         return agent::signin::main(&raw);
     }

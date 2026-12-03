@@ -41,7 +41,7 @@ through a light visual menu instead of typed commands, *"it has to be easy"*.
 | Servers | `doctor`, `server updates`, `server logs`, `connect`, `setup`, `revoke`, `status`, `daemon`, `agent-shell` | `src/doctor.rs`, `src/setup*.rs`, `src/relay.rs`, `src/tunnel*`, `src/daemon.rs` |
 | Install and release | one-line installers, release bundle, `stonewave update` | `install/`, `scripts/`, `docs/install.md`, `docs/release.md` |
 
-One start page for all areas exists (`stonewave`), and signing in and the company page work (the token lives only in the keychain). Planned: the fleet (read only; its page says what is missing today),
+One start page for all areas exists (`stonewave`), and signing in and the company page work (the token lives only in the keychain). The fleet exists too, read only (`stonewave fleet` and the Flotte page: agents, how they are, open approvals; approvals are decided in Wave). Planned: the emergency stop (M-cli-003c),
 creating agents including hosted ones.
 `stonewave server updates` and `server logs` exist (read only; the agent reads the logs of our own service only).
 `stonewave update [--check] [--json]` exists (also under Werkzeug).

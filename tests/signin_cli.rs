@@ -182,6 +182,8 @@ fn reading_without_a_sign_in_is_one_sentence_on_stderr_and_nothing_on_stdout() {
         &["whoami", "--json"],
         &["company", "show"],
         &["company", "show", "--json"],
+        &["fleet"],
+        &["fleet", "--json"],
     ] {
         let out = home.command().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}");
@@ -216,6 +218,8 @@ fn logout_without_a_keychain_says_so_and_the_command_line_is_checked() {
         "company show",
         "stonewave.whoami/1",
         "stonewave.company/1",
+        "fleet",
+        "stonewave.fleet/1",
         "keychain",
     ] {
         assert!(t.contains(w), "{w}: {t}");
