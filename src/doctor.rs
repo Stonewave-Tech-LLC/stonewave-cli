@@ -11,7 +11,7 @@
 use std::io::Read;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::style::{ColorMode, pal};
@@ -136,27 +136,51 @@ impl Probe for System {
 /// The most output of one command that is kept (the rest is read and thrown away, so the command never blocks).
 const MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
+/// What one reader has read so far, and a channel that fires when its pipe has ended.
+struct Reader {
+    kept: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Reader {
+    /// Waits until the pipe has ended or `deadline` has passed, then returns what was read (a grandchild
+    /// that keeps the pipe open must not hold us up).
+    fn finish(self, deadline: Instant) -> String {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = self.done.recv_timeout(left);
+        let kept = self.kept.lock().map(|k| k.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+}
+
 /// Reads a pipe to its end on its own thread, so a command with long output (a list of packages) cannot
 /// fill the pipe and wait for us.
-fn drain<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<String> {
+fn drain<R: Read + Send + 'static>(mut pipe: R) -> Reader {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let (tx, done) = mpsc::channel();
+    let shared = Arc::clone(&kept);
     std::thread::spawn(move || {
-        let mut kept = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let room = MAX_OUTPUT.saturating_sub(kept.len());
-                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                    if let Ok(mut k) = shared.lock() {
+                        let room = MAX_OUTPUT.saturating_sub(k.len());
+                        k.extend_from_slice(&chunk[..n.min(room)]);
+                    }
                 }
             }
         }
-        String::from_utf8_lossy(&kept).into_owned()
-    })
+        let _ = tx.send(());
+    });
+    Reader { kept, done }
 }
 
 /// Runs a command without a shell and without input; it is killed when `timeout` is up.
 /// Result: its output (stdout, and stderr when stdout is empty), or None if it could not run in time.
+/// The readers get the same deadline: when a grandchild keeps a pipe open after the command ended, what
+/// was read so far is returned instead of waiting for ever.
 fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new(cmd)
         .args(args)
@@ -183,8 +207,9 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<Strin
             }
         }
     }
-    let out = out.join().ok()?;
-    let err = err.join().ok()?;
+    let deadline = started + timeout;
+    let out = out.finish(deadline);
+    let err = err.finish(deadline);
     let text = if out.trim().is_empty() { err } else { out };
     Some(text.trim().to_owned())
 }
@@ -647,6 +672,47 @@ pub fn verdict(term: &mut Term, checks: &[Check]) -> Result<()> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(windows)]
+    fn big_output_command() -> (&'static str, Vec<&'static str>) {
+        (
+            "powershell",
+            vec![
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Write('x' * 3000000)",
+            ],
+        )
+    }
+
+    #[cfg(not(windows))]
+    fn big_output_command() -> (&'static str, Vec<&'static str>) {
+        ("head", vec!["-c", "3000000", "/dev/zero"])
+    }
+
+    #[test]
+    fn the_real_system_caps_long_output_and_returns_in_time() {
+        let (cmd, args) = big_output_command();
+        let started = Instant::now();
+        let out = run_with_timeout(cmd, &args, Duration::from_secs(30)).expect("the command runs");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(
+            out.len() > 64 * 1024,
+            "more than a pipe holds: {}",
+            out.len()
+        );
+        assert!(out.len() <= MAX_OUTPUT, "capped: {}", out.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_grandchild_that_keeps_the_pipe_open_does_not_hold_us_up() {
+        let started = Instant::now();
+        // the background `sleep` inherits stdout and outlives the shell
+        let out = run_with_timeout("sh", &["-c", "sleep 20 & echo hi"], Duration::from_secs(2));
+        assert_eq!(out.as_deref(), Some("hi"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
 
     /// A made-up server.
     #[derive(Default)]

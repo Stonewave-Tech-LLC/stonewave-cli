@@ -57,7 +57,7 @@ sudo stonewave doctor --health     # as root, SMART and the process names of the
 ```
 
 A second group of checks, next to the connect checks above. **Deterministic, read only, no model.** It is the
-input of the nightly server check (the Hausmeister) and of the server alarm. Nothing is changed and no
+input of the nightly server check and of the server alarm. Nothing is changed and no
 command runs through a shell.
 
 | Check id | Reads | Finding (severity) |

@@ -4,8 +4,8 @@
 //! systemd units, a pending reboot, pending security updates, automatic updates, disk and inode use,
 //! read-only mounts, software RAID, SMART, listening ports, uptime and kernel.
 //!
-//! It is the input of the nightly server check (the Hausmeister) and of the server alarm, so the output
-//! is a stable schema ([`SCHEMA`]) and follows the rules the Hausmeister already uses:
+//! It is the input of the nightly server check and of the server alarm, so the output
+//! is a stable schema ([`SCHEMA`]) and follows the rules the nightly server check already uses:
 //!
 //! * five severities that map one to one: `critical`=kritisch, `high`=hoch, `medium`=mittel, `low`=niedrig,
 //!   `info`=info (every finding also carries `severity_de`);
@@ -13,7 +13,7 @@
 //!   output, plus the lines themselves (`evidence`, at most five, cleaned);
 //! * what could not be read is never silently "fine": it is listed under `not_collected` with the reason
 //!   and what is needed (`needs`), and the check is `partial` or `not_collected`;
-//! * the severity rules are the Hausmeister's (RAID `[_U]` or `(F)` is always `critical`; a file system is
+//! * the severity rules are the nightly server check's (RAID `[_U]` or `(F)` is always `critical`; a file system is
 //!   `high` from 85 % and `critical` from 95 %; security updates are `high`; and so on).
 //!
 //! Everything it reads goes through [`Probe`], so every rule is tested against made-up servers. It never
@@ -40,6 +40,36 @@ const MAX_SMART_DEVICES: usize = 8;
 /// Package lists older than this many days make the update counts doubtful.
 const STALE_LISTS_DAYS: u64 = 7;
 
+/// `find` arguments that print the mtime (seconds, one per line) of apt's update stamp and of the list files.
+const LISTS_AGE_ARGS: [&str; 18] = [
+    "/var/lib/apt/periodic/update-success-stamp",
+    "/var/lib/apt/lists",
+    "-maxdepth",
+    "1",
+    "-type",
+    "f",
+    "(",
+    "-name",
+    "update-success-stamp",
+    "-o",
+    "-name",
+    "*_Packages*",
+    "-o",
+    "-name",
+    "*_InRelease",
+    ")",
+    "-printf",
+    "%T@\\n",
+];
+
+/// The newest plausible mtime (seconds since 1970, not in the future) in the output of `find -printf %T@\n`.
+fn newest_mtime(text: &str, now: u64) -> Option<u64> {
+    text.lines()
+        .filter_map(|l| l.trim().split('.').next()?.parse::<u64>().ok())
+        .filter(|m| *m > 0 && *m <= now)
+        .max()
+}
+
 // ---------------------------------------------------------------- vocabulary
 
 /// How bad a finding is. Ordered: `Info` is the lowest.
@@ -63,8 +93,8 @@ impl Severity {
         }
     }
 
-    /// The word the Hausmeister uses for the same severity.
-    pub fn hausmeister(self) -> &'static str {
+    /// The German word for the same severity.
+    pub fn german(self) -> &'static str {
         match self {
             Severity::Info => "info",
             Severity::Low => "niedrig",
@@ -75,7 +105,7 @@ impl Severity {
     }
 }
 
-/// How sure a finding is (the Hausmeister's `vertrauen`; `extern` is not used here, nothing is fetched).
+/// How sure a finding is (the nightly server check's `vertrauen`; `extern` is not used here, nothing is fetched).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trust {
     /// It stands in the output as it is (`gemessen`).
@@ -355,7 +385,7 @@ pub fn merge_inodes(rows: &mut [FsRow], text: &str) {
     }
 }
 
-/// The Hausmeister's rule: from 95 % `critical`, from 85 % `high`. For file systems of 50 GiB and more
+/// The nightly server check's rule: from 95 % `critical`, from 85 % `high`. For file systems of 50 GiB and more
 /// also by free space: under 5 GiB `critical`, under 20 GiB `high` (a percentage alone misleads on big disks).
 pub fn disk_severity(percent: u64, free: u64, total: u64) -> Option<Severity> {
     let by_percent = match percent {
@@ -506,7 +536,7 @@ pub fn parse_ss(text: &str) -> Vec<Listener> {
 }
 
 /// Loopback, private, link-local: not reachable from the internet by itself. (Docker bridges are
-/// `172.16/12`, so they count as private, as in the Hausmeister.) Wildcards are public.
+/// `172.16/12`, so they count as private, as in the nightly server check.) Wildcards are public.
 pub fn is_private(addr: &str) -> bool {
     let a = addr.trim_matches(|c| c == '[' || c == ']');
     let a = a.split('%').next().unwrap_or(a);
@@ -525,7 +555,7 @@ pub fn is_private(addr: &str) -> bool {
     false
 }
 
-/// Ports that should not listen on a public address (the Hausmeister's list plus a few more).
+/// Ports that should not listen on a public address (the nightly server check's list plus a few more).
 pub fn sensitive_port(port: u16) -> Option<&'static str> {
     Some(match port {
         3306 => "MariaDB/MySQL",
@@ -759,11 +789,19 @@ fn updates(p: &dyn Probe, now: u64) -> Area {
         ));
     }
     // how old are the package lists? (a stale list makes the counts above doubtful)
+    // (the mtime of the directory itself does not move when `apt update` finds nothing new, so the stamp
+    // that apt writes after every successful update and the list files are used instead)
     let lists_age_days = p
-        .run("stat", &["-c", "%Y", "/var/lib/apt/lists"])
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .filter(|m| *m > 0 && *m <= now)
+        .run("find", &LISTS_AGE_ARGS)
+        .and_then(|t| newest_mtime(&t, now))
         .map(|m| (now - m) / 86_400);
+    if lists_age_days.is_none() {
+        a.gap(
+            "age of the package lists",
+            "no update stamp or list file could be read",
+            Some("read access to /var/lib/apt"),
+        );
+    }
     if let Some(days) = lists_age_days.filter(|d| *d > STALE_LISTS_DAYS) {
         a.findings.push(finding(
             "updates:lists-stale".to_owned(),
@@ -776,7 +814,7 @@ fn updates(p: &dyn Probe, now: u64) -> Area {
             (
                 Source {
                     kind: "command",
-                    what: "stat -c %Y /var/lib/apt/lists".into(),
+                    what: format!("find {}", LISTS_AGE_ARGS.join(" ")),
                     lines: Some("1".into()),
                 },
                 Vec::new(),
@@ -957,10 +995,20 @@ fn storage(p: &dyn Probe) -> Area {
 fn raid(p: &dyn Probe) -> Area {
     let mut a = Area::new("raid", "Software RAID");
     let path = "/proc/mdstat";
-    let Some(text) = p.read(path) else {
-        // no md driver: there is no software RAID to be degraded
-        a.got();
-        a.data = json!({ "present": false, "arrays": [] });
+    let Some(text) = p.read(path).filter(|t| !t.trim().is_empty()) else {
+        if p.exists(path) {
+            // the file is there but could not be read (or is empty): we did not look
+            a.gap(
+                "software RAID state",
+                "/proc/mdstat exists but could not be read",
+                Some("read access to /proc/mdstat"),
+            );
+            a.data = json!({ "present": Value::Null, "arrays": [] });
+        } else {
+            // no md driver: there is no software RAID to be degraded
+            a.got();
+            a.data = json!({ "present": false, "arrays": [] });
+        }
         return a;
     };
     a.got();
@@ -1203,10 +1251,24 @@ fn ports(p: &dyn Probe, root: bool) -> Area {
 
 // ---------------------------------------------------------------- the report
 
+/// Keeps one finding per key, the most severe (the first when equal): a bind mount lists the same
+/// mount point twice, and a key is unique within a run.
+fn unique_keys(findings: &mut Vec<Finding>) {
+    let mut kept: Vec<Finding> = Vec::with_capacity(findings.len());
+    for f in findings.drain(..) {
+        match kept.iter_mut().find(|k| k.key == f.key) {
+            Some(k) if f.severity > k.severity => *k = f,
+            Some(_) => {}
+            None => kept.push(f),
+        }
+    }
+    *findings = kept;
+}
+
 /// All checks, in the order they are shown. `now` is the time in seconds since 1970.
 pub fn collect(p: &dyn Probe, now: u64) -> (bool, Vec<Area>) {
     let root = p.read("/proc/self/status").as_deref().and_then(parse_euid) == Some(0);
-    let areas = vec![
+    let mut areas = vec![
         system(p),
         units(p),
         reboot(p),
@@ -1217,6 +1279,9 @@ pub fn collect(p: &dyn Probe, now: u64) -> (bool, Vec<Area>) {
         smart(p, root),
         ports(p, root),
     ];
+    for a in &mut areas {
+        unique_keys(&mut a.findings);
+    }
     (root, areas)
 }
 
@@ -1242,7 +1307,7 @@ fn finding_json(f: &Finding) -> Value {
     json!({
         "key": f.key,
         "severity": f.severity.as_str(),
-        "severity_de": f.severity.hausmeister(),
+        "severity_de": f.severity.german(),
         "title": f.title,
         "location": f.location,
         "description": f.description,
@@ -1355,11 +1420,17 @@ mod tests {
     struct Fake {
         files: HashMap<String, String>,
         cmds: HashMap<String, String>,
+        unreadable: Vec<String>,
     }
 
     impl Fake {
         fn file(mut self, p: &str, t: &str) -> Self {
             self.files.insert(p.into(), t.into());
+            self
+        }
+        /// A file that exists but cannot be read (no right, or an error).
+        fn unreadable(mut self, p: &str) -> Self {
+            self.unreadable.push(p.into());
             self
         }
         fn cmd(mut self, c: &str, t: &str) -> Self {
@@ -1373,7 +1444,7 @@ mod tests {
             self.files.get(path).cloned()
         }
         fn exists(&self, path: &str) -> bool {
-            self.files.contains_key(path)
+            self.files.contains_key(path) || self.unreadable.iter().any(|u| u == path)
         }
         fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
             self.cmds.get(&format!("{cmd} {}", args.join(" "))).cloned()
@@ -1384,6 +1455,10 @@ mod tests {
         fn env(&self, _: &str) -> Option<String> {
             None
         }
+    }
+
+    fn lists_cmd() -> String {
+        format!("find {}", LISTS_AGE_ARGS.join(" "))
     }
 
     const UNITS: &str = "systemctl list-units --type=service --state=failed --no-legend --plain";
@@ -1404,7 +1479,7 @@ mod tests {
             )
             .cmd(UNITS, "")
             .cmd("apt list --upgradable", "Listing...\n")
-            .cmd("stat -c %Y /var/lib/apt/lists", &(NOW - 86_400).to_string())
+            .cmd(&lists_cmd(), &(NOW - 86_400).to_string())
             .cmd(
                 DF,
                 "Filesystem Type 1-blocks Used Available Capacity Mounted on\n/dev/sda1 ext4 100000000000 40000000000 60000000000 40% /\n",
@@ -1565,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn severities_map_to_the_hausmeister_words() {
+    fn severities_map_to_the_german_words() {
         let pairs = [
             (Severity::Critical, "critical", "kritisch"),
             (Severity::High, "high", "hoch"),
@@ -1574,7 +1649,7 @@ mod tests {
             (Severity::Info, "info", "info"),
         ];
         for (s, en, de) in pairs {
-            assert_eq!((s.as_str(), s.hausmeister()), (en, de));
+            assert_eq!((s.as_str(), s.german()), (en, de));
         }
         assert!(Severity::Critical > Severity::High && Severity::High > Severity::Medium);
         assert!(Severity::Medium > Severity::Low && Severity::Low > Severity::Info);
@@ -1625,8 +1700,12 @@ mod tests {
             )
             .cmd(SS, ss)
             .cmd(
-                "stat -c %Y /var/lib/apt/lists",
-                &(NOW - 30 * 86_400).to_string(),
+                &lists_cmd(),
+                &format!(
+                    "{}.25
+",
+                    NOW - 30 * 86_400
+                ),
             );
         f.files.remove("/usr/bin/unattended-upgrade");
         let keys = |areas: &[Area]| -> Vec<String> {
@@ -1759,8 +1838,12 @@ mod tests {
     #[test]
     fn stale_package_lists_are_a_low_finding() {
         let f = healthy().cmd(
-            "stat -c %Y /var/lib/apt/lists",
-            &(NOW - 30 * 86_400).to_string(),
+            &lists_cmd(),
+            &format!(
+                "{}.25
+",
+                NOW - 30 * 86_400
+            ),
         );
         let a = run(&f);
         let u = area(&a, "updates");
@@ -1841,7 +1924,7 @@ mod tests {
     // ---- storage
 
     #[test]
-    fn disk_severity_follows_the_hausmeister_rules() {
+    fn disk_severity_follows_the_documented_rules() {
         let small = 10 * GIB;
         assert_eq!(disk_severity(84, 2 * GIB, small), None);
         assert_eq!(disk_severity(85, 2 * GIB, small), Some(Severity::High));
@@ -1914,7 +1997,7 @@ mod tests {
         assert_eq!(r.findings.len(), 1);
         let f = &r.findings[0];
         assert_eq!(f.severity, Severity::Critical);
-        assert_eq!(f.severity.hausmeister(), "kritisch");
+        assert_eq!(f.severity.german(), "kritisch");
         assert_eq!(f.source.what, "/proc/mdstat");
         assert_eq!(f.source.kind, "file");
         assert_eq!(f.source.lines.as_deref(), Some("2-3"));
@@ -1931,6 +2014,100 @@ mod tests {
         assert!(r.findings[0].description.contains("failed: sdb1"));
     }
 
+    #[test]
+    fn raid_absent_file_is_collected_unreadable_file_is_not() {
+        // no /proc/mdstat: no md driver, nothing to look at
+        let a = run(&healthy());
+        assert_eq!(area(&a, "raid").collection(), Collection::Collected);
+        assert_eq!(area(&a, "raid").data["present"], false);
+        // the file is there but cannot be read: we did not look, so it must not say "fine"
+        let a = run(&healthy().unreadable("/proc/mdstat"));
+        let r = area(&a, "raid");
+        assert_eq!(r.collection(), Collection::NotCollected);
+        assert_eq!(r.gaps.len(), 1);
+        assert!(r.gaps[0].reason.contains("could not be read"));
+        assert!(r.gaps[0].needs.is_some());
+        assert!(r.data["present"].is_null());
+        // present but empty counts as unread too
+        let a = run(&healthy().file("/proc/mdstat", ""));
+        assert_eq!(area(&a, "raid").collection(), Collection::NotCollected);
+    }
+
+    #[test]
+    fn package_list_age_uses_the_newest_stamp_or_list_file() {
+        // the stamp is fresh although the list files are old: not stale
+        let out = format!("{}.1\n{}.9\n", NOW - 40 * 86_400, NOW - 3600);
+        let a = run(&healthy().cmd(&lists_cmd(), &out));
+        let u = area(&a, "updates");
+        assert!(u.findings.is_empty());
+        assert_eq!(u.data["lists_age_days"], 0);
+        assert_eq!(u.collection(), Collection::Collected);
+        // everything old: stale, by the newest one
+        let out = format!("{}.0\n{}.0\n", NOW - 40 * 86_400, NOW - 10 * 86_400);
+        let a = run(&healthy().cmd(&lists_cmd(), &out));
+        assert!(area(&a, "updates").findings[0].title.contains("10 days"));
+    }
+
+    #[test]
+    fn unreadable_package_list_age_is_a_gap_not_fresh() {
+        for out in [None, Some("find: No such file or directory\n")] {
+            let mut f = healthy();
+            f.cmds.remove(&lists_cmd());
+            if let Some(o) = out {
+                f = f.cmd(&lists_cmd(), o);
+            }
+            let a = run(&f);
+            let u = area(&a, "updates");
+            assert!(u.data["lists_age_days"].is_null());
+            assert_eq!(u.collection(), Collection::Partial);
+            assert!(u.gaps.iter().any(|g| g.what.contains("package lists")));
+        }
+    }
+
+    #[test]
+    fn a_bind_mount_listed_twice_gives_one_finding_per_key() {
+        let df = "Filesystem Type 1-blocks Used Available Capacity Mounted on\n/dev/sdb1 ext4 10000000000 9700000000 300000000 97% /data\n/dev/sdb1 ext4 10000000000 9700000000 300000000 97% /data\n";
+        let dfi = "Filesystem Type Inodes IUsed IFree IUse% Mounted on\n/dev/sdb1 ext4 1000 100 900 10% /data\n/dev/sdb1 ext4 1000 100 900 10% /data\n";
+        let a = run(&healthy().cmd(DF, df).cmd(DFI, dfi));
+        let keys: Vec<&str> = area(&a, "storage")
+            .findings
+            .iter()
+            .map(|f| f.key.as_str())
+            .collect();
+        assert_eq!(
+            keys.iter().filter(|k| **k == "storage:disk:/data").count(),
+            1,
+            "{keys:?}"
+        );
+        // the most severe one is kept
+        let mk = |sev| {
+            finding(
+                "k".into(),
+                sev,
+                Trust::Measured,
+                "t".into(),
+                "l".into(),
+                "d".into(),
+                "r",
+                (
+                    Source {
+                        kind: "file",
+                        what: "x".into(),
+                        lines: None,
+                    },
+                    Vec::new(),
+                ),
+            )
+        };
+        let mut v = vec![
+            mk(Severity::Medium),
+            mk(Severity::Critical),
+            mk(Severity::High),
+        ];
+        unique_keys(&mut v);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].severity, Severity::Critical);
+    }
     #[test]
     fn a_healthy_array_and_no_raid_are_both_fine() {
         let a = run(&healthy().file("/proc/mdstat", MDSTAT_OK));
@@ -2142,6 +2319,34 @@ mod tests {
         assert_ne!(area(&a, "units").collection(), Collection::Collected);
     }
 
+    /// Wraps a fake server and records every command with its arguments.
+    struct Recorder {
+        inner: Fake,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Probe for Recorder {
+        fn read(&self, path: &str) -> Option<String> {
+            self.inner.read(path)
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.inner.exists(path)
+        }
+        fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{cmd} {}", args.join(" ")));
+            self.inner.run(cmd, args)
+        }
+        fn connect(&self, h: &str, p: u16) -> std::result::Result<Duration, String> {
+            self.inner.connect(h, p)
+        }
+        fn env(&self, n: &str) -> Option<String> {
+            self.inner.env(n)
+        }
+    }
+
     #[test]
     fn nothing_here_runs_a_command_that_could_leak_secrets() {
         // The commands this module may ask for. A new command needs a new line here and a review.
@@ -2151,7 +2356,10 @@ mod tests {
                 "list-units --type=service --state=failed --no-legend --plain",
             ),
             ("apt", "list --upgradable"),
-            ("stat", "-c %Y /var/lib/apt/lists"),
+            (
+                "find",
+                "/var/lib/apt/periodic/update-success-stamp /var/lib/apt/lists -maxdepth 1 -type f ( -name update-success-stamp -o -name *_Packages* -o -name *_InRelease ) -printf %T@\\n",
+            ),
             ("df", "-PT -B1"),
             ("df", "-PTi"),
             ("findmnt", "-rno TARGET,SOURCE,FSTYPE,OPTIONS"),
@@ -2168,6 +2376,38 @@ mod tests {
             assert!(
                 !production.contains(&format!("\"{forbidden}\"")),
                 "{forbidden} must not be run here"
+            );
+        }
+        // the argument lists: run the whole group against a recording server and compare every real call
+        // (command and arguments) with the list above, and every line of the list with a real call
+        let scan = "/dev/sda -d sat # x
+";
+        let rec = Recorder {
+            inner: root_server().cmd("smartctl --scan", scan).cmd(
+                "smartctl -H -d sat /dev/sda",
+                "PASSED
+",
+            ),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let _ = collect(&rec, NOW);
+        let calls = rec.calls.lock().unwrap().clone();
+        for c in &calls {
+            assert!(
+                ALLOWED
+                    .iter()
+                    .any(|(cmd, args)| *c == format!("{cmd} {args}")
+                        || c.starts_with(&format!("{cmd} {args} "))),
+                "a real call is not in ALLOWED: {c}"
+            );
+        }
+        for (cmd, args) in ALLOWED {
+            let line = format!("{cmd} {args}");
+            assert!(
+                calls
+                    .iter()
+                    .any(|c| *c == line || c.starts_with(&format!("{line} "))),
+                "ALLOWED lists a call that is never made: {line}"
             );
         }
         // every call of a command stands in the list above; a new one makes this count fail
