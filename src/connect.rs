@@ -496,7 +496,7 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str, ConnectError> {
         .ok_or_else(|| ConnectError::Protocol(format!("field {k} missing")))
 }
 
-/// The longest token the CLI keeps: the Windows Credential Manager takes about 1280 characters per entry.
+/// The longest token the CLI keeps: the Windows Credential Manager takes about 2560 bytes per entry.
 pub(crate) const MAX_CLI_TOKEN: usize = 2560;
 /// What a poll answer may carry for a CLI token before it is refused outright; between the two limits the sign-in says "too long to keep".
 const MAX_CLI_TOKEN_SEEN: usize = 4096;
@@ -525,6 +525,12 @@ fn shaped(
 /// The error code of an RFC 8628 error answer, or of the house shape `{"error": {"code": ...}}`.
 pub(crate) fn error_code(v: &Value) -> String {
     let e = v.get("error");
+    // the account says "try later" and names the reason in `error_description` (RFC 6749 shape)
+    if e.and_then(Value::as_str) == Some("temporarily_unavailable")
+        && let Some(d) = v.get("error_description").and_then(Value::as_str)
+    {
+        return tame(d, 40);
+    }
     let code = e
         .and_then(Value::as_str)
         .or_else(|| e.and_then(|x| x.get("code")).and_then(Value::as_str));
@@ -716,6 +722,19 @@ pub fn poll_once_as(
                 ),
             )
         };
+        // a renewal token that is there but unusable is an error, never silently dropped
+        if purpose == Purpose::Cli
+            && let Some(r) = v.get("refresh_token").filter(|r| !r.is_null())
+            && !r.as_str().is_some_and(|t| {
+                (20..=MAX_CLI_TOKEN_SEEN).contains(&t.len())
+                    && t.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            })
+        {
+            return Err(ConnectError::Protocol(
+                "refresh token has an unexpected form".into(),
+            ));
+        }
         return Ok(Poll::Approved(Approved {
             token,
             company,

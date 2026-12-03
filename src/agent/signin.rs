@@ -557,7 +557,7 @@ pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result
         Ok(Outcome::Done)
     } else {
         ui.ok("Abgemeldet", "Hier gelöscht.");
-        ui.warn("Im Konto ließ sich die Anmeldung nicht beenden; sie läuft von selbst ab (das Zugriffs-Token nach Minuten, die Erneuerung nach den Angaben des Kontos spätestens nach 60 Tagen).");
+        ui.warn("Im Konto ließ sich die Anmeldung nicht beenden; sie läuft von selbst ab (das Zugriffs-Token nach Minuten, die Erneuerung nach 30 Tagen ohne Nutzung, Standard des Kontos).");
         ui.flush()?;
         Ok(Outcome::Failed)
     }
@@ -579,15 +579,18 @@ fn renew(ctx: &Ctx<'_>, s: &mut Session, vault: Option<&dyn Vault>) -> Option<()
         return None;
     }
     let v: Value = serde_json::from_str(&r.body).ok()?;
-    s.token = v
+    let token = v
         .get("access_token")
         .and_then(Value::as_str)
         .and_then(Token::parse)?;
+    // a renewal token that is there but unusable ends the renewal (the person is told to sign in again), nothing is changed
+    let refresh = match v.get("refresh_token").filter(|r| !r.is_null()) {
+        None => None,
+        Some(r) => Some(r.as_str().and_then(Token::parse)?),
+    };
+    s.token = token;
     // a renewal token is used once: the new one replaces it
-    s.refresh = v
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .and_then(Token::parse);
+    s.refresh = refresh;
     s.info.renewable = s.refresh.is_some();
     if let Some(n) = v.get("expires_in").and_then(Value::as_u64) {
         s.info.expires_at =

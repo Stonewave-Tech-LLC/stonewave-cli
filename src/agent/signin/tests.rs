@@ -59,6 +59,10 @@ struct World {
     session_ended: RefCell<bool>,
     /// The approval carries a token of this length instead.
     long_token: Option<usize>,
+    /// The approval carries a renewal token of this length.
+    long_refresh: Option<usize>,
+    /// The renewal answers with a renewal token that is not usable.
+    bad_refresh_answer: RefCell<bool>,
 }
 
 type Shared = Rc<World>;
@@ -127,7 +131,14 @@ impl World {
             return match (method, path) {
                 ("POST", "/v1/device/code") => {
                     if let Some(c) = self.refuse_start {
-                        return reply(400, json!({"error": c}));
+                        return if c == "wave_url_not_configured" {
+                            reply(
+                                503,
+                                json!({"error": "temporarily_unavailable", "error_description": c}),
+                            )
+                        } else {
+                            reply(400, json!({"error": c}))
+                        };
                     }
                     assert_eq!(
                         body_json["purpose"], "cli",
@@ -159,6 +170,9 @@ impl World {
                     if self.wave_url {
                         v["wave_url"] = json!("https://wave.test");
                     }
+                    if let Some(n) = self.long_refresh {
+                        v["refresh_token"] = json!("r".repeat(n));
+                    }
                     if let Some(n) = self.long_token {
                         v["access_token"] = json!("a".repeat(n));
                     }
@@ -176,6 +190,12 @@ impl World {
                     }
                     *self.valid.borrow_mut() = TOKEN2.to_owned();
                     *self.rt_live.borrow_mut() = RT2.to_owned();
+                    if *self.bad_refresh_answer.borrow() {
+                        return reply(
+                            200,
+                            json!({"access_token": TOKEN2, "refresh_token": "bad token!", "expires_in": 900}),
+                        );
+                    }
                     reply(
                         200,
                         json!({"access_token": TOKEN2, "refresh_token": RT2, "expires_in": 900}),
@@ -858,7 +878,7 @@ fn a_401_at_logout_is_never_reported_as_ended() {
     assert_eq!(rig.logout(&mut ui), Outcome::Failed);
     assert!(!ui.text().contains("im Konto beendet"), "{}", ui.text());
     assert!(ui.has(Kind::Warn, "nicht beenden"), "{}", ui.text());
-    assert!(ui.has(Kind::Warn, "60 Tagen"), "{}", ui.text());
+    assert!(ui.has(Kind::Warn, "30 Tagen"), "{}", ui.text());
     assert!(!*rig.world.session_ended.borrow());
     assert!(rig.vault.names().is_empty());
 }
@@ -1050,4 +1070,72 @@ fn a_server_without_a_wave_address_is_one_sentence() {
         s,
         "Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet."
     );
+}
+
+#[test]
+fn the_real_answer_shape_for_a_missing_wave_address_gives_the_special_sentence() {
+    let mut w = World::new();
+    w.refuse_start = Some("wave_url_not_configured");
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(
+        ui.has(Kind::Fail, "Der Server ist noch nicht fertig eingerichtet"),
+        "{}",
+        ui.text()
+    );
+    assert!(!ui.text().contains("temporarily_unavailable"));
+}
+
+#[test]
+fn an_unusable_renewal_token_is_a_sentence_at_sign_in_and_at_renewal() {
+    // at sign-in: odd characters in the renewal token
+    let clock = std::rc::Rc::new(std::cell::Cell::new(std::time::Duration::ZERO));
+    let _ = clock;
+    let poll = |body: &str| {
+        struct One(String);
+        impl Http for One {
+            fn send(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<Reply, ConnectError> {
+                Ok(Reply {
+                    status: 200,
+                    body: self.0.clone(),
+                    retry_after: None,
+                })
+            }
+        }
+        connect::poll_once_as(
+            &One(body.to_owned()),
+            &Account::parse("https://account.test").unwrap(),
+            "dc",
+            Purpose::Cli,
+        )
+    };
+    let e = poll(&format!(
+        r#"{{"access_token":"{TOKEN}","refresh_token":"bad token with spaces!!"}}"#
+    ))
+    .err()
+    .expect("refused");
+    assert!(account_sentence(&e).contains("neueste Version"));
+    // too long to keep: said at sign-in
+    let mut w = World::new();
+    w.long_refresh = Some(crate::connect::MAX_CLI_TOKEN + 10);
+    let rig = Rig::new(w);
+    let mut ui = TestUi::new(&[]);
+    assert_eq!(rig.login(&mut ui), Outcome::Failed);
+    assert!(ui.has(Kind::Fail, "zu lang"), "{}", ui.text());
+    assert!(rig.vault.names().is_empty());
+    // at renewal: the account sends a renewal token that cannot be kept: nothing changes, one sentence
+    let rig = Rig::new(World::new());
+    rig.login(&mut TestUi::new(&[]));
+    *rig.world.valid.borrow_mut() = "something-else-entirely-0000".into();
+    *rig.world.bad_refresh_answer.borrow_mut() = true;
+    let e = rig.whoami().unwrap_err();
+    assert!(e.contains("stonewave login"), "{e}");
+    assert_eq!(rig.vault.get(ACCESS).unwrap().as_deref(), Some(TOKEN));
 }
