@@ -53,6 +53,15 @@ jobs:
             cargo-${{ matrix.os }}-stable-
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: probe icacls (temporary)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $d = Join-Path $env:TEMP "probe2"; New-Item -ItemType Directory $d | Out-Null
+          "user: $env:USERDOMAIN\$env:USERNAME   temp: $env:TEMP"
+          icacls $d
+          icacls $d /inheritance:r /grant:r "$env:USERDOMAIN\$env:USERNAME`:(OI)(CI)F"
+          icacls $d
       - name: test
         run: cargo test --all-targets 2>&1 | tee test.log
         shell: bash
