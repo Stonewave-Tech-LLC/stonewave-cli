@@ -2092,7 +2092,7 @@ fn the_tool_page_shows_version_and_place_and_the_help_is_the_typed_one() {
         crate::COMMIT,
         "/opt/sw/stonewave",
         "Hilfe anzeigen",
-        "Update: kommt später",
+        "Nach Updates suchen",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
@@ -2104,6 +2104,74 @@ fn the_tool_page_shows_version_and_place_and_the_help_is_the_typed_one() {
     assert!(matches!(r.app.top(), Screen::Tool { .. }));
     r.press(Key::Esc);
     assert!(is_start(&r));
+}
+
+// ------------------------------------------------------------------ the tool page: look for updates
+
+fn tool_update_entry(r: &mut Rig) {
+    open_area(r, 5);
+    r.press(Key::Down);
+    r.press(E);
+}
+
+#[test]
+fn looking_for_updates_runs_the_typed_check_and_says_when_nothing_is_newer() {
+    let mut r = Rig::start(snap());
+    r.world.capture_lines = vec!["aktuell: stonewave 0.3.0 (abc)".into()];
+    tool_update_entry(&mut r);
+    assert_eq!(r.calls(), ["capture update --check"]);
+    let screen = r.screen();
+    assert!(screen.contains("aktuell: stonewave 0.3.0"), "{screen}");
+    assert!(!screen.contains("Jetzt aktualisieren"), "{screen}");
+    assert!(r.world.interactive_args.is_empty());
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Tool { .. }));
+}
+
+#[test]
+fn a_newer_release_is_offered_with_nein_as_the_default() {
+    let mut r = Rig::start(snap());
+    r.world.capture_code = 1;
+    r.world.capture_lines = vec!["neu: 0.4.0 (abc), du hast 0.3.0 (def)".into()];
+    tool_update_entry(&mut r);
+    let screen = r.screen();
+    for text in ["neu: 0.4.0", "Jetzt aktualisieren?", "Nein", "Ja"] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // Enter is Nein: nothing runs
+    r.press(E);
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Tool { .. }));
+    // a yes starts the typed command, which does its own checks
+    r.press(E);
+    r.press(Key::Char('j'));
+    assert_eq!(r.world.interactive_args, vec![vec!["update".to_owned()]]);
+    assert!(
+        r.screen().contains("Die neue Version ist da"),
+        "{}",
+        r.screen()
+    );
+}
+
+#[test]
+fn a_refused_update_says_so_and_a_failed_check_is_shown_as_it_is() {
+    let mut r = Rig::start(snap());
+    r.world.capture_code = 1;
+    r.world.capture_lines = vec!["neu: 0.4.0 (abc), du hast 0.3.0 (def)".into()];
+    tool_update_entry(&mut r);
+    r.world.interactive_code = 3;
+    r.press(Key::Char('j'));
+    assert!(r.screen().contains("nicht gelungen"), "{}", r.screen());
+    assert!(r.screen().contains("Das alte Programm"), "{}", r.screen());
+    // the check itself failed (exit 3): the words of the command are shown, no question
+    let mut r = Rig::start(snap());
+    r.world.capture_code = 3;
+    r.world.capture_lines =
+        vec!["Die Suche nach Updates hat nicht geklappt: Download fehlgeschlagen".into()];
+    tool_update_entry(&mut r);
+    let screen = r.screen();
+    assert!(screen.contains("Download fehlgeschlagen"), "{screen}");
+    assert!(!screen.contains("Jetzt aktualisieren"), "{screen}");
 }
 
 // ------------------------------------------------------------------ the server area

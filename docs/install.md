@@ -17,6 +17,20 @@ Then run `stonewave` (the menu) in a new terminal. `stonewave --version` says th
 
 Run the same command again to update. It never goes back to an older release unless you ask for one by number.
 
+## Update from the program
+
+`stonewave update --check` only looks and says **aktuell** or **neu: x.y.z** (exit code 0, or 1 when there is a newer release; `--json` prints
+`stonewave.update/1`, see [json.md](json.md)). `stonewave update` does what the installer does, from inside the program: it reads
+`https://stonewavetech.com/cli/latest/manifest.txt`, downloads the file for this system next to the program, and refuses (and says **Nichts wurde
+installiert.**) when the size or SHA-256 differ from the manifest, when the Windows signature is not the company's (valid, exact subject, issued under
+the pinned Microsoft authority; Windows PowerShell checks it with the installer's own functions) or the macOS file is not signed with our Developer ID
+(`codesign`, pinned team), when the new program does not say what the manifest says to `--version`, or when the release is older than the program
+you have. On Linux the only check is the SHA-256 over HTTPS, with the limit named above. The program is replaced in one step (Windows: the running
+`.exe` is renamed to `stonewave.exe.old-<number>` first and removed the next time). On a **server** install (root, `/usr/local/bin`) only `--check`
+works; `install.sh` replaces there. The menu has the same under **Werkzeug**, "Nach Updates suchen", and asks *Jetzt aktualisieren?* with *Nein* as the default.
+
+A build of unpublished code (a commit that is not in the manifest) is offered the release too, as the installers do for the same version from another commit.
+
 ## What the installer does
 
 Both installers are short on purpose, so you can read them before running them (`curl --proto '=https' --tlsv1.2 -fsSL https://stonewavetech.com/cli/install.sh | less`).

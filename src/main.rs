@@ -18,6 +18,7 @@ mod style;
 mod term;
 mod tunnel;
 mod ui;
+mod update;
 
 use std::process::ExitCode;
 
@@ -73,7 +74,7 @@ struct Args {
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
 const HELP_STATUS: &str = "\
-Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
 const HELP: &str = "\
@@ -91,6 +92,7 @@ Commands:
   daemon         The daemon on a connected server (the service starts it; you rarely type it)
   banner         Play the banner (a demo: nothing is contacted, nothing changes)
   agent          Connect a coding agent on this machine to Wave: `stonewave agent --help` (connect, status, rotate, disconnect, run, station)
+  update         Bring this program to the newest release, with the installers' checks: `stonewave update --check` only looks, `stonewave update --help` has the rest
 
 Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
@@ -337,6 +339,10 @@ Try `stonewave --help`."
     };
     if raw.first().map(String::as_str) == Some("agent") {
         return agent::main(&raw[1..]);
+    }
+    // `stonewave update` has its own words and options
+    if raw.first().map(String::as_str) == Some("update") {
+        return update::main(&raw[1..]);
     }
     // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
     match menu_request(&raw) {

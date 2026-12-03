@@ -67,6 +67,8 @@ timestamp keeps it valid), the exact subject and whether it equals the one in th
 certificate and whether the installer would accept the pin (`RESULT: ok`) or refuse. Run it on the file that goes into the bundle **and** on a program freshly
 signed with the current Azure account, and compare the subject string and the authority's thumbprint with the values above.
 
+Run the program's own update against the same folder, with a copy of an older build (never the installed one): `STONEWAVE_UPDATE_TEST_DIR=out ./stonewave update --check`, then `update` (it must say **aktuell**, or replace the copy after the same checks). `stonewave update` has the pins built in, from the public values listed above (the authority's thumbprint, the team id); `STONEWAVE_WIN_CA_THUMBPRINTS` and `STONEWAVE_MAC_TEAM_ID` at build time replace them when the authority or the team changes, and the installer template is the one source of the Windows check (the program embeds its functions).
+
 Run the installers' own check against the folder on each system the release is for. It does everything the installer does except installing:
 
 ```bash
@@ -108,7 +110,7 @@ scripts/test-user-install.sh [path-to-a-linux-build-made-with-STONEWAVE_COMMIT=c
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-user-install.ps1             # Windows PowerShell 5.1: ps1 installer
 ```
 
-Test-only settings, never for a release: `STONEWAVE_BUNDLE_TEST=1` allows `STONEWAVE_BUNDLE_COMMIT` and `STONEWAVE_ALLOW_DIRTY` in `release-bundle.sh`
+Test-only settings, never for a release: `STONEWAVE_UPDATE_TEST_DIR` makes `stonewave update` read `latest/manifest.txt` and `<version>/<file>` from a folder instead of stonewavetech.com (every check stays on; it is not in the help; the tests and the gate below use it), `STONEWAVE_BUNDLE_TEST=1` allows `STONEWAVE_BUNDLE_COMMIT` and `STONEWAVE_ALLOW_DIRTY` in `release-bundle.sh`
 (the bundle then carries a `TEST-BUNDLE-NOT-FOR-PUBLISHING` file; without the switch both are refused), and `STONEWAVE_INSTALL_SOURCED=1` makes
 `install.sh` only define its functions and end with status 0 without installing anything.
 
