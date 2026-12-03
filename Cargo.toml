@@ -1,6 +1,6 @@
 [package]
 name = "stonewave-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Stonewave CLI: connect coding agents and servers to Wave, with safe, scoped hands (early build)"
