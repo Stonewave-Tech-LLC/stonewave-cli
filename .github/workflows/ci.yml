@@ -118,6 +118,12 @@ jobs:
           # doctor may exit non-zero on a runner when a check fails; only the JSON must be valid.
           ./target/release/stonewave doctor --json > doctor.json || echo "doctor exit code: $?"
           python3 -m json.tool doctor.json
+      - name: doctor --health --json on a real Linux system
+        run: |
+          # The health group reads the real system (disk, mounts, services, apt, RAID); show it, check the schema.
+          ./target/release/stonewave doctor --health --json > health.json || echo "doctor --health exit code: $?"
+          python3 -m json.tool health.json
+          python3 -c 'import json,sys; d=json.load(open("health.json")); s=d.get("schema"); print("schema:", s); sys.exit(0 if s == "stonewave.health/1" else 1)'
 
   # Installer tests. Not run on macOS for now: the sh test is Linux-only (GNU script/sha256sum).
   installers:
