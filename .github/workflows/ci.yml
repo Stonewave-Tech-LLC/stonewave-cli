@@ -219,3 +219,147 @@ jobs:
           path: target/x86_64-unknown-linux-musl/release/stonewave
           retention-days: 14
           if-no-files-found: error
+
+  # The optional own-logs step of `setup`, for real, on the throwaway runner (it is not a server of ours): the files, who can read them, the
+  # rotation, the agent's `logs` over the agent sshd with a certificate made here, and `revoke`. Nothing here talks to Wave.
+  own-logs:
+    name: own logs on a real Linux system
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-ownlogs-stable-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-ownlogs-stable-
+      - run: cargo build --release
+      - name: install the program and make a made-up certificate authority and agent key
+        run: |
+          set -eu
+          sudo install -m 0755 target/release/stonewave /usr/local/bin/stonewave
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ca" -C "ci-ca"
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/user" -C "ci-user"
+          ls -l /usr/sbin/sshd; command -v logrotate systemd-analyze expect || true
+          sudo apt-get install -y --no-install-recommends expect logrotate >/dev/null
+      - name: setup --dry-run shows the step and changes nothing
+        run: |
+          set -eu
+          sudo stonewave setup --dry-run --trust-file "$RUNNER_TEMP/ca.pub" | tee dry.txt
+          grep -q "Optional: let the agent read the logs of our own service" dry.txt
+          grep -q "Own logs" dry.txt
+          grep -q "stonewave-logs.conf" dry.txt
+          test ! -e /var/log/stonewave && test ! -e /etc/stonewave && ! id stonewave-agent
+          echo "dry run changed nothing"
+      - name: setup, answering the own-logs question with Enter, changes nothing for the agent
+        run: |
+          set -eu
+          export TERM=xterm-256color
+          # y to "Set this up?", Enter (the default, no) to the own-logs question
+          sudo -E expect -c 'set timeout 300; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Set this up?"; send "y"; expect "Let the agent read these logs?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
+          sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' enter.txt | grep -a "Own logs" || true
+          sudo ls -la /var/log/stonewave
+          test ! -e /var/log/stonewave/stonewaved.log
+          test ! -e /var/log/stonewave/stonewave-sshd.log
+          test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
+          test ! -e /etc/systemd/system/stonewave-sshd.service.d/stonewave-logs.conf
+          test ! -e /etc/logrotate.d/stonewave-logs
+          echo "no files, no drop-ins after Enter"
+      - name: setup --yes alone also leaves it off
+        run: |
+          set -eu
+          sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || echo "setup exit status: $?"
+          test ! -e /var/log/stonewave/stonewaved.log
+          test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
+          echo "--yes alone: still off"
+      - name: setup --own-logs, for real
+        run: |
+          set -eu
+          sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" || echo "setup exit status: $?"
+          sudo stat -c '%A %U:%G %n' /var/log/stonewave /var/log/stonewave/old /var/log/stonewave/*.log /var/log/stonewave/audit.jsonl
+          sudo cat /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf /etc/systemd/system/stonewave-sshd.service.d/stonewave-logs.conf /etc/logrotate.d/stonewave-logs
+          systemctl is-active stonewaved stonewave-sshd
+      - name: the two services write to their files
+        run: |
+          set -eu
+          ssh -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 nobody@127.0.0.1 true || true
+          sudo systemctl restart stonewaved
+          sleep 4
+          echo "--- stonewaved.log"; sudo cat /var/log/stonewave/stonewaved.log
+          echo "--- stonewave-sshd.log"; sudo cat /var/log/stonewave/stonewave-sshd.log
+          sudo test -s /var/log/stonewave/stonewaved.log
+          sudo test -s /var/log/stonewave/stonewave-sshd.log
+          sudo grep -q "not connected to Wave yet" /var/log/stonewave/stonewaved.log
+          # a made-up secret and a made-up key block line, written as the daemon would
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "$now stonewaved: login password=hunter2xyz failed" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
+          echo "$now stonewaved: creds ASIAMADEUPMADEUP1234 loaded" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
+      - name: another user cannot read the files; the agent user can; no journal group
+        run: |
+          set -eu
+          for f in stonewaved.log stonewave-sshd.log; do
+            if sudo -u nobody cat /var/log/stonewave/$f >/dev/null 2>nobody.err; then echo "nobody could read $f"; exit 1; fi
+            cat nobody.err
+            if sudo -u stonewave cat /var/log/stonewave/$f >/dev/null 2>daemon.err; then echo "the daemon user could read $f"; exit 1; fi
+            sudo -u stonewave-agent cat /var/log/stonewave/$f >/dev/null
+            echo "$f: nobody and the daemon user are refused, the agent user reads it"
+          done
+          if sudo -u nobody ls /var/log/stonewave/old >/dev/null 2>&1; then echo "nobody opened the old folder"; exit 1; fi
+          if sudo -u stonewave-agent ls /var/log/stonewave/old >/dev/null 2>&1; then echo "the agent opened the old folder"; exit 1; fi
+          groups=$(id -nG stonewave-agent); echo "groups of stonewave-agent: $groups"
+          for g in $groups; do case "$g" in adm|systemd-journal|sudo|root) echo "forbidden group $g"; exit 1;; esac; done
+      - name: the drop-ins and the rotation pass their checks
+        run: |
+          set -eu
+          systemd-analyze verify /etc/systemd/system/stonewaved.service /etc/systemd/system/stonewave-sshd.service || true
+          systemctl cat stonewave-sshd.service | grep -E "ExecStart|-E "
+          systemctl show stonewaved.service -p StandardOutput -p StandardError
+          sudo logrotate -d /etc/logrotate.d/stonewave-logs
+          # a real rotation: the live files stay readable for the agent group and nothing is lost to the agent
+          sudo logrotate -f /etc/logrotate.d/stonewave-logs
+          sudo ls -la /var/log/stonewave /var/log/stonewave/old
+          sudo stat -c '%A %U:%G %n' /var/log/stonewave/*.log
+          test "$(sudo stat -c '%a %U:%G' /var/log/stonewave/stonewaved.log)" = "640 root:stonewave-agent"
+          test "$(sudo stat -c '%a' /var/log/stonewave/old)" = "700"
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) stonewaved: after the rotation" | sudo tee -a /var/log/stonewave/stonewaved.log >/dev/null
+      - name: the agent reads the logs over the agent sshd (certificate made here)
+        run: |
+          set -eu
+          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
+          ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 logs > agent-logs.json
+          python3 -m json.tool agent-logs.json | head -80
+          python3 - <<'PY'
+          import json, sys
+          v = json.load(open("agent-logs.json"))["logs"]
+          src = {s["id"]: s for s in v["sources"]}
+          print({k: (s["readable"], s["line_count"], s["redacted_lines"]) for k, s in src.items()})
+          text = json.dumps(v)
+          ok = v["schema"] == "stonewave.logs/1" and v["secrets_blacked_out"] is True
+          ok = ok and "stonewaved.log" in src and src["stonewaved.log"]["readable"] and src["stonewaved.log"]["line_count"] > 0
+          ok = ok and "stonewave-sshd.log" in src and src["stonewave-sshd.log"]["readable"]
+          ok = ok and "hunter2xyz" not in text and "ASIAMADEUPMADEUP1234" not in text and "geschwärzt" in text
+          ok = ok and "after the rotation" in text
+          sys.exit(0 if ok else 1)
+          PY
+          sudo tail -n 3 /var/log/stonewave/audit.jsonl
+          sudo grep -q '"logs' /var/log/stonewave/audit.jsonl
+      - name: revoke takes the read right back
+        run: |
+          set -eu
+          sudo stonewave revoke --yes || echo "revoke exit status: $?"
+          sudo stat -c '%A %U:%G %n' /var/log/stonewave/*.log
+          test "$(sudo stat -c '%a %U:%G' /var/log/stonewave/stonewaved.log)" = "600 root:root"
+          test "$(sudo stat -c '%a %U:%G' /var/log/stonewave/stonewave-sshd.log)" = "600 root:root"
+          sudo test -s /var/log/stonewave/stonewaved.log
+          test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
+          test ! -e /etc/systemd/system/stonewave-sshd.service.d/stonewave-logs.conf
+          test ! -e /etc/logrotate.d/stonewave-logs
+          if sudo -u nobody cat /var/log/stonewave/stonewaved.log >/dev/null 2>&1; then echo "readable after revoke"; exit 1; fi
+          echo "after revoke: files stay, root only, drop-ins and rotation gone"

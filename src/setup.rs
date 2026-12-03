@@ -30,6 +30,16 @@ pub const HOST_KEY: &str = "/etc/stonewave/ssh/ssh_host_ed25519_key";
 pub const SSHD_UNIT: &str = "/etc/systemd/system/stonewave-sshd.service";
 pub const DAEMON_UNIT: &str = "/etc/systemd/system/stonewaved.service";
 pub const LOGROTATE: &str = "/etc/logrotate.d/stonewave";
+pub const LOGROTATE_OWN: &str = "/etc/logrotate.d/stonewave-logs";
+/// The optional own-logs step: where the daemon and the agent sshd write, and the drop-ins that tell systemd so.
+pub const DAEMON_LOG: &str = "/var/log/stonewave/stonewaved.log";
+pub const SSHD_LOG: &str = "/var/log/stonewave/stonewave-sshd.log";
+/// Rotated copies go here: root only, so the agent never reads more than the two live files.
+pub const LOG_OLD_DIR: &str = "/var/log/stonewave/old";
+pub const DAEMON_DROPIN_DIR: &str = "/etc/systemd/system/stonewaved.service.d";
+pub const DAEMON_DROPIN: &str = "/etc/systemd/system/stonewaved.service.d/stonewave-logs.conf";
+pub const SSHD_DROPIN_DIR: &str = "/etc/systemd/system/stonewave-sshd.service.d";
+pub const SSHD_DROPIN: &str = "/etc/systemd/system/stonewave-sshd.service.d/stonewave-logs.conf";
 pub const STATE: &str = "/var/lib/stonewave/state.json";
 pub const SERVER_KEY: &str = "/var/lib/stonewave/server.key";
 pub const SERVER_IDENTITY: &str = "/var/lib/stonewave/server.json";
@@ -494,6 +504,34 @@ pub fn logrotate() -> String {
     )
 }
 
+/// Drop-in for the daemon: its output goes to a file (and no longer to the journal).
+pub fn daemon_logs_dropin() -> String {
+    format!(
+        "# Written by `stonewave setup` (optional own-logs step). Removed by `stonewave revoke`.\n\
+         [Service]\n\
+         StandardOutput=append:{DAEMON_LOG}\n\
+         StandardError=append:{DAEMON_LOG}\n"
+    )
+}
+
+/// Drop-in for the agent sshd: `-E` instead of `-e`, so its log goes to a file (and no longer to the journal).
+pub fn sshd_logs_dropin() -> String {
+    format!(
+        "# Written by `stonewave setup` (optional own-logs step). Removed by `stonewave revoke`.\n\
+         [Service]\n\
+         ExecStart=\n\
+         ExecStart={SSHD_BIN} -D -E {SSHD_LOG} -f {SSHD_CONFIG}\n"
+    )
+}
+
+/// Rotation of the two files: daily, and at once when one is over 5 MB at the daily check, seven copies kept, packed. `copytruncate`
+/// loses nothing a restart would, and the copies go to a folder only root can open.
+pub fn logrotate_own() -> String {
+    format!(
+        "{DAEMON_LOG} {SSHD_LOG} {{\n    daily\n    maxsize 5M\n    rotate 7\n    compress\n    delaycompress\n    copytruncate\n    missingok\n    notifempty\n    olddir {LOG_OLD_DIR}\n    su root root\n}}\n"
+    )
+}
+
 pub fn state_json(version: &str, revoked: bool) -> String {
     serde_json::json!({
         "version": version,
@@ -854,6 +892,105 @@ pub fn logbook(sys: &dyn Sys, dry: bool) -> R<Outcome> {
     Ok(finish(ctx, "audit log in place"))
 }
 
+/// Whether the optional own-logs step is in place (its drop-ins exist).
+pub fn own_logs_enabled(sys: &dyn Sys) -> bool {
+    sys.exists(DAEMON_DROPIN) || sys.exists(SSHD_DROPIN)
+}
+
+/// Makes sure a log file exists, owned by root, readable by the agent user's group and nobody else. Never truncates an existing file.
+fn own_log_file(ctx: &mut Ctx<'_>, path: &str) -> R<()> {
+    if !ctx.sys.exists(path) {
+        ctx.file(path, "", 0o640, ("root", AGENT_USER))?;
+    } else if !ctx.matches(path, 0o640, ("root", AGENT_USER)) {
+        ctx.refuse_symlink(path)?;
+        ctx.act(
+            format!("fix rights of {path}"),
+            "chown",
+            &["-h", &format!("root:{AGENT_USER}"), path],
+        )?;
+        ctx.chmod(format!("fix mode of {path}"), 0o640, path)?;
+    }
+    Ok(())
+}
+
+/// The optional step "own logs": the daemon and the agent sshd write to `/var/log/stonewave/`, rotated, readable for the agent user's
+/// group only, so `agent-shell logs` can show them. Not a part of [`run_steps`]: it is a question with *no* as the answer. `want` is the
+/// answer; a step that is already in place is kept up to date whatever `want` says (and `revoke` takes it away again).
+pub fn own_logs(sys: &dyn Sys, dry: bool, want: bool) -> R<StepReport> {
+    let name = "Own logs";
+    let report = |outcome| StepReport { name, outcome };
+    if !want && !own_logs_enabled(sys) {
+        return Ok(report(Outcome::Kept(
+            "off (optional) · the agent reads only audit.jsonl".into(),
+        )));
+    }
+    if !dry && !user_exists(sys, AGENT_USER) {
+        return Ok(report(Outcome::Attention(format!(
+            "{AGENT_USER} does not exist yet: run setup first"
+        ))));
+    }
+    let mut ctx = Ctx::new(sys, dry);
+    ctx.dir(VAR_LOG, 0o755, ("root", "root"))?;
+    ctx.dir(LOG_OLD_DIR, 0o700, ("root", "root"))?;
+    own_log_file(&mut ctx, DAEMON_LOG)?;
+    own_log_file(&mut ctx, SSHD_LOG)?;
+    let mut units_changed = false;
+    for (dir, file, text) in [
+        (DAEMON_DROPIN_DIR, DAEMON_DROPIN, daemon_logs_dropin()),
+        (SSHD_DROPIN_DIR, SSHD_DROPIN, sshd_logs_dropin()),
+    ] {
+        ctx.dir(dir, 0o755, ("root", "root"))?;
+        units_changed |= ctx.file(file, &text, 0o644, ("root", "root"))?;
+    }
+    ctx.file(LOGROTATE_OWN, &logrotate_own(), 0o644, ("root", "root"))?;
+    if units_changed {
+        ctx.act("reload systemd", "systemctl", &["daemon-reload"])?;
+        for unit in ["stonewaved", "stonewave-sshd"] {
+            if dry || is_active(sys, unit) {
+                ctx.act(
+                    format!("restart {unit} (if it runs) so that it writes to its file"),
+                    "systemctl",
+                    &["restart", unit],
+                )?;
+            }
+        }
+    }
+    Ok(report(finish(ctx, "own logs in place")))
+}
+
+/// What `revoke` does to the own-logs step: the drop-ins and the rotation go, the two files stay, and only root can read them.
+fn revoke_own_logs(sys: &dyn Sys, dry: bool) -> R<StepReport> {
+    let mut ctx = Ctx::new(sys, dry);
+    let mut removed = false;
+    for f in [DAEMON_DROPIN, SSHD_DROPIN, LOGROTATE_OWN] {
+        if sys.exists(f) {
+            ctx.note(format!("remove {f}"));
+            if !dry {
+                sys.remove(f);
+            }
+            removed = true;
+        }
+    }
+    if removed {
+        ctx.act("reload systemd", "systemctl", &["daemon-reload"])?;
+    }
+    for f in [DAEMON_LOG, SSHD_LOG] {
+        if sys.exists(f) && !ctx.matches(f, 0o600, ("root", "root")) {
+            ctx.refuse_symlink(f)?;
+            ctx.act(
+                format!("take the read right of {AGENT_USER} from {f} (the file stays)"),
+                "chown",
+                &["-h", "root:root", f],
+            )?;
+            ctx.chmod(format!("close {f} to everybody but root"), 0o600, f)?;
+        }
+    }
+    Ok(StepReport {
+        name: "Own logs",
+        outcome: finish(ctx, "no own-log rights to take back"),
+    })
+}
+
 /// Step 7: does it work? Reads only.
 pub fn health(sys: &dyn Sys, checks: &[Check]) -> Outcome {
     let mut problems = Vec::new();
@@ -1121,6 +1258,9 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
         name: "Agent user",
         outcome: finish(ctx, "agent user already locked"),
     });
+
+    // 3b. Take the read right on our own log files away (the files stay).
+    reports.push(revoke_own_logs(sys, dry)?);
 
     // 4. Note it in the log, which stays.
     let logged = audit(sys, dry, "revoke-all");
@@ -2114,5 +2254,164 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
             sshd_unit().contains("install -d -m 0755 /run/sshd"),
             "never removes the server's own /run/sshd"
         );
+    }
+
+    fn set_up(fake: &Fake) {
+        run(
+            fake,
+            false,
+            vec![parse_key_line(&ed25519_line(1, "Office PC"), "d").unwrap()],
+        );
+    }
+
+    #[test]
+    fn own_logs_without_a_yes_changes_nothing() {
+        let fake = Fake::new();
+        set_up(&fake);
+        fake.clear_log();
+        let r = own_logs(&fake, false, false).unwrap();
+        assert!(
+            matches!(r.outcome, Outcome::Kept(ref t) if t.starts_with("off")),
+            "{r:?}"
+        );
+        assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+        assert!(!own_logs_enabled(&fake));
+        assert!(fake.file(DAEMON_LOG).is_none() && fake.file(SSHD_DROPIN).is_none());
+        // the normal steps never touch it either, not even the run of a whole setup
+        assert!(fake.file(LOGROTATE_OWN).is_none());
+        // the preview of a "yes" is a plan and changes nothing
+        let plan = own_logs(&fake, true, true).unwrap();
+        assert!(
+            matches!(plan.outcome, Outcome::Changed(ref c) if c.len() >= 6),
+            "{plan:?}"
+        );
+        assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+        assert!(!own_logs_enabled(&fake));
+    }
+
+    #[test]
+    fn own_logs_with_a_yes_writes_the_files_readable_for_the_agent_group_only() {
+        let fake = Fake::new();
+        set_up(&fake);
+        let r = own_logs(&fake, false, true).unwrap();
+        assert!(matches!(r.outcome, Outcome::Changed(_)), "{r:?}");
+        for log in [DAEMON_LOG, SSHD_LOG] {
+            let st = fake.stat(log).unwrap();
+            assert_eq!(
+                (st.mode, st.user.as_str(), st.group.as_str()),
+                (0o640, "root", AGENT_USER),
+                "{log}"
+            );
+        }
+        let old = fake.stat(LOG_OLD_DIR).unwrap();
+        assert_eq!((old.mode, old.user.as_str()), (0o700, "root"));
+        assert!(
+            fake.file(DAEMON_DROPIN)
+                .unwrap()
+                .contains("StandardOutput=append:/var/log/stonewave/stonewaved.log")
+        );
+        assert!(
+            fake.file(DAEMON_DROPIN)
+                .unwrap()
+                .contains("StandardError=append:/var/log/stonewave/stonewaved.log")
+        );
+        assert!(
+            fake.file(SSHD_DROPIN)
+                .unwrap()
+                .contains("-E /var/log/stonewave/stonewave-sshd.log")
+        );
+        assert_eq!(fake.file(LOGROTATE_OWN).unwrap(), logrotate_own());
+        let cmds = fake.commands().join("\n");
+        assert!(cmds.contains("systemctl daemon-reload"));
+        assert!(
+            cmds.contains("systemctl restart stonewaved")
+                && cmds.contains("systemctl restart stonewave-sshd")
+        );
+        assert!(own_logs_enabled(&fake));
+        // a second run, with no answer at all, keeps it and changes nothing
+        fake.clear_log();
+        let again = own_logs(&fake, false, false).unwrap();
+        assert!(matches!(again.outcome, Outcome::Kept(_)), "{again:?}");
+        assert!(fake.commands().is_empty(), "{:?}", fake.commands());
+        // an existing log keeps its content, only the rights are fixed
+        fake.set_file(DAEMON_LOG, "a line\n", 0o644, "root", "root");
+        own_logs(&fake, false, false).unwrap();
+        assert_eq!(fake.file(DAEMON_LOG).unwrap(), "a line\n");
+        assert_eq!(fake.stat(DAEMON_LOG).unwrap().mode, 0o640);
+        assert_eq!(fake.stat(DAEMON_LOG).unwrap().group, AGENT_USER);
+    }
+
+    #[test]
+    fn revoke_takes_the_read_right_back_and_keeps_the_files() {
+        let fake = Fake::new();
+        set_up(&fake);
+        own_logs(&fake, false, true).unwrap();
+        fake.set_file(DAEMON_LOG, "daemon line\n", 0o640, "root", AGENT_USER);
+        let r = revoke(&fake, false, None).unwrap();
+        assert!(
+            r.iter()
+                .all(|s| !matches!(s.outcome, Outcome::Attention(_))),
+            "{r:?}"
+        );
+        assert!(
+            r.iter()
+                .any(|s| s.name == "Own logs" && matches!(s.outcome, Outcome::Changed(_)))
+        );
+        for log in [DAEMON_LOG, SSHD_LOG] {
+            let st = fake.stat(log).unwrap();
+            assert_eq!(
+                (st.mode, st.user.as_str(), st.group.as_str()),
+                (0o600, "root", "root"),
+                "{log}"
+            );
+        }
+        assert_eq!(fake.file(DAEMON_LOG).unwrap(), "daemon line\n");
+        assert!(!own_logs_enabled(&fake));
+        assert!(fake.file(LOGROTATE_OWN).is_none());
+        // a revoke dry run changes nothing, a second revoke has nothing left to do for this step
+        let again = revoke(&fake, false, None).unwrap();
+        assert!(
+            again
+                .iter()
+                .any(|s| s.name == "Own logs" && matches!(s.outcome, Outcome::Kept(_)))
+        );
+        // a new setup does not open the logs again without a yes
+        set_up(&fake);
+        assert!(!own_logs_enabled(&fake));
+        assert_eq!(fake.stat(DAEMON_LOG).unwrap().mode, 0o600);
+    }
+
+    #[test]
+    fn the_own_logs_files_name_no_journal_group_and_no_other_service() {
+        for text in [daemon_logs_dropin(), sshd_logs_dropin(), logrotate_own()] {
+            for never in ["systemd-journal", "adm", "sudo", "journalctl"] {
+                assert!(
+                    !text
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                        .any(|w| w == never),
+                    "{never} in {text}"
+                );
+            }
+        }
+        let r = logrotate_own();
+        for must in [
+            "copytruncate",
+            "rotate 7",
+            "maxsize 5M",
+            "olddir /var/log/stonewave/old",
+            "stonewaved.log",
+            "stonewave-sshd.log",
+        ] {
+            assert!(r.contains(must), "{must}");
+        }
+        assert!(
+            !r.contains("audit.jsonl"),
+            "the audit log has its own rotation"
+        );
+        assert!(
+            sshd_logs_dropin().contains("ExecStart=\n"),
+            "the old ExecStart is cleared first"
+        );
+        assert!(!sshd_logs_dropin().contains(" -e "));
     }
 }

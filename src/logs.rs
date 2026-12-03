@@ -3,7 +3,8 @@
 //! * `journalctl` is the only command, never through a shell, never with sudo, never with an argument that came from outside as it was:
 //!   the unit name and the time are checked strictly and written into fixed argument shapes (see [`allowed_argv`]), and the call is refused
 //!   when it does not have one of those shapes. It runs with the deadline and the output cap of the health checks (`Probe::run_checked`).
-//! * Lines and time are limited ([`MAX_LINES`], [`MAX_SINCE_MINUTES`]); control characters are replaced.
+//! * Lines and time are limited ([`MAX_LINES`], [`MAX_SINCE_MINUTES`]); control characters are replaced. The journal is read with a
+//!   time and size bound and **blacked out first, cut afterwards**: no `--lines` window is applied before the redaction.
 //! * What this user may not read is one German sentence ("nicht lesbar", with the reason), not an error.
 //! * For the agent, [`own_service`] reads **only** our own service: the units [`OWN_UNITS`] and the files in [`OWN_LOG_DIR`], with the
 //!   secrets blacked out ([`crate::redact`]) before a line is returned. The caller names nothing.
@@ -31,6 +32,11 @@ pub const OWN_UNITS: [&str; 2] = ["stonewaved", "stonewave-sshd"];
 pub const OWN_LOG_DIR: &str = "/var/log/stonewave";
 /// Files of that folder that are looked at, at most.
 const MAX_FILES: usize = 8;
+/// The files the agent reads, by these names and no others: the audit log, and what the optional own-logs step of `setup` lets the
+/// daemon and the agent sshd write.
+pub const OWN_FILES: [&str; 3] = ["audit.jsonl", "stonewaved.log", "stonewave-sshd.log"];
+/// How many journal lines are read before the secrets are blacked out and the window is cut (the output has its own size cap).
+const JOURNAL_READ_LINES: usize = 2000;
 /// How much of the end of a file is read.
 const MAX_FILE_BYTES: u64 = 128 * 1024;
 
@@ -139,7 +145,7 @@ fn journal_args(scope: &Scope, since: Since, errors: bool) -> Vec<String> {
         "--no-pager".to_owned(),
         "--output=short-iso".to_owned(),
         "--utc".to_owned(),
-        format!("--lines={MAX_LINES}"),
+        format!("--lines={JOURNAL_READ_LINES}"),
         since.argument(),
     ];
     if errors {
@@ -171,7 +177,7 @@ pub fn allowed_argv(args: &[String]) -> bool {
     if a0 != "--no-pager"
         || a1 != "--output=short-iso"
         || a2 != "--utc"
-        || !n(a3, "--lines=", "", MAX_LINES as u64)
+        || !n(a3, "--lines=", "", JOURNAL_READ_LINES as u64)
         || !n(a4, "--since=-", "min", MAX_SINCE_MINUTES)
     {
         return false;
@@ -356,6 +362,10 @@ pub trait LogFiles {
     fn names(&self) -> Result<Vec<String>, String>;
     /// The end of one of those files (at most [`MAX_FILE_BYTES`]; a first line cut in the middle is dropped).
     fn tail(&self, name: &str) -> Result<String, String>;
+    /// When the file was last written (seconds since 1970), for files whose lines carry no time. None when unknown.
+    fn modified(&self, _name: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// A name that may be read: letters, digits and `_ . -`, not hidden, not packed.
@@ -441,6 +451,19 @@ impl LogFiles for RealFiles {
             text
         })
     }
+
+    fn modified(&self, name: &str) -> Option<u64> {
+        if !plain_log_name(name) {
+            return None;
+        }
+        // `symlink_metadata` does not follow a link
+        let meta = std::fs::symlink_metadata(format!("{}/{name}", self.dir)).ok()?;
+        meta.modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs())
+    }
 }
 
 /// A line that looks like an error (for `errors` on a file that has no priorities).
@@ -453,8 +476,14 @@ fn looks_like_error(line: &str) -> bool {
     .any(|w| l.contains(w))
 }
 
-/// The `"ts":<seconds>` of a JSON line, if it has one.
+/// The time of a line, if it has one: the `"ts":<seconds>` of a JSON line, or an ISO time at its start (`2026-12-03T10:00:01Z`, with
+/// fractions or an offset too), as the daemon and sshd write it.
 fn line_ts(line: &str) -> Option<u64> {
+    if let Some(first) = line.split_whitespace().next()
+        && let Some(t) = crate::agent::timefmt::parse_iso(first)
+    {
+        return u64::try_from(t).ok();
+    }
     let rest = &line[line.find("\"ts\":")? + 5..];
     let digits: String = rest
         .trim_start()
@@ -483,9 +512,11 @@ pub fn read_files(
         .map(|name| match files.tail(name) {
             Err(why) => Part::unreadable(name, "file", &why),
             Ok(text) => {
+                // a file nobody wrote to inside the window has nothing for it, whether its lines carry a time or not
+                let stale = files.modified(name).is_some_and(|m| m < oldest);
                 let kept: Vec<&str> = text
                     .lines()
-                    .filter(|l| !l.trim().is_empty())
+                    .filter(|l| !stale && !l.trim().is_empty())
                     .filter(|l| line_ts(l).is_none_or(|t| t >= oldest))
                     .filter(|l| !errors || looks_like_error(l))
                     .collect();
@@ -515,6 +546,32 @@ pub fn local(p: &dyn Probe, scope: &Scope, since: Since, errors: bool) -> Vec<Pa
     vec![read_journal(p, &id, scope, since, errors, false)]
 }
 
+/// Only the files of [`OWN_FILES`], whatever else lies in the folder.
+struct Fixed<'a>(&'a dyn LogFiles);
+
+impl LogFiles for Fixed<'_> {
+    fn names(&self) -> Result<Vec<String>, String> {
+        self.0.names().map(|n| {
+            n.into_iter()
+                .filter(|f| OWN_FILES.contains(&f.as_str()))
+                .collect()
+        })
+    }
+    fn tail(&self, name: &str) -> Result<String, String> {
+        if OWN_FILES.contains(&name) {
+            self.0.tail(name)
+        } else {
+            Err("Der Dateiname ist nicht erlaubt.".into())
+        }
+    }
+    fn modified(&self, name: &str) -> Option<u64> {
+        OWN_FILES
+            .contains(&name)
+            .then(|| self.0.modified(name))
+            .flatten()
+    }
+}
+
 /// `stonewave agent-shell logs [errors]`: our own service only, secrets blacked out, fixed limits. The caller names nothing.
 pub fn own_service(
     p: &dyn Probe,
@@ -536,7 +593,14 @@ pub fn own_service(
             )
         })
         .collect();
-    parts.extend(read_files(files, OWN_LOG_DIR, since, errors, now, true));
+    parts.extend(read_files(
+        &Fixed(files),
+        OWN_LOG_DIR,
+        since,
+        errors,
+        now,
+        true,
+    ));
     (since, parts)
 }
 
@@ -570,7 +634,7 @@ pub fn journal_note(parts: &[Part]) -> Option<&'static str> {
     parts
         .iter()
         .any(|p| p.kind == "journal" && !p.readable)
-        .then_some("Das Journal ist für diesen Benutzer nicht lesbar: Es kommen nur die Dateien in /var/log/stonewave/ zurück.")
+        .then_some("Das Journal ist für diesen Benutzer nicht lesbar: Es kommen nur die Dateien in /var/log/stonewave/ zurück (audit.jsonl, und die Logs der eigenen Dienste, wenn `sudo stonewave setup --own-logs` sie dort ablegt).")
 }
 
 /// Plain German text for the person at the server.
@@ -754,7 +818,7 @@ mod tests {
             "--no-pager",
             "--output=short-iso",
             "--utc",
-            "--lines=200",
+            "--lines=2000",
             "--since=-60min",
         ];
         assert!(allowed_argv(&s(&base)));
@@ -771,28 +835,28 @@ mod tests {
                 "--no-pager",
                 "--output=export",
                 "--utc",
-                "--lines=200",
+                "--lines=2000",
                 "--since=-60min",
             ]),
             s(&[
                 "--no-pager",
                 "--output=short-iso",
                 "--utc",
-                "--lines=201",
+                "--lines=2001",
                 "--since=-60min",
             ]),
             s(&[
                 "--no-pager",
                 "--output=short-iso",
                 "--utc",
-                "--lines=200",
+                "--lines=2000",
                 "--since=-10081min",
             ]),
             s(&[
                 "--no-pager",
                 "--output=short-iso",
                 "--utc",
-                "--lines=200",
+                "--lines=2000",
                 "--since=-1min;id",
             ]),
             s(&[&base[..], &["--unit=-x"]].concat()),
@@ -1097,5 +1161,67 @@ mod tests {
         assert!(tail.ends_with("line 39999\n") && tail.starts_with("line "));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn the_journal_is_blacked_out_before_it_is_cut() {
+        // a key block starts 240 lines before the end and runs on into the window of the newest 200 lines
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("2026-12-03T10:00:00+0000 h app[1]: early {i}\n"));
+        }
+        text.push_str("2026-12-03T10:00:01+0000 h app[1]: -----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for i in 0..100 {
+            text.push_str(&format!(
+                "2026-12-03T10:00:02+0000 h app[1]: b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB{i:04}\n"
+            ));
+        }
+        text.push_str("2026-12-03T10:00:03+0000 h app[1]: -----END OPENSSH PRIVATE KEY-----\n");
+        for i in 0..160 {
+            text.push_str(&format!("2026-12-03T10:00:04+0000 h app[1]: late {i}\n"));
+        }
+        let fake = Fake::default().answer("--unit=stonewaved", ok(&text));
+        let (_, parts) = own_service(&fake, &Files(vec![]), false, NOW);
+        let unit = parts.iter().find(|p| p.id == "stonewaved.service").unwrap();
+        assert_eq!(unit.lines.len(), MAX_LINES);
+        let all = unit.lines.join("\n");
+        assert!(!all.contains("b3BlbnNz"), "a key line reached the agent");
+        assert!(all.contains("late 159"));
+        // the call asks for a wide read, never for the final window
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(calls[0].contains("--lines=2000") && !calls[0].contains("--lines=200 "));
+    }
+
+    #[test]
+    fn the_agent_reads_the_fixed_file_names_only_and_dates_the_lines_it_can() {
+        let files = Files(vec![
+            (
+                "stonewaved.log",
+                format!(
+                    "2026-11-01T10:00:00Z stonewaved: very old\n{} stonewaved: fresh password=hunter2\nundated line\n",
+                    crate::agent::timefmt::format_iso(NOW as i64 - 30)
+                ),
+            ),
+            (
+                "stonewave-sshd.log",
+                "2026-12-03T10:00:00.123456+00:00 h sshd[2]: x\n".into(),
+            ),
+            ("other.log", "SHOULD NOT BE READ\n".into()),
+            ("stonewaved.log.1", "SHOULD NOT BE READ\n".into()),
+        ]);
+        let fake = Fake::default();
+        let (_, parts) = own_service(&fake, &files, false, NOW);
+        let ids: Vec<&str> = parts
+            .iter()
+            .filter(|p| p.kind == "file")
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ids, ["stonewaved.log", "stonewave-sshd.log"]);
+        let all = serde_json::to_string(&parts.iter().map(Part::json).collect::<Vec<_>>()).unwrap();
+        assert!(
+            !all.contains("SHOULD NOT") && !all.contains("very old") && !all.contains("hunter2")
+        );
+        let d = parts.iter().find(|p| p.id == "stonewaved.log").unwrap();
+        assert_eq!(d.lines.len(), 2, "{:?}", d.lines);
     }
 }

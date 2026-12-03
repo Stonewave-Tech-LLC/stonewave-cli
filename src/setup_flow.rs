@@ -5,7 +5,7 @@
 
 use crate::banner;
 use crate::doctor;
-use crate::flow::{Host, Outcome as FlowOutcome, ask};
+use crate::flow::{Host, Outcome as FlowOutcome, ask, ask_default_no};
 use crate::realsys::RealSys;
 use crate::setup::{self, Config, Outcome, StepReport, Sys, TrustKey};
 use crate::style::{ColorMode, pal};
@@ -15,8 +15,17 @@ use crate::ui::{DETAIL, INDENT};
 pub struct SetupArgs {
     pub dry_run: bool,
     pub yes: bool,
+    /// `--own-logs`: say yes to the optional own-logs step without asking (`--yes` alone never does).
+    pub own_logs: bool,
     pub trust_files: Vec<String>,
 }
+
+/// What the optional own-logs step means, in plain words (shown with its plan).
+const OWN_LOGS_TEXT: [&str; 3] = [
+    "The daemon and the agent sshd then write to files in /var/log/stonewave/ (and no longer to the journal).",
+    "Only root and the agent user's group can read those files; the journal and other services stay closed to the agent.",
+    "`sudo stonewave revoke` takes the read right back; the files stay.",
+];
 
 pub(crate) fn row(m: ColorMode, r: &StepReport, dry: bool) -> Vec<String> {
     let name = format!("{:<15}", r.name);
@@ -166,6 +175,30 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
         term.flush()?;
         return Ok(FlowOutcome::Failed);
     }
+    // The optional step: shown with the plan, a question with *no* as the answer. Already in place: kept up to date, no question.
+    let own_logs_on = setup::own_logs_enabled(&sys);
+    let own_logs_plan = if own_logs_on {
+        None
+    } else {
+        match setup::own_logs(&sys, true, true) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                term.line(&format!("{INDENT}{}", m.fg(pal::RED, &e)));
+                return Ok(FlowOutcome::Failed);
+            }
+        }
+    };
+    if let Some(r) = &own_logs_plan {
+        term.line(&format!(
+            "{INDENT}{}",
+            m.bold("Optional: let the agent read the logs of our own service")
+        ));
+        show(term, std::slice::from_ref(r), true);
+        for text in OWN_LOGS_TEXT {
+            term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, text)));
+        }
+        term.blank();
+    }
     if args.dry_run {
         term.line(&format!(
             "{INDENT}{}",
@@ -196,9 +229,25 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
         }
         term.blank();
     }
+    // Only an answer of yes (or --own-logs) turns it on; Enter, n, no terminal and --yes alone leave it off.
+    let want_own_logs = own_logs_on
+        || args.own_logs
+        || (own_logs_plan.is_some() && ask_default_no(term, "Let the agent read these logs?")?);
 
     match setup::run_steps(&sys, false, &cfg, &checks, |_| {}) {
-        Ok(done) => {
+        Ok(mut done) => {
+            match setup::own_logs(&sys, false, want_own_logs) {
+                Ok(r) => done.push(r),
+                Err(e) => {
+                    show(term, &done, false);
+                    term.line(&format!(
+                        "{INDENT}{}",
+                        m.fg(pal::RED, &format!("Own logs: {e}. Run setup again."))
+                    ));
+                    term.flush()?;
+                    return Ok(FlowOutcome::Failed);
+                }
+            }
             term.line(&format!("{INDENT}{}", m.bold("Setup")));
             show(term, &done, false);
             term.blank();

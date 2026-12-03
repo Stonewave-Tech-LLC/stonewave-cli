@@ -398,6 +398,11 @@ impl Term {
     /// typed ahead cannot confirm something the person has not read. Without a
     /// terminal to ask, the answer is no.
     pub fn ask_yes_no(&mut self) -> Result<bool> {
+        self.ask_yes_no_with(None)
+    }
+
+    /// Like [`Self::ask_yes_no`]; `enter` is what the Enter key answers (`None`: Enter is ignored).
+    pub fn ask_yes_no_with(&mut self, enter: Option<bool>) -> Result<bool> {
         self.flush()?;
         match self.caps.input {
             Input::Keyboard => {
@@ -407,6 +412,7 @@ impl Term {
                     match self.poll_key(Duration::from_secs(3600))? {
                         Some(Key::Yes) => return Ok(true),
                         Some(Key::No) => return Ok(false),
+                        Some(Key::Enter) if enter.is_some() => return Ok(enter == Some(true)),
                         _ => {}
                     }
                 }

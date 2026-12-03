@@ -15,6 +15,14 @@ use crate::relay::{self, Paths};
 use crate::tunnel::{self, CurlTransport, EXIT_REVOKED, End, Settings};
 use crate::{doctor, health};
 
+/// A line on stderr with the UTC time in front. The journal dates lines itself; the optional log file of `setup` does not, and the agent
+/// reads that file by time.
+macro_rules! say {
+    ($($a:tt)*) => {
+        eprintln!("{} {}", crate::agent::timefmt::now_iso(), format_args!($($a)*))
+    };
+}
+
 pub const HEALTH_FILE: &str = "/var/lib/stonewave/health.json";
 pub const TUNNEL_FILE: &str = "/var/lib/stonewave/tunnel.json";
 
@@ -39,7 +47,7 @@ pub fn health_text() -> String {
 pub fn write_tunnel_state(state: &str, detail: &str) {
     let v = serde_json::json!({ "state": state, "detail": detail, "ts": now_secs() });
     if let Err(e) = write_atomic(TUNNEL_FILE, &(v.to_string() + "\n")) {
-        eprintln!("stonewaved: cannot write {TUNNEL_FILE}: {e}");
+        say!("stonewaved: cannot write {TUNNEL_FILE}: {e}");
     }
 }
 
@@ -49,7 +57,7 @@ pub fn run_daemon() -> ExitCode {
         let text = health_text();
         let wrapped = format!(r#"{{"ts":{},"health":{text}}}"#, now_secs());
         if let Err(e) = write_atomic(HEALTH_FILE, &(wrapped + "\n")) {
-            eprintln!("stonewaved: cannot write {HEALTH_FILE}: {e}");
+            say!("stonewaved: cannot write {HEALTH_FILE}: {e}");
         }
         text
     });
@@ -62,7 +70,7 @@ pub fn run_daemon() -> ExitCode {
             break found;
         }
         if !told {
-            eprintln!(
+            say!(
                 "stonewaved: this server is not connected to Wave yet (no server key); keeping the local health report only"
             );
             told = true;
@@ -74,7 +82,7 @@ pub fn run_daemon() -> ExitCode {
     let relay_addr = match Account::parse(&identity.relay) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("stonewaved: the relay address in server.json is not usable: {e}");
+            say!("stonewaved: the relay address in server.json is not usable: {e}");
             return ExitCode::from(EXIT_REVOKED);
         }
     };
@@ -83,14 +91,14 @@ pub fn run_daemon() -> ExitCode {
         server_ref: identity.server_ref.clone(),
         key,
     });
-    eprintln!(
+    say!(
         "stonewaved: {} for {} via {}",
         identity.name,
         identity.company,
         relay_addr.host_text()
     );
     let status = |state: &str, detail: &str| {
-        eprintln!("stonewaved: {state} {detail}");
+        say!("stonewaved: {state} {detail}");
         write_tunnel_state(state, detail);
     };
     match tunnel::run_forever(
@@ -101,7 +109,7 @@ pub fn run_daemon() -> ExitCode {
         &AtomicBool::new(false),
     ) {
         End::Revoked => {
-            eprintln!(
+            say!(
                 "stonewaved: Wave cut this server off; stopping for good (`sudo stonewave setup` to start again)"
             );
             ExitCode::from(EXIT_REVOKED)

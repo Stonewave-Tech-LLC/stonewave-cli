@@ -261,8 +261,28 @@ fn sentence_value(subject: &str, value: &str) -> bool {
     }
     let l = value.to_ascii_lowercase();
     let remark = [
-        "required", "empty", "wrong", "invalid", "incorrect", "missing", "expired", "correct", "too", "not", "set", "valid", "changed",
-        "unset", "unknown", "none", "null", "ok", "true", "false", "stored", "hashed",
+        "required",
+        "empty",
+        "wrong",
+        "invalid",
+        "incorrect",
+        "missing",
+        "expired",
+        "correct",
+        "too",
+        "not",
+        "set",
+        "valid",
+        "changed",
+        "unset",
+        "unknown",
+        "none",
+        "null",
+        "ok",
+        "true",
+        "false",
+        "stored",
+        "hashed",
     ];
     if remark.contains(&l.as_str()) {
         return false;
@@ -325,11 +345,17 @@ fn words(line: &str) -> (String, bool) {
         if (password_word(&w) || secret_word(&w))
             && matches!(parts[j].1.to_ascii_lowercase().as_str(), "is" | "was")
             && let Some(j2) = next_word(j + 1, &parts)
-            && parts[i + 1..j].iter().all(|p| p.1.chars().all(char::is_whitespace))
+            && parts[i + 1..j]
+                .iter()
+                .all(|p| p.1.chars().all(char::is_whitespace))
             && sentence_value(&w, &parts[j2].1)
         {
             let inner: String = parts[j + 1..j2].iter().map(|p| p.1.as_str()).collect();
-            if inner.len() <= 3 && inner.chars().all(|c| c.is_whitespace() || c == '"' || c == ''' || c == ':') {
+            if inner.len() <= 3
+                && inner
+                    .chars()
+                    .all(|c| c.is_whitespace() || c == '"' || c == '\'' || c == ':')
+            {
                 hit[j2] = true;
                 continue;
             }
@@ -363,8 +389,7 @@ fn words(line: &str) -> (String, bool) {
         } else if matches!(lower.as_str(), "response" | "cnonce") && explicit {
             // the answer of a Digest login is made from the password: it is a secret too
             next.len() >= 16 && blob(&next)
-        } else if (lower == "basic"
-            && prev_lower.contains("authorization"))
+        } else if (lower == "basic" && prev_lower.contains("authorization"))
             || (lower.contains("authorization")
                 && explicit
                 && !matches!(
@@ -615,6 +640,71 @@ mod tests {
         assert_eq!(
             Redactor::new().line("x: -----END PRIVATE KEY-----").0,
             MARK_BLOCK
+        );
+    }
+
+    #[test]
+    fn the_gaps_of_the_last_review_are_closed() {
+        // 1. PEM body lines inside a block whose BEGIN and END were not read
+        let l1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7madeUpMadeUp12";
+        let l2 = "q7Zr0madeUpMadeUpMadeUpMadeUpMadeUpMadeUpMadeUpMadeUpMadeUpMad1AB";
+        let l3 = "Zm9vbWFkZXVwcw==";
+        assert!(l1.len() >= PEM_BODY_MIN && l2.len() >= PEM_BODY_MIN);
+        let mut r = Redactor::new();
+        let out: Vec<String> = [
+            "Dec 3 x app[1]: before",
+            &format!("Dec 3 x app[1]: {l1}"),
+            &format!("Dec 3 x app[1]: {l2}"),
+            &format!("Dec 3 x app[1]: {l3}"),
+            "Dec 3 x app[1]: after",
+        ]
+        .iter()
+        .map(|l| r.line(l).0)
+        .collect();
+        let joined = out.join("\n");
+        for s in [&l1[..20], &l2[..20], l3] {
+            assert!(!joined.contains(s), "{s} survived in {joined}");
+        }
+        assert_eq!(out[0], "Dec 3 x app[1]: before");
+        assert_eq!(out[4], "Dec 3 x app[1]: after");
+        // 2. AWS keys: both prefixes, and the 40 character secret on its own and after a word
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYMADEUPKEY1";
+        assert_eq!(secret.len(), 40);
+        for (input, gone) in [
+            ("aws ASIAMADEUPMADEUP1234 used", "ASIAMADEUPMADEUP1234"),
+            ("aws AKIAMADEUPMADEUP1234 used", "AKIAMADEUPMADEUP1234"),
+            (&format!("creds {secret} loaded"), secret),
+            (&format!("aws_secret_access_key={secret}"), secret),
+        ] {
+            assert_gone(input, gone);
+        }
+        // a git hash and a path stay
+        for ok in [
+            "commit 0123456789abcdef0123456789abcdef01234567 merged",
+            "open /usr/local/share/stonewave/some/long/path/name/file.txt",
+        ] {
+            assert_eq!(line(ok), ok);
+        }
+        // 3. "the secret is X"
+        assert_gone(
+            "the client secret is zX9-madeup-Qq7 for now",
+            "zX9-madeup-Qq7",
+        );
+        assert_gone("the password is hunter2x, sorry", "hunter2x");
+        for ok in [
+            "the password is required",
+            "the key is missing",
+            "the token is expired",
+            "the secret is not set",
+        ] {
+            assert_eq!(line(ok), ok);
+        }
+        // 4. Digest response
+        let digest = r#"Authorization: Digest username="a", realm="r", nonce="n0nce", response="6629fae49393a05397450978507c4ef1", cnonce="abcdef0123456789""#;
+        let out = line(digest);
+        assert!(
+            !out.contains("6629fae49393a053") && !out.contains("abcdef0123456789"),
+            "{out}"
         );
     }
 }
