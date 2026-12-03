@@ -110,3 +110,29 @@ jobs:
           # doctor may exit non-zero on a runner when a check fails; only the JSON must be valid.
           ./target/release/stonewave doctor --json > doctor.json || echo "doctor exit code: $?"
           python3 -m json.tool doctor.json
+
+  # Installer tests. Not run on macOS for now: the sh test is Linux-only (GNU script/sha256sum).
+  installers:
+    name: installers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: user install test (sh)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sh scripts/test-user-install.sh 2>&1 | tee installer.log
+          if grep -qi "skipped" installer.log; then
+            echo "installer test was skipped; a skip must not count as a pass"
+            exit 1
+          fi
+      - name: user install test (PowerShell)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-user-install.ps1
