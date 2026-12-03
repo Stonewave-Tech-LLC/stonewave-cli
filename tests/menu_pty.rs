@@ -100,17 +100,19 @@ fn fake_claude(dir: &Path) {
     // answers --version, takes `mcp add` and `mcp remove` (what connecting a Claude Code does), refuses everything else
     std::fs::write(&p, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.321 (Claude Code)'; exit 0; fi\nif [ \"$1\" = \"mcp\" ]; then exit 0; fi\nexit 1\n").unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // a stand-in for the system's opener: writes the link it was given into a file next to it
-    let o = dir.join("xdg-open");
-    std::fs::write(
-        &o,
-        format!(
-            "#!/bin/sh\nprintf '%s' \"$1\" > '{}/opened.txt'\n",
-            dir.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&o, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // a stand-in for the system's opener (xdg-open on Linux, open on macOS): writes the link it was given into a file next to it
+    for name in ["xdg-open", "open"] {
+        let o = dir.join(name);
+        std::fs::write(
+            &o,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}/opened.txt'\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&o, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 // ------------------------------------------------------------------ a terminal
