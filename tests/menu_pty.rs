@@ -767,7 +767,7 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
         "Agenten auf diesem Computer",
         "Zugang sperren …",
         "Dieser Computer hat keinen Schlüsselbund",
-        "Kommt als Nächstes.",
+        "Dieser Computer hat keinen Schlüsselbund",
         "Dieser Computer hat keinen Schlüsselbund",
         "Hilfe anzeigen",
     ];
