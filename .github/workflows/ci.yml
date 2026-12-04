@@ -362,15 +362,17 @@ jobs:
           stonewave server logs stonewaved --since 1h | tee person2.txt || true
           grep -a -q "kann nur root lesen" person2.txt
       - name: PROBE the old order, pkill then an immediate pgrep (temporary evidence)
+        timeout-minutes: 8
         run: |
           set -u
           fresh=0
           for i in $(seq 1 15); do
             ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-probe-$i -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
-            ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+            timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
             for k in 1 2 3; do sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 & done
             sleep 0.5
+            echo "probe $i login done at $(date +%T)"
             before=$(pgrep -u stonewave-agent | wc -l)
             mgr_before=$(systemctl is-active user@$(id -u stonewave-agent).service || true)
             sudo pkill -KILL -u stonewave-agent
@@ -381,11 +383,12 @@ jobs:
           done
           echo "probe: pgrep right after pkill still listed processes in $fresh of 15 rounds"
       - name: revoke takes the read right back
+        timeout-minutes: 5
         run: |
           set -eu
           # a real agent login and a process of the agent user, so revoke has something to end
           ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-revoke -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
-          ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+          timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
           sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
           sleep 1
@@ -404,13 +407,14 @@ jobs:
           if sudo -u nobody cat /var/log/stonewave/stonewaved.log >/dev/null 2>&1; then echo "readable after revoke"; exit 1; fi
           echo "after revoke: files stay, root only, drop-ins and rotation gone"
       - name: revoke ends every agent session, three rounds in a row (a race shows up here)
+        timeout-minutes: 10
         run: |
           set -u
           for i in 1 2 3; do
             echo "======== round $i"
             sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" >/dev/null
             ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-round-$i -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
-            ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+            timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
             sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
             sleep 1
