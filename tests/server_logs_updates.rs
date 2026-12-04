@@ -23,8 +23,22 @@ fn text(o: &Output) -> String {
     )
 }
 
+/// Not on Linux the command is not for this machine: one calm line, exit code 4, no check runs (the whole matrix is in `not_a_server.rs`).
+/// Returns true then, and the test has nothing more to look at.
+fn not_here(args: &[&str]) -> bool {
+    if cfg!(target_os = "linux") {
+        return false;
+    }
+    let o = run(args);
+    assert_eq!(o.status.code(), Some(4), "{args:?}");
+    true
+}
+
 #[test]
 fn updates_json_is_one_object_in_its_schema_and_says_it_installs_nothing() {
+    if not_here(&["server", "updates", "--json"]) {
+        return;
+    }
     let o = run(&["server", "updates", "--json"]);
     // 0, or 1 when a security update waits (like `doctor --health`); never a refused call
     assert!(
@@ -51,6 +65,9 @@ fn updates_json_is_one_object_in_its_schema_and_says_it_installs_nothing() {
 
 #[test]
 fn updates_agrees_with_the_health_report_of_the_same_machine() {
+    if not_here(&["server", "updates", "--json"]) {
+        return;
+    }
     let u: serde_json::Value =
         serde_json::from_slice(&run(&["server", "updates", "--json"]).stdout).unwrap();
     let h: serde_json::Value =
@@ -67,6 +84,9 @@ fn updates_agrees_with_the_health_report_of_the_same_machine() {
 
 #[test]
 fn updates_as_text_is_german_and_never_runs_what_it_shows() {
+    if not_here(&["server", "updates"]) {
+        return;
+    }
     let o = run(&["server", "updates"]);
     let t = text(&o);
     assert!(t.contains("Es wird nichts eingespielt"), "{t}");
@@ -75,6 +95,9 @@ fn updates_as_text_is_german_and_never_runs_what_it_shows() {
 
 #[test]
 fn logs_json_is_one_object_and_a_missing_right_is_a_sentence() {
+    if not_here(&["server", "logs", "--errors", "--since", "1h", "--json"]) {
+        return;
+    }
     let o = run(&["server", "logs", "--errors", "--since", "1h", "--json"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let out = String::from_utf8(o.stdout).unwrap();
@@ -94,6 +117,9 @@ fn logs_json_is_one_object_and_a_missing_right_is_a_sentence() {
 
 #[test]
 fn logs_as_text_never_fails_for_a_missing_right() {
+    if not_here(&["server", "logs", "--errors"]) {
+        return;
+    }
     let o = run(&["server", "logs", "--errors"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let t = text(&o);
@@ -139,6 +165,9 @@ fn the_unit_and_the_time_are_checked_before_anything_runs() {
 
 #[test]
 fn a_service_name_and_the_time_are_accepted() {
+    if not_here(&["server", "logs", "nginx"]) {
+        return;
+    }
     for args in [
         &["server", "logs", "nginx"][..],
         &["server", "logs", "ssh.service", "--since=30m"],

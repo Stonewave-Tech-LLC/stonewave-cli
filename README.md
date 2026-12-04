@@ -39,6 +39,15 @@ Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.con
 `timedatectl show` and `df`, and opens one TCP connection to `account.stonewavetech.com:443` without sending
 anything. Exit code 0 means no check failed.
 
+**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `doctor`, `status` and every `server ...` command check the platform first. On
+anything but Linux they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
+für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
+Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
+(`stonewave update` refused). A wrong command line is still 2 first. With `--json` the same: one object with the command's usual `schema` (where it
+has one: `stonewave.health/1`, `stonewave.updates/1`, `stonewave.logs/1`; `doctor` and `status` have none yet), `"applicable": false`,
+`"reason": "not_linux"`, `"os"` (`windows`, `macos`, or the name of the other system) and `"message"` (the sentence). Every JSON output of these
+commands on Linux gains `"applicable": true`; nothing else in them changed. The demos (`status --demo`) and everything about agents work everywhere.
+
 | Check | Fails when |
 |---|---|
 | System | no `/etc/os-release` (warns on systems not tested yet) |
@@ -118,7 +127,7 @@ stonewave server logs [<service>] [--since 1h] [--errors] [--json]   # the last 
 **`server updates`** is not a second check: it is the `updates:*` and `reboot:*` findings of `doctor --health` (the same code), cut out as
 schema `stonewave.updates/1` with the age of the package lists, and a `commands` list with what an administrator would type
 (`sudo apt-get upgrade`, `sudo apt-get update`, `sudo reboot`). **Nothing is installed and nothing is run:** an update changes the server, and that is
-a click in Wave. The commands carry `"run_by_stonewave": false`. The exit code is 1 when a finding is `high` (security updates), else 0, like `doctor --health`.
+a click in Wave. The commands carry `"run_by_stonewave": false`. The exit code is 1 when a finding is `high` (security updates), else 0, like `doctor --health` (4 on a system that is not Linux, see [doctor](#doctor)).
 `doctor --health --json` keeps its schema; nothing there changed.
 
 **`server logs`** runs one command, `journalctl`, never through a shell and never with sudo, always in this shape:
@@ -126,7 +135,7 @@ a click in Wave. The commands carry `"run_by_stonewave": false`. The exit code i
 (`30m`, `1h`, `2d`, at most `7d`) are checked strictly; a call that does not have this shape is refused before it runs. It has the same deadline and output cap
 as the health checks, shows at most 200 lines, and replaces control characters. As a person at the server you may read what you may read anyway, so nothing is
 blacked out here. **Without the right** (not root, not in the group `systemd-journal` or `adm`) it says one sentence ("nicht lesbar", with the reason) and
-exits 0; it never asks for sudo. Schema `stonewave.logs/1`.
+exits 0; it never asks for sudo. Schema `stonewave.logs/1`. On a system that is not Linux it exits 4 with one line, see [doctor](#doctor).
 
 ## Install
 
@@ -216,7 +225,7 @@ stops and is not restarted).
 
 For agents and scripts, `sudo stonewave status --json` prints the same facts as one JSON object (no colour, no secrets;
 `connected`, `daemon`, `agent_ssh`, `health`, ...). The exit code is 0 whenever the report could be made, whatever the state
-is; it is non-zero only when the command itself failed. Without sudo it says `"readable": false` instead of guessing. `access_revoked` is the local
+is; it is non-zero only when the command itself failed (and 4 on a system that is not Linux: nothing to report, see [doctor](#doctor)). Without sudo it says `"readable": false` instead of guessing. `access_revoked` is the local
 `sudo stonewave revoke`; when Wave cut the line, `line.state` is `"revoked"` and `connected` is false.
 
 HTTP goes through the system `curl` (the install command needs it anyway), so TLS and the certificate store are the
@@ -230,7 +239,7 @@ stonewave                      # on a terminal: the full-screen menu, starting o
 stonewave agents               # the same menu, opened on the page of the coding agents
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
-stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only)
+stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```

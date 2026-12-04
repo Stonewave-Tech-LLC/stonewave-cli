@@ -24,6 +24,17 @@ fn json_without_time(o: &Output) -> serde_json::Value {
 
 #[test]
 fn server_status_json_prints_what_status_json_prints() {
+    // not on Linux: both say "not here" (exit 4) in the same words
+    if !cfg!(target_os = "linux") {
+        let (old, new) = (
+            run(&["status", "--json"]),
+            run(&["server", "status", "--json"]),
+        );
+        assert_eq!(old.status.code(), Some(4));
+        assert_eq!(new.status.code(), Some(4));
+        assert_eq!(json_without_time(&old), json_without_time(&new));
+        return;
+    }
     let old = run(&["status", "--json"]);
     let new = run(&["server", "status", "--json"]);
     assert_eq!(old.status.code(), new.status.code());

@@ -306,6 +306,7 @@ fn health_json(h: &Value, now: u64) -> Value {
 pub fn report_json(i: &Inputs) -> Value {
     let base = |readable: bool, set_up: Value| {
         json!({
+            "applicable": true,
             "stonewave": crate::VERSION,
             "ts": i.now,
             "readable": readable,

@@ -14,7 +14,9 @@ release. This page is the rule for **every new** `--json` output, and says hones
 4. **A `schema` field.** `"schema": "stonewave.<area>/<n>"`, for example `stonewave.health/1`. `<area>` is the area of the tool (`health`, `status`,
    `agent`, ...), `<n>` a whole number starting at 1.
 5. **An exit code that means something.** `0` when the command did its job and the report could be made. Say in the command's help what `1` means
-   (a finding to act on, as `doctor --health` does for `high` and `critical`; or that the command itself failed). `2` is a wrong command line. A
+   (a finding to act on, as `doctor --health` does for `high` and `critical`; or that the command itself failed). `2` is a wrong command line. `4` is "not for this
+   machine" (the server commands on a Windows PC or a Mac): the object then says `"applicable": false`, `"reason"`, `"os"` and a `"message"`; on Linux
+   the server commands' objects say `"applicable": true`. A
    command never exits `0` after printing something that is not the object described here.
 6. **Breaking changes get a new number.** Adding a field is not breaking: readers must ignore fields they do not know. Removing or renaming a field,
    changing a type or a meaning, or changing what an exit code says is breaking: the schema becomes `stonewave.<area>/2`. While a reader may still

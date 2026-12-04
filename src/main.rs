@@ -11,6 +11,7 @@ mod flow;
 mod health;
 mod health_checks;
 mod logs;
+mod platform;
 mod realsys;
 mod redact;
 mod relay;
@@ -139,6 +140,10 @@ Options:
   --lang <de|en> --plain: the language of that screen (default de, like the menu)
   -h, --help     This help
   -V, --version  Version
+
+Exit codes of doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
+  4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `stonewave update` uses 3 for \"refused\".
 
 Recording (screenshots and GIFs):
   --autoplay       Answer prompts by itself
@@ -333,6 +338,23 @@ fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The platform check of the commands that look at a Linux server: `doctor`, `status`, `setup`, `revoke`, `server updates` (and
+/// `server logs`, which asks after its own checks of the command line). `None` on Linux and for the commands that are for any machine.
+fn server_gate(args: &Args) -> Option<ExitCode> {
+    let schema = match args.command {
+        Command::Doctor if args.health => Some(health_checks::SCHEMA),
+        // `doctor` and `status` have no schema name yet
+        Command::Doctor | Command::Status | Command::Setup | Command::Revoke => None,
+        Command::ServerUpdates => Some(updates::SCHEMA),
+        _ => return None,
+    };
+    // `status --demo` plays made-up screens and talks to nobody: it is for any machine
+    if args.demo {
+        return None;
+    }
+    platform::gate_here(args.json, schema)
+}
+
 /// `stonewave server logs [<service>] [--since 1h] [--errors] [--json]`. Exit code 0 also when the journal may not be read: that is one
 /// sentence, not a failure. 2 is a wrong command line.
 fn server_logs(args: &Args) -> ExitCode {
@@ -357,6 +379,10 @@ Try `stonewave --help`."
             return ExitCode::from(2);
         }
     };
+    // the command line is right; now: is this a server at all?
+    if let Some(code) = platform::gate_here(args.json, Some(logs::SCHEMA)) {
+        return code;
+    }
     let own_files = [setup::DAEMON_DROPIN, setup::SSHD_DROPIN]
         .iter()
         .any(|f| std::path::Path::new(f).exists());
@@ -517,6 +543,10 @@ Try `stonewave --help`."
             return ExitCode::from(2);
         }
     };
+    // not a Linux server: one calm line and exit code 4, before any check runs (a wrong command line above stays exit 2)
+    if let Some(code) = server_gate(&args) {
+        return code;
+    }
     match args.command {
         Command::Help => {
             println!("stonewave {VERSION} · early build\n");

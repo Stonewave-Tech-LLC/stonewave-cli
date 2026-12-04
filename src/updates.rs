@@ -84,6 +84,7 @@ pub fn to_json(host: &str, root: bool, now: u64, areas: &[Area]) -> Value {
         .collect();
     json!({
         "schema": SCHEMA,
+        "applicable": true,
         "stonewave": crate::VERSION,
         "host": crate::health_checks::clean(host),
         "ts": now,
