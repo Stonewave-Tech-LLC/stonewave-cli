@@ -341,7 +341,7 @@ fn plain_is_german_by_default_and_english_when_asked() {
     );
     let bad = stonewave(&home.0, &["--plain", "--lang", "fr"]);
     assert_eq!(bad.status.code(), Some(2));
-    assert!(text_of(&bad).contains("--lang: de or en"));
+    assert!(text_of(&bad).contains("--lang: de | en"));
     // `--lang` is global: every command takes it, before or after the command (here: not a wrong command line, so not exit 2)
     for args in [["status", "--lang", "en"], ["--lang", "en", "status"]] {
         assert_ne!(stonewave(&home.0, &args).status.code(), Some(2), "{args:?}");

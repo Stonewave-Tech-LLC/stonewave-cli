@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use super::key::{Key, scrub};
 use crate::connect::{Account, ConnectError, Http, Reply, Token, error_code, is_agent_slug, tame};
+use crate::lang::Lang;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WaveError {
@@ -51,11 +52,19 @@ impl WaveError {
     }
 }
 
-impl fmt::Display for WaveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl WaveError {
+    /// What a person reads, in German or English. (`Display` and the JSON use the English one; what Wave itself wrote in `message` stays as it
+    /// came.)
+    pub fn text(&self, lang: Lang) -> String {
         let text = match self {
-            WaveError::Network(m) => format!("no connection to Wave: {m}"),
-            WaveError::Protocol(m) => format!("unexpected answer from Wave: {m}"),
+            WaveError::Network(m) => lang.pick(
+                format!("keine Verbindung zu Wave: {m}"),
+                format!("no connection to Wave: {m}"),
+            ),
+            WaveError::Protocol(m) => lang.pick(
+                format!("unerwartete Antwort von Wave: {m}"),
+                format!("unexpected answer from Wave: {m}"),
+            ),
             WaveError::Api {
                 status,
                 code,
@@ -63,25 +72,37 @@ impl fmt::Display for WaveError {
                 retry_after,
             } => {
                 let what = match code.as_str() {
-                    "agent_not_ready" => "Wave is still setting up the agent".to_owned(),
-                    "already_minted" => "this sign-in already produced a key; run `stonewave agent connect` again for a new code".to_owned(),
-                    "forbidden" => "you need to be an admin of this company in Wave".to_owned(),
-                    "agent_connect_not_enabled" => "agent connect is not switched on for this company yet".to_owned(),
-                    "invalid_token" if *status == 401 => "the key or sign-in is not valid (any more)".to_owned(),
-                    "token_expired" => "the sign-in ran out; run `stonewave agent connect` again".to_owned(),
+                    "agent_not_ready" => lang.pick("Wave richtet den Agenten noch ein", "Wave is still setting up the agent").to_owned(),
+                    "already_minted" => lang.pick("mit dieser Anmeldung wurde schon ein Schlüssel gemacht; `stonewave agent connect` gibt dir einen neuen Code", "this sign-in already produced a key; run `stonewave agent connect` again for a new code").to_owned(),
+                    "forbidden" => lang.pick("du musst in Wave Admin dieser Firma sein", "you need to be an admin of this company in Wave").to_owned(),
+                    "agent_connect_not_enabled" => lang.pick("Agent verbinden ist für diese Firma noch nicht eingeschaltet", "agent connect is not switched on for this company yet").to_owned(),
+                    "invalid_token" if *status == 401 => lang.pick("der Schlüssel oder die Anmeldung gilt nicht (mehr)", "the key or sign-in is not valid (any more)").to_owned(),
+                    "token_expired" => lang.pick("die Anmeldung ist abgelaufen; führe `stonewave agent connect` noch einmal aus", "the sign-in ran out; run `stonewave agent connect` again").to_owned(),
                     "too_many_requests" => match retry_after {
-                        Some(s) => format!("too many tries; Wave asks to wait {s} s"),
-                        None => "too many tries; wait a moment".to_owned(),
+                        Some(s) => lang.pick(
+                            format!("zu viele Versuche; Wave bittet, {s} s zu warten"),
+                            format!("too many tries; Wave asks to wait {s} s"),
+                        ),
+                        None => lang.pick("zu viele Versuche; warte einen Moment", "too many tries; wait a moment").to_owned(),
                     },
                     other => match message {
                         Some(m) if !m.is_empty() => format!("{other} ({m})"),
                         _ => other.to_owned(),
                     },
                 };
-                format!("Wave refused (HTTP {status}): {what}")
+                lang.pick(
+                    format!("Wave hat abgelehnt (HTTP {status}): {what}"),
+                    format!("Wave refused (HTTP {status}): {what}"),
+                )
             }
         };
-        f.write_str(&scrub(&text))
+        scrub(&text)
+    }
+}
+
+impl fmt::Display for WaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text(Lang::En))
     }
 }
 

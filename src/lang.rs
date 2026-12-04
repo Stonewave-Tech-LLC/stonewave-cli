@@ -55,11 +55,11 @@ pub fn take(raw: Vec<String>) -> Result<(Vec<String>, Option<Lang>), String> {
         }
         let value = match a.split_once('=') {
             Some(("--lang", v)) => Some(v.to_owned()),
-            _ if a == "--lang" => Some(it.next().ok_or("--lang needs a value")?),
+            _ if a == "--lang" => Some(it.next().ok_or("--lang: de | en")?),
             _ => None,
         };
         match value {
-            Some(v) => lang = Some(Lang::parse(&v).ok_or("--lang: de or en")?),
+            Some(v) => lang = Some(Lang::parse(&v).ok_or("--lang: de | en")?),
             None => rest.push(a),
         }
     }
@@ -101,10 +101,10 @@ mod tests {
 
     #[test]
     fn a_wrong_or_missing_language_is_refused() {
-        assert_eq!(take(w(&["--lang", "fr"])), Err("--lang: de or en".into()));
+        assert_eq!(take(w(&["--lang", "fr"])), Err("--lang: de | en".into()));
         assert_eq!(
             take(w(&["doctor", "--lang"])),
-            Err("--lang needs a value".into())
+            Err("--lang: de | en".into())
         );
     }
 

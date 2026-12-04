@@ -15,6 +15,7 @@ use super::ui::Ui;
 use super::wave::{self, WaveError};
 use crate::connect::Account;
 use crate::flow::Outcome;
+use crate::lang::Lang;
 use crate::term::Result;
 
 /// A key that runs out within this many days is called out.
@@ -25,12 +26,19 @@ pub fn pick_agent(
     dirs: &Dirs,
     wanted: Option<&str>,
     by_key: bool,
+    lang: Lang,
 ) -> std::result::Result<String, String> {
     if let Some(w) = wanted {
         if !crate::connect::is_agent_slug(w) {
-            return Err(format!(
-                "`{}` is not an agent name (lower case letters, digits and dashes)",
-                scrub(w)
+            return Err(lang.pick(
+                format!(
+                    "`{}` ist kein Agentenname (Kleinbuchstaben, Ziffern und Bindestriche)",
+                    scrub(w)
+                ),
+                format!(
+                    "`{}` is not an agent name (lower case letters, digits and dashes)",
+                    scrub(w)
+                ),
             ));
         }
         return Ok(w.to_owned());
@@ -41,14 +49,22 @@ pub fn pick_agent(
         state::list(&dirs.config).into_iter().map(|x| x.0).collect()
     };
     match names.as_slice() {
-        [] => Err(
-            "no agent is connected on this machine; `stonewave agent connect` connects one"
-                .to_owned(),
-        ),
+        [] => Err(lang
+            .pick(
+                "auf diesem Computer ist kein Agent verbunden; `stonewave agent connect` verbindet einen",
+                "no agent is connected on this machine; `stonewave agent connect` connects one",
+            )
+            .to_owned()),
         [one] => Ok(one.clone()),
-        many => Err(format!(
-            "several agents are connected here ({}); say which one with --agent <name>",
-            many.join(", ")
+        many => Err(lang.pick(
+            format!(
+                "hier sind mehrere Agenten verbunden ({}); sag mit --agent <Name>, welchen du meinst",
+                many.join(", ")
+            ),
+            format!(
+                "several agents are connected here ({}); say which one with --agent <name>",
+                many.join(", ")
+            ),
         )),
     }
 }
@@ -57,20 +73,32 @@ fn wave_of(st: &State, flag: Option<&str>) -> std::result::Result<Account, Strin
     Account::parse_as("Wave", flag.unwrap_or(&st.wave_url)).map_err(|e| e.to_string())
 }
 
-fn load_state(dirs: &Dirs, agent: &str) -> std::result::Result<State, String> {
+fn load_state(dirs: &Dirs, agent: &str, lang: Lang) -> std::result::Result<State, String> {
     let path = dirs.state_file(agent);
     if !path.exists() {
         let key_hint = if dirs.key_file(agent).exists() {
-            format!(
-                " (the key file {} is there; delete it by hand and ask a Wave admin to stop the agent)",
-                dirs.key_file(agent).display()
+            lang.pick(
+                format!(
+                    " (die Schlüsseldatei {} ist da; lösche sie von Hand und bitte einen Wave-Admin, den Agenten zu stoppen)",
+                    dirs.key_file(agent).display()
+                ),
+                format!(
+                    " (the key file {} is there; delete it by hand and ask a Wave admin to stop the agent)",
+                    dirs.key_file(agent).display()
+                ),
             )
         } else {
             String::new()
         };
-        return Err(format!(
-            "`{agent}` is not connected here: {} does not exist{key_hint}",
-            path.display()
+        return Err(lang.pick(
+            format!(
+                "`{agent}` ist hier nicht verbunden: {} gibt es nicht{key_hint}",
+                path.display()
+            ),
+            format!(
+                "`{agent}` is not connected here: {} does not exist{key_hint}",
+                path.display()
+            ),
         ));
     }
     State::load(&path)
@@ -78,20 +106,30 @@ fn load_state(dirs: &Dirs, agent: &str) -> std::result::Result<State, String> {
 
 // ------------------------------------------------------------------ status
 
-fn service_text(st: &State, ctx_exec: &dyn super::exec::Exec) -> (&'static str, Value) {
+fn service_text(st: &State, ctx_exec: &dyn super::exec::Exec, lang: Lang) -> (&'static str, Value) {
     match &st.service {
         None => (
-            "not installed",
+            lang.pick("nicht eingerichtet", "not installed"),
             json!({"installed": false, "active": null, "kind": null}),
         ),
         Some(rec) => {
             let s = station::status(rec, ctx_exec);
             let text = match (s.installed, s.active) {
-                (false, _) => "recorded, but its file is gone",
-                (true, Some(true)) if rec.kind == "schtasks" => "scheduled at logon",
-                (true, Some(true)) => "running",
-                (true, Some(false)) => "installed, not running",
-                (true, None) => "installed (state unknown)",
+                (false, _) => lang.pick(
+                    "vermerkt, aber die Datei ist weg",
+                    "recorded, but its file is gone",
+                ),
+                (true, Some(true)) if rec.kind == "schtasks" => {
+                    lang.pick("startet beim Anmelden", "scheduled at logon")
+                }
+                (true, Some(true)) => lang.pick("läuft", "running"),
+                (true, Some(false)) => {
+                    lang.pick("eingerichtet, läuft nicht", "installed, not running")
+                }
+                (true, None) => lang.pick(
+                    "eingerichtet (Zustand unbekannt)",
+                    "installed (state unknown)",
+                ),
             };
             (
                 text,
@@ -107,12 +145,15 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
-/// Collects everything `status` shows. Never fails: what cannot be found is reported as missing or unknown.
+/// Collects everything `status` shows. Never fails: what cannot be found is reported as missing or unknown. The lines and `warnings` are in
+/// the language of `ctx`; the JSON is the same in both (its warnings are English).
 pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report {
     let dirs = ctx.dirs;
+    let lang = ctx.lang;
     let key_path = dirs.key_file(&st.agent);
     let key = read_key_file(&key_path);
-    let mut warnings = Vec::new();
+    // (what the screen says, what the JSON says)
+    let mut warnings: Vec<(String, String)> = Vec::new();
     let private = key::is_private(&key_path);
     let key_json = json!({
         "path": super::dirs::text(&key_path),
@@ -122,15 +163,27 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         "private": private,
     });
     let key_line = match (&key, private) {
-        (Err(e), _) => e.to_string(),
+        (Err(e), _) => e.text(lang),
         (Ok(_), Some(false)) => {
-            warnings.push(format!(
-                "the key file {} can be read by other users; run `chmod 600` on it",
-                key_path.display()
+            warnings.push((
+                format!(
+                    "Die Schlüsseldatei {} können andere Benutzer lesen; führe `chmod 600` darauf aus",
+                    key_path.display()
+                ),
+                format!(
+                    "the key file {} can be read by other users; run `chmod 600` on it",
+                    key_path.display()
+                ),
             ));
-            format!("{} · readable by others!", key_path.display())
+            lang.pick(
+                format!("{} · andere können sie lesen!", key_path.display()),
+                format!("{} · readable by others!", key_path.display()),
+            )
         }
-        (Ok(_), _) => format!("{} · only you can read it", key_path.display()),
+        (Ok(_), _) => lang.pick(
+            format!("{} · nur du kannst sie lesen", key_path.display()),
+            format!("{} · only you can read it", key_path.display()),
+        ),
     };
     let engine = Engine::parse(&st.engine);
     let entry = engine.and_then(|e| engine::entry_present(e, dirs));
@@ -139,7 +192,12 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         Some(false) => "missing",
         None => "unknown",
     };
-    let (service_line, service_json) = service_text(st, ctx.exec);
+    let entry_line = match entry {
+        Some(true) => lang.pick("da", "present"),
+        Some(false) => lang.pick("fehlt", "missing"),
+        None => lang.pick("unbekannt", "unknown"),
+    };
+    let (service_line, service_json) = service_text(st, ctx.exec, lang);
 
     // Wave itself
     let mut remote_json = json!({"reachable": false, "error": null, "status": null});
@@ -151,12 +209,19 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
             match wave::status(&*http, &w, k) {
                 Ok(r) => {
                     expires = r.key_expires_at.clone();
-                    remote_line = format!(
-                        "reachable · last seen {}{}",
-                        r.last_seen_at.as_deref().unwrap_or("never"),
-                        r.last_session
-                            .as_deref()
-                            .map_or(String::new(), |s| format!(" · {s}"))
+                    let session = r
+                        .last_session
+                        .as_deref()
+                        .map_or(String::new(), |s| format!(" · {s}"));
+                    remote_line = lang.pick(
+                        format!(
+                            "erreichbar · zuletzt gesehen {}{session}",
+                            r.last_seen_at.as_deref().unwrap_or("nie")
+                        ),
+                        format!(
+                            "reachable · last seen {}{session}",
+                            r.last_seen_at.as_deref().unwrap_or("never")
+                        ),
                     );
                     remote_json = json!({
                         "reachable": true, "error": null,
@@ -171,46 +236,91 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
                 }
                 Err(e) => {
                     remote_line = if e.is_unauthorized() {
-                        warnings.push("Wave no longer accepts this key (revoked or expired); `stonewave agent connect` makes a new one".to_owned());
-                        "Wave refused the key".to_owned()
+                        warnings.push((
+                            "Wave nimmt diesen Schlüssel nicht mehr an (widerrufen oder abgelaufen); `stonewave agent connect` macht einen neuen".to_owned(),
+                            "Wave no longer accepts this key (revoked or expired); `stonewave agent connect` makes a new one".to_owned(),
+                        ));
+                        lang.pick("Wave hat den Schlüssel abgelehnt", "Wave refused the key")
+                            .to_owned()
                     } else {
-                        format!("not reachable: {e}")
+                        lang.pick(
+                            format!("nicht erreichbar: {}", e.text(lang)),
+                            format!("not reachable: {e}"),
+                        )
                     };
                     remote_json =
                         json!({"reachable": false, "error": e.to_string(), "status": null});
                 }
             }
         }
-        (Err(_), _) => remote_line = "not asked (no readable key)".to_owned(),
-        (_, Err(e)) => remote_line = format!("not asked ({e})"),
+        (Err(_), _) => {
+            remote_line = lang
+                .pick(
+                    "nicht gefragt (kein lesbarer Schlüssel)",
+                    "not asked (no readable key)",
+                )
+                .to_owned();
+        }
+        (_, Err(e)) => {
+            remote_line = lang.pick(format!("nicht gefragt ({e})"), format!("not asked ({e})"));
+        }
     }
     let days = timefmt::days_until(&expires, timefmt::now_secs());
     let expires_line = match days {
         Some(d) if d < 0 => {
-            warnings.push(
+            warnings.push((
+                "Der Schlüssel ist abgelaufen; `stonewave agent connect` holt einen neuen"
+                    .to_owned(),
                 "the key has expired; run `stonewave agent connect` for a new one".to_owned(),
-            );
-            format!("{} · expired", timefmt::date_of(&expires))
+            ));
+            lang.pick(
+                format!("{} · abgelaufen", timefmt::date_of(&expires)),
+                format!("{} · expired", timefmt::date_of(&expires)),
+            )
         }
         Some(d) => {
             if d <= WARN_DAYS {
-                warnings.push(format!(
-                    "the key runs out in {d} days; run `stonewave agent connect` again before then (`rotate` does not extend it)"
+                warnings.push((
+                    format!(
+                        "Der Schlüssel läuft in {} ab; führe vorher `stonewave agent connect` noch einmal aus (`rotate` verlängert ihn nicht)",
+                        days_de(d)
+                    ),
+                    format!(
+                        "the key runs out in {d} days; run `stonewave agent connect` again before then (`rotate` does not extend it)"
+                    ),
                 ));
             }
-            format!("{} · in {d} days", timefmt::date_of(&expires))
+            lang.pick(
+                format!("{} · in {}", timefmt::date_of(&expires), days_de(d)),
+                format!("{} · in {d} days", timefmt::date_of(&expires)),
+            )
         }
         None => timefmt::date_of(&expires),
     };
     if entry == Some(false) {
-        warnings.push(format!(
-            "the `wave` entry is missing in {}; `stonewave agent connect` adds it again",
-            engine.map_or("the engine", Engine::label)
+        warnings.push((
+            format!(
+                "Der Eintrag `wave` fehlt in {}; `stonewave agent connect` trägt ihn wieder ein",
+                engine.map_or("dem Agenten-Programm", Engine::label)
+            ),
+            format!(
+                "the `wave` entry is missing in {}; `stonewave agent connect` adds it again",
+                engine.map_or("the engine", Engine::label)
+            ),
         ));
     }
     if st.service.is_some() && service_json["active"].as_bool() == Some(false) {
-        warnings.push("the wake service is not running".to_owned());
+        warnings.push((
+            "Der Weck-Dienst läuft nicht".to_owned(),
+            "the wake service is not running".to_owned(),
+        ));
     }
+    // what the JSON says never depends on the language
+    let json_warnings: Vec<&str> = warnings.iter().map(|w| w.1.as_str()).collect();
+    let shown_warnings: Vec<String> = warnings
+        .iter()
+        .map(|w| lang.pick(w.0.clone(), w.1.clone()))
+        .collect();
     let json = json!({
         "stonewave": crate::VERSION,
         "connected": true,
@@ -231,8 +341,9 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
             "wake_log": st.wake_log,
         },
         "remote": remote_json,
-        "warnings": warnings,
+        "warnings": json_warnings,
     });
+    let label = |de: &str, en: &str| lang.pick(de, en).to_owned();
     let lines = vec![
         (
             "Agent".to_owned(),
@@ -242,17 +353,26 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
             "Team".to_owned(),
             format!("{} · {}", st.team_name, st.company),
         ),
-        ("Engine".to_owned(), st.engine.clone()),
-        ("Key file".to_owned(), key_line),
-        ("Key ends".to_owned(), expires_line),
-        ("Wave entry".to_owned(), entry_text.to_owned()),
-        ("Wake".to_owned(), service_line.to_owned()),
+        (label("Programm", "Engine"), st.engine.clone()),
+        (label("Schlüsseldatei", "Key file"), key_line),
+        (label("Schlüssel bis", "Key ends"), expires_line),
+        (label("Wave-Eintrag", "Wave entry"), entry_line.to_owned()),
+        (label("Weck-Dienst", "Wake"), service_line.to_owned()),
         ("Wave".to_owned(), remote_line),
     ];
     Report {
         json,
         lines,
-        warnings,
+        warnings: shown_warnings,
+    }
+}
+
+/// "1 Tag", "5 Tagen" (after "in").
+fn days_de(d: i64) -> String {
+    if d == 1 {
+        "1 Tag".to_owned()
+    } else {
+        format!("{d} Tagen")
     }
 }
 
@@ -262,16 +382,20 @@ pub fn status(
     agent: Option<&str>,
     wave: Option<&str>,
 ) -> Result<Outcome> {
-    let name = match pick_agent(ctx.dirs, agent, false) {
+    let lang = ctx.lang;
+    let name = match pick_agent(ctx.dirs, agent, false, lang) {
         Ok(n) => n,
         Err(m) => {
-            ui.note(&format!("Not connected: {m}."));
+            ui.note(&format!(
+                "{}: {m}.",
+                lang.pick("Nicht verbunden", "Not connected")
+            ));
             ui.flush()?;
             // a report could be made: it says "nothing here"
             return Ok(Outcome::Done);
         }
     };
-    let st = match load_state(ctx.dirs, &name) {
+    let st = match load_state(ctx.dirs, &name, lang) {
         Ok(s) => s,
         Err(m) => {
             ui.fail(&m);
@@ -280,7 +404,11 @@ pub fn status(
         }
     };
     let r = report(ctx, &st, wave);
-    ui.heading(&format!("Wave agent {}", st.agent_name));
+    ui.heading(&format!(
+        "{} {}",
+        lang.pick("Wave-Agent", "Wave agent"),
+        st.agent_name
+    ));
     for (k, v) in &r.lines {
         ui.kv(k, v);
     }
@@ -296,11 +424,12 @@ pub fn status_json(ctx: &Ctx<'_>, agent: Option<&str>, wave: Option<&str>) -> St
     let none = |why: String| {
         json!({"stonewave": crate::VERSION, "connected": false, "reason": scrub(&why)}).to_string()
     };
-    let name = match pick_agent(ctx.dirs, agent, false) {
+    // the JSON never depends on the language: its `reason` is the English sentence
+    let name = match pick_agent(ctx.dirs, agent, false, Lang::En) {
         Ok(n) => n,
         Err(m) => return none(m),
     };
-    match load_state(ctx.dirs, &name) {
+    match load_state(ctx.dirs, &name, Lang::En) {
         Ok(st) => report(ctx, &st, wave).json.to_string(),
         Err(m) => none(m),
     }
@@ -314,17 +443,19 @@ pub fn rotate(
     agent: Option<&str>,
     wave: Option<&str>,
 ) -> Result<Outcome> {
+    let lang = ctx.lang;
+    let cannot = lang.pick("Rotieren geht nicht", "Cannot rotate");
     let acl = Acl {
         exec: ctx.exec,
         user: &ctx.dirs.win_user,
     };
-    let name = match pick_agent(ctx.dirs, agent, false) {
+    let name = match pick_agent(ctx.dirs, agent, false, lang) {
         Ok(n) => n,
-        Err(m) => return fail(ui, "Cannot rotate", &m),
+        Err(m) => return fail(ui, cannot, &m),
     };
-    let mut st = match load_state(ctx.dirs, &name) {
+    let mut st = match load_state(ctx.dirs, &name, lang) {
         Ok(s) => s,
-        Err(m) => return fail(ui, "Cannot rotate", &m),
+        Err(m) => return fail(ui, cannot, &m),
     };
     let key_path = ctx.dirs.key_file(&name);
     let old = match read_key_file(&key_path) {
@@ -332,29 +463,31 @@ pub fn rotate(
         Err(e) => {
             return fail(
                 ui,
-                "Cannot rotate",
-                &format!("{e} ({})", key_path.display()),
+                cannot,
+                &format!("{} ({})", e.text(lang), key_path.display()),
             );
         }
     };
     let w = match wave_of(&st, wave) {
         Ok(w) => w,
-        Err(m) => return fail(ui, "Cannot rotate", &m),
+        Err(m) => return fail(ui, cannot, &m),
     };
     // Wave revokes the old key with this call, so the new one must be writable: look first
     // the folder is 0700 again whatever it was, and the new file will be 0600
     if let Err(e) = key::ensure_private_dir(&ctx.dirs.config, &acl) {
-        return fail(
-            ui,
-            "Cannot rotate",
-            &format!("{}: {e}", ctx.dirs.config.display()),
-        );
+        return fail(ui, cannot, &format!("{}: {e}", ctx.dirs.config.display()));
     }
     if let Err(e) = key::check_writable(&ctx.dirs.config) {
         return fail(
             ui,
-            "Cannot rotate",
-            &format!("{} is not writable: {e}", ctx.dirs.config.display()),
+            cannot,
+            &lang.pick(
+                format!(
+                    "In {} kann nicht geschrieben werden: {e}",
+                    ctx.dirs.config.display()
+                ),
+                format!("{} is not writable: {e}", ctx.dirs.config.display()),
+            ),
         );
     }
     let http = (ctx.http_for)(&w);
@@ -362,20 +495,36 @@ pub fn rotate(
         Ok(x) => x,
         Err(e) => {
             let extra = if e.is_unauthorized() {
-                "The key is not valid any more; `stonewave agent connect` makes a new one."
+                lang.pick(
+                    "Der Schlüssel gilt nicht mehr; `stonewave agent connect` macht einen neuen.",
+                    "The key is not valid any more; `stonewave agent connect` makes a new one.",
+                )
             } else {
-                "Nothing was changed."
+                lang.pick("Nichts wurde geändert.", "Nothing was changed.")
             };
-            return fail(ui, "Wave did not rotate the key", &format!("{e}. {extra}"));
+            return fail(
+                ui,
+                lang.pick(
+                    "Wave hat den Schlüssel nicht ersetzt",
+                    "Wave did not rotate the key",
+                ),
+                &format!("{}. {extra}", e.text(lang)),
+            );
         }
     };
     match key::write_private_file(&key_path, new.expose().as_bytes(), &acl) {
         Ok(None) => {}
         Ok(Some(w)) => ui.warn(&w),
         Err(e) => {
-            ui.fail("Wave made a new key, but it could not be saved");
+            ui.fail(lang.pick(
+                "Wave hat einen neuen Schlüssel gemacht, aber er ließ sich nicht speichern",
+                "Wave made a new key, but it could not be saved",
+            ));
             ui.note(&format!("{}: {e}", key_path.display()));
-            ui.note("The old key is already revoked. Run `stonewave agent connect` to get a working key.");
+            ui.note(lang.pick(
+                "Der alte Schlüssel ist schon widerrufen. `stonewave agent connect` holt einen Schlüssel, der geht.",
+                "The old key is already revoked. Run `stonewave agent connect` to get a working key.",
+            ));
             ui.flush()?;
             return Ok(Outcome::Failed);
         }
@@ -383,20 +532,32 @@ pub fn rotate(
     let same_expiry = st.key_expires_at == expires;
     st.key_expires_at = expires.clone();
     if let Err(e) = st.save(&ctx.dirs.state_file(&name)) {
-        ui.warn(&format!("Could not update the state file: {e}"));
+        ui.warn(&lang.pick(
+            format!("Die Zustandsdatei ließ sich nicht aktualisieren: {e}"),
+            format!("Could not update the state file: {e}"),
+        ));
     }
     ui.ok(
-        "Key rotated",
-        &format!(
-            "new key, {} expiry {} · in {}",
-            if same_expiry { "same" } else { "new" },
-            timefmt::date_of(&expires),
-            key_path.display()
+        lang.pick("Schlüssel ersetzt", "Key rotated"),
+        &lang.pick(
+            format!(
+                "neuer Schlüssel, {} Ablaufdatum {} · in {}",
+                if same_expiry { "gleiches" } else { "neues" },
+                timefmt::date_of(&expires),
+                key_path.display()
+            ),
+            format!(
+                "new key, {} expiry {} · in {}",
+                if same_expiry { "same" } else { "new" },
+                timefmt::date_of(&expires),
+                key_path.display()
+            ),
         ),
     );
-    ui.note(
+    ui.note(lang.pick(
+        "Rotieren ersetzt einen Schlüssel, den du für bekannt geworden hältst; es verlängert nichts. Nach dem Ablaufdatum führst du `stonewave agent connect` noch einmal aus.",
         "Rotating replaces a key you fear is exposed; it does not extend the binding. After the expiry date run `stonewave agent connect` again.",
-    );
+    ));
     let mut all_well = true;
     if let Some(rec) = &st.service {
         match station::restart(rec, ctx.exec) {
@@ -404,15 +565,27 @@ pub fn rotate(
                 for n in &notes {
                     ui.note(n);
                 }
-                ui.ok("Wake service", "restarted with the new key");
+                ui.ok(
+                    lang.pick("Weck-Dienst", "Wake service"),
+                    lang.pick(
+                        "mit dem neuen Schlüssel neu gestartet",
+                        "restarted with the new key",
+                    ),
+                );
             }
             Err(e) => {
                 all_well = false;
-                ui.warn(&format!("The wake service could not be restarted: {e}. Restart it by hand; it still has the old key."));
+                ui.warn(&lang.pick(
+                    format!("Der Weck-Dienst ließ sich nicht neu starten: {e}. Starte ihn von Hand neu; er hat noch den alten Schlüssel."),
+                    format!("The wake service could not be restarted: {e}. Restart it by hand; it still has the old key."),
+                ));
             }
         }
     }
-    ui.note("Sessions that are already running keep the old key in their environment: restart them with `stonewave agent run`.");
+    ui.note(lang.pick(
+        "Sitzungen, die schon laufen, behalten den alten Schlüssel in ihrer Umgebung: starte sie mit `stonewave agent run` neu.",
+        "Sessions that are already running keep the old key in their environment: restart them with `stonewave agent run`.",
+    ));
     ui.flush()?;
     Ok(if all_well {
         Outcome::Done
@@ -438,31 +611,42 @@ pub struct DisconnectOpts<'a> {
 }
 
 pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Result<Outcome> {
-    let name = match pick_agent(ctx.dirs, o.agent, false) {
+    let lang = ctx.lang;
+    let cannot = lang.pick("Trennen geht nicht", "Cannot disconnect");
+    let name = match pick_agent(ctx.dirs, o.agent, false, lang) {
         Ok(n) => n,
-        Err(m) => return fail(ui, "Cannot disconnect", &m),
+        Err(m) => return fail(ui, cannot, &m),
     };
-    let st = match load_state(ctx.dirs, &name) {
+    let st = match load_state(ctx.dirs, &name, lang) {
         Ok(s) => s,
-        Err(m) => return fail(ui, "Cannot disconnect", &m),
+        Err(m) => return fail(ui, cannot, &m),
     };
-    ui.heading(&format!(
-        "Disconnect {} from {}?",
-        st.agent_name, st.company
+    ui.heading(&lang.pick(
+        format!("{} von {} trennen?", st.agent_name, st.company),
+        format!("Disconnect {} from {}?", st.agent_name, st.company),
     ));
     ui.note(if o.keep_remote {
-        "Wave is NOT told: the key stays valid there until someone revokes it."
+        lang.pick(
+            "Wave erfährt es NICHT: Der Schlüssel gilt dort weiter, bis jemand ihn widerruft.",
+            "Wave is NOT told: the key stays valid there until someone revokes it.",
+        )
     } else {
-        "Wave revokes the key first, then the files, the `wave` entry and the wake service made by `agent connect` are removed."
+        lang.pick(
+            "Zuerst widerruft Wave den Schlüssel, dann werden die Dateien, der Eintrag `wave` und der Weck-Dienst gelöscht, die `agent connect` angelegt hat.",
+            "Wave revokes the key first, then the files, the `wave` entry and the wake service made by `agent connect` are removed.",
+        )
     });
     if !o.yes {
         if !ui.can_ask() {
-            ui.note("Nobody to ask: run with --yes to do it.");
+            ui.note(lang.pick(
+                "Niemand da, den man fragen kann: mit --yes geht es trotzdem.",
+                "Nobody to ask: run with --yes to do it.",
+            ));
             ui.flush()?;
             return Ok(Outcome::Declined);
         }
-        if !ui.ask("Disconnect?")? {
-            ui.note("Nothing was changed.");
+        if !ui.ask(lang.pick("Trennen?", "Disconnect?"))? {
+            ui.note(lang.pick("Nichts wurde geändert.", "Nothing was changed."));
             ui.flush()?;
             return Ok(Outcome::Declined);
         }
@@ -471,37 +655,68 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
     let key_path = ctx.dirs.key_file(&name);
     // ---- Wave first: with the key gone from this machine nobody could revoke it any more
     if o.keep_remote {
-        ui.warn("The key was not revoked in Wave and still works there. Revoke it in the Wave app, or run `disconnect` again with a connection.");
+        ui.warn(lang.pick(
+            "Der Schlüssel wurde in Wave nicht widerrufen und gilt dort weiter. Widerrufe ihn in der Wave-App, oder führe `disconnect` mit Verbindung noch einmal aus.",
+            "The key was not revoked in Wave and still works there. Revoke it in the Wave app, or run `disconnect` again with a connection.",
+        ));
     } else {
+        let cannot_tell = lang.pick(
+            "Wave kann den Schlüssel nicht widerrufen",
+            "Cannot tell Wave to revoke the key",
+        );
         match read_key_file(&key_path) {
             Err(e) => {
                 return fail(
                     ui,
-                    "Cannot tell Wave to revoke the key",
-                    &format!(
-                        "{e}. Use --keep-remote to clean up here anyway, and have a Wave admin stop the agent."
+                    cannot_tell,
+                    &lang.pick(
+                        format!(
+                            "{}. Mit --keep-remote räumst du trotzdem hier auf; ein Wave-Admin muss den Agenten dann stoppen.",
+                            e.text(lang)
+                        ),
+                        format!(
+                            "{e}. Use --keep-remote to clean up here anyway, and have a Wave admin stop the agent."
+                        ),
                     ),
                 );
             }
             Ok(k) => {
                 let w = match wave_of(&st, o.wave) {
                     Ok(w) => w,
-                    Err(m) => return fail(ui, "Cannot tell Wave to revoke the key", &m),
+                    Err(m) => return fail(ui, cannot_tell, &m),
                 };
                 let http = (ctx.http_for)(&w);
+                let revoked = lang.pick("Schlüssel in Wave widerrufen", "Key revoked in Wave");
                 match wave::revoke(&*http, &w, &k) {
-                    Ok(n) => ui.ok("Key revoked in Wave", &format!("{n} key(s)")),
+                    Ok(n) => ui.ok(
+                        revoked,
+                        &lang.pick(format!("{n} Schlüssel"), format!("{n} key(s)")),
+                    ),
                     Err(e) if e.is_unauthorized() => {
-                        ui.ok("Key revoked in Wave", "it was not valid any more");
+                        ui.ok(
+                            revoked,
+                            lang.pick("er galt schon nicht mehr", "it was not valid any more"),
+                        );
                     }
                     Err(e) => {
                         let hint = match &e {
-                            WaveError::Network(_) => {
-                                "No connection: nothing was removed. Try again with a connection, or use --keep-remote to clean up here only."
-                            }
-                            _ => "Nothing was removed. Use --keep-remote to clean up here only.",
+                            WaveError::Network(_) => lang.pick(
+                                "Keine Verbindung: nichts wurde gelöscht. Versuche es mit Verbindung noch einmal, oder räume mit --keep-remote nur hier auf.",
+                                "No connection: nothing was removed. Try again with a connection, or use --keep-remote to clean up here only.",
+                            ),
+                            _ => lang.pick(
+                                "Nichts wurde gelöscht. Mit --keep-remote räumst du nur hier auf.",
+                                "Nothing was removed. Use --keep-remote to clean up here only.",
+                            ),
                         };
-                        return fail(ui, "Wave did not revoke the key", &format!("{e}. {hint}"));
+                        return fail(
+                            ui,
+                            lang.pick(
+                                "Wave hat den Schlüssel nicht widerrufen",
+                                "Wave did not revoke the key",
+                            ),
+                            &format!("{}. {hint}", e.text(lang)),
+                        );
                     }
                 }
             }
@@ -516,23 +731,38 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
                 let program = e.program().and_then(|p| ctx.exec.which(p));
                 match engine::unregister(e, ctx.exec, program.as_deref(), ctx.dirs) {
                     Ok(Unregistered::Removed) => ui.ok(
-                        "Engine entry",
-                        &format!("`wave` removed from {}", e.label()),
+                        lang.pick("Eintrag im Programm", "Engine entry"),
+                        &lang.pick(
+                            format!("`wave` aus {} entfernt", e.label()),
+                            format!("`wave` removed from {}", e.label()),
+                        ),
                     ),
                     Ok(Unregistered::NotThere) => ui.ok(
-                        "Engine entry",
-                        &format!("`wave` was not in {} any more", e.label()),
+                        lang.pick("Eintrag im Programm", "Engine entry"),
+                        &lang.pick(
+                            format!("`wave` war schon nicht mehr in {}", e.label()),
+                            format!("`wave` was not in {} any more", e.label()),
+                        ),
                     ),
                     Err(m) => {
                         problems += 1;
-                        ui.fail(&format!("Could not remove `wave` from {}", e.label()));
+                        ui.fail(&lang.pick(
+                            format!("`wave` ließ sich nicht aus {} entfernen", e.label()),
+                            format!("Could not remove `wave` from {}", e.label()),
+                        ));
                         ui.note(&m);
                     }
                 }
             }
-            None => ui.warn(&format!(
-                "Unknown engine `{}` in the state file; its entry was left alone.",
-                scrub(&entry.kind)
+            None => ui.warn(&lang.pick(
+                format!(
+                    "Unbekanntes Programm `{}` in der Zustandsdatei; sein Eintrag blieb unberührt.",
+                    scrub(&entry.kind)
+                ),
+                format!(
+                    "Unknown engine `{}` in the state file; its entry was left alone.",
+                    scrub(&entry.kind)
+                ),
             )),
         }
     }
@@ -546,24 +776,42 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
             ui.fail(p);
         }
         if r.problems.is_empty() {
-            ui.ok("Wake service", "stopped and removed");
+            ui.ok(
+                lang.pick("Weck-Dienst", "Wake service"),
+                lang.pick("gestoppt und entfernt", "stopped and removed"),
+            );
         }
     }
     if let Some(log) = &st.wake_log {
         match key::remove_if_there(Path::new(log)) {
-            Ok(_) => ui.ok("Wake log", "removed"),
+            Ok(_) => ui.ok(
+                lang.pick("Weck-Protokoll", "Wake log"),
+                lang.pick("entfernt", "removed"),
+            ),
             Err(e) => {
                 problems += 1;
-                ui.fail(&format!("Could not remove {log}: {e}"));
+                ui.fail(&lang.pick(
+                    format!("{log} ließ sich nicht entfernen: {e}"),
+                    format!("Could not remove {log}: {e}"),
+                ));
             }
         }
     }
     match key::remove_if_there(&key_path) {
-        Ok(true) => ui.ok("Key file", "removed"),
-        Ok(false) => ui.ok("Key file", "was not there"),
+        Ok(true) => ui.ok(
+            lang.pick("Schlüsseldatei", "Key file"),
+            lang.pick("entfernt", "removed"),
+        ),
+        Ok(false) => ui.ok(
+            lang.pick("Schlüsseldatei", "Key file"),
+            lang.pick("war nicht da", "was not there"),
+        ),
         Err(e) => {
             problems += 1;
-            ui.fail(&format!("Could not remove {}: {e}", key_path.display()));
+            ui.fail(&lang.pick(
+                format!("{} ließ sich nicht entfernen: {e}", key_path.display()),
+                format!("Could not remove {}: {e}", key_path.display()),
+            ));
         }
     }
     // the wake script is shared: it goes with the last agent
@@ -578,19 +826,27 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
         }
     }
     if problems > 0 {
-        ui.warn(&format!(
-            "{problems} thing(s) could not be removed. The state file stays, so `stonewave agent disconnect` can be run again."
+        ui.warn(&lang.pick(
+            format!(
+                "{problems} Ding(e) ließen sich nicht entfernen. Die Zustandsdatei bleibt, damit `stonewave agent disconnect` noch einmal laufen kann."
+            ),
+            format!(
+                "{problems} thing(s) could not be removed. The state file stays, so `stonewave agent disconnect` can be run again."
+            ),
         ));
         ui.flush()?;
         return Ok(Outcome::Failed);
     }
     if let Err(e) = key::remove_if_there(&ctx.dirs.state_file(&name)) {
-        ui.fail(&format!("Could not remove the state file: {e}"));
+        ui.fail(&lang.pick(
+            format!("Die Zustandsdatei ließ sich nicht entfernen: {e}"),
+            format!("Could not remove the state file: {e}"),
+        ));
         ui.flush()?;
         return Ok(Outcome::Failed);
     }
     ui.blank();
-    ui.heading("Disconnected");
+    ui.heading(lang.pick("Getrennt", "Disconnected"));
     ui.flush()?;
     Ok(Outcome::Done)
 }
@@ -611,26 +867,40 @@ pub fn plan_run(
     exec: &dyn super::exec::Exec,
     agent: Option<&str>,
     cmd: &[String],
+    lang: Lang,
 ) -> std::result::Result<RunPlan, String> {
-    let name = pick_agent(dirs, agent, true)?;
+    let name = pick_agent(dirs, agent, true, lang)?;
     let Some((first, rest)) = cmd.split_first() else {
-        return Err(
-            "no command given: `stonewave agent run [--agent <name>] -- <command> [arguments]`"
-                .to_owned(),
-        );
+        return Err(lang
+            .pick(
+                "kein Befehl angegeben: `stonewave agent run [--agent <Name>] -- <Befehl> [Argumente]`",
+                "no command given: `stonewave agent run [--agent <name>] -- <command> [arguments]`",
+            )
+            .to_owned());
     };
     let key_path = dirs.key_file(&name);
-    let key = read_key_file(&key_path).map_err(|e| format!("{e} ({})", key_path.display()))?;
+    let key = read_key_file(&key_path)
+        .map_err(|e| format!("{} ({})", e.text(lang), key_path.display()))?;
     let program = if first.contains(['/', '\\']) {
         std::path::PathBuf::from(first)
     } else {
-        exec.which(first)
-            .ok_or_else(|| format!("`{}` was not found on your PATH", scrub(first)))?
+        exec.which(first).ok_or_else(|| {
+            lang.pick(
+                format!("`{}` wurde auf deinem PATH nicht gefunden", scrub(first)),
+                format!("`{}` was not found on your PATH", scrub(first)),
+            )
+        })?
     };
     let warning = (key::is_private(&key_path) == Some(false)).then(|| {
-        format!(
-            "the key file {} can be read by other users; run `chmod 600` on it",
-            key_path.display()
+        lang.pick(
+            format!(
+                "die Schlüsseldatei {} können andere Benutzer lesen; führe `chmod 600` darauf aus",
+                key_path.display()
+            ),
+            format!(
+                "the key file {} can be read by other users; run `chmod 600` on it",
+                key_path.display()
+            ),
         )
     });
     Ok(RunPlan {
@@ -654,23 +924,23 @@ mod tests {
         let dirs = Dirs::under(t.path());
         std::fs::create_dir_all(&dirs.config).unwrap();
         assert!(
-            pick_agent(&dirs, None, false)
+            pick_agent(&dirs, None, false, Lang::En)
                 .unwrap_err()
                 .contains("no agent")
         );
         sample("agent-a").save(&dirs.state_file("agent-a")).unwrap();
-        assert_eq!(pick_agent(&dirs, None, false).unwrap(), "agent-a");
+        assert_eq!(pick_agent(&dirs, None, false, Lang::En).unwrap(), "agent-a");
         sample("agent-b").save(&dirs.state_file("agent-b")).unwrap();
-        let e = pick_agent(&dirs, None, false).unwrap_err();
+        let e = pick_agent(&dirs, None, false, Lang::En).unwrap_err();
         assert!(
             e.contains("agent-a, agent-b") && e.contains("--agent"),
             "{e}"
         );
         assert_eq!(
-            pick_agent(&dirs, Some("agent-b"), false).unwrap(),
+            pick_agent(&dirs, Some("agent-b"), false, Lang::En).unwrap(),
             "agent-b"
         );
-        assert!(pick_agent(&dirs, Some("../x"), false).is_err());
+        assert!(pick_agent(&dirs, Some("../x"), false, Lang::En).is_err());
     }
 
     #[test]
@@ -681,27 +951,27 @@ mod tests {
         let fake = Fake::new(&["claude"]);
         let cmd = vec!["claude".to_owned(), "--resume".to_owned()];
         assert!(
-            plan_run(&dirs, &fake, None, &cmd)
+            plan_run(&dirs, &fake, None, &cmd, Lang::En)
                 .unwrap_err()
                 .contains("no agent")
         );
         let key = "wak_0a1b2c3d-0000-4000-8000-000000000001_s3cretS3cretS3cret";
         std::fs::write(dirs.key_file("agent-a"), format!("{key}\n")).unwrap();
-        let plan = plan_run(&dirs, &fake, None, &cmd).unwrap();
+        let plan = plan_run(&dirs, &fake, None, &cmd, Lang::En).unwrap();
         assert_eq!(plan.key.expose(), key);
         assert_eq!(plan.args, vec!["--resume"]);
         assert_eq!(plan.program, std::path::PathBuf::from("/fake/bin/claude"));
         assert!(
-            plan_run(&dirs, &fake, None, &[])
+            plan_run(&dirs, &fake, None, &[], Lang::En)
                 .unwrap_err()
                 .contains("no command")
         );
         assert!(
-            plan_run(&dirs, &fake, None, &["nope".to_owned()])
+            plan_run(&dirs, &fake, None, &["nope".to_owned()], Lang::En)
                 .unwrap_err()
                 .contains("not found")
         );
-        let e = plan_run(&dirs, &fake, Some("agent-zzz"), &cmd).unwrap_err();
+        let e = plan_run(&dirs, &fake, Some("agent-zzz"), &cmd, Lang::En).unwrap_err();
         assert!(e.contains("key file is missing"), "{e}");
         assert!(!format!("{:?}", plan.key).contains("s3cret"));
     }

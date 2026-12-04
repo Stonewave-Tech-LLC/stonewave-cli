@@ -2734,6 +2734,44 @@ fn the_plain_start_page_shows_the_same_areas_in_german_and_in_english() {
     assert!(root.contains("Server") && !root.contains("Firma"), "{root}");
 }
 
+#[test]
+fn the_plain_start_page_names_the_server_commands_only_on_a_linux_server() {
+    use crate::agent::dirs::Os;
+    use crate::agent::menu::{Lang, render_start};
+    let commands = "`stonewave server check`";
+    let mut s = snap();
+    // a Linux machine: the last line lists the server commands, in both languages
+    s.os = Os::Linux;
+    for lang in [Lang::De, Lang::En] {
+        let page = render_start(&s, None, lang);
+        assert!(page.contains(commands), "{page}");
+        assert!(page.trim_end().lines().last().unwrap().contains(commands));
+    }
+    // a Windows PC or a Mac: those commands only answer "not here", so the page says the calm sentence of `platform` instead
+    for (os, de, en) in [
+        (
+            Os::Windows,
+            "Das ist ein Windows-PC.",
+            "This is a Windows PC.",
+        ),
+        (Os::Mac, "Das ist ein Mac.", "This is a Mac."),
+    ] {
+        s.os = os;
+        let page = render_start(&s, None, Lang::De);
+        assert!(!page.contains(commands), "{page}");
+        assert!(
+            page.trim_end().lines().last().unwrap().contains(de),
+            "{page}"
+        );
+        let page = render_start(&s, None, Lang::En);
+        assert!(!page.contains(commands), "{page}");
+        assert!(
+            page.trim_end().lines().last().unwrap().contains(en),
+            "{page}"
+        );
+    }
+}
+
 // ------------------------------------------------------------------ the sign-in
 
 fn info() -> crate::agent::signin::Info {

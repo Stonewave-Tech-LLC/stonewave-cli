@@ -290,13 +290,30 @@ pub enum ReadError {
     NotAKey,
 }
 
+impl ReadError {
+    /// What a person reads, in German or English. (`Display` is the English one.)
+    pub fn text(&self, lang: crate::lang::Lang) -> String {
+        match self {
+            ReadError::Missing => lang
+                .pick("die Schlüsseldatei fehlt", "the key file is missing")
+                .to_owned(),
+            ReadError::Unreadable(e) => lang.pick(
+                format!("die Schlüsseldatei lässt sich nicht lesen ({e})"),
+                format!("the key file cannot be read ({e})"),
+            ),
+            ReadError::NotAKey => lang
+                .pick(
+                    "in der Schlüsseldatei steht kein Schlüssel",
+                    "the key file does not hold a key",
+                )
+                .to_owned(),
+        }
+    }
+}
+
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ReadError::Missing => write!(f, "the key file is missing"),
-            ReadError::Unreadable(e) => write!(f, "the key file cannot be read ({e})"),
-            ReadError::NotAKey => write!(f, "the key file does not hold a key"),
-        }
+        f.write_str(&self.text(crate::lang::Lang::En))
     }
 }
 

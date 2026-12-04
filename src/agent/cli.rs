@@ -1,8 +1,47 @@
 //! The command line of `stonewave agent ...`.
 
 use super::engine::Engine;
+use crate::lang::Lang;
 
-pub const HELP: &str = "\
+/// The help in German, the language of the program unless `--lang en` is given. Same commands, options and order as [`HELP_EN`].
+const HELP_DE: &str = "\
+Aufruf: stonewave agent <Befehl> [Optionen]
+
+Verbindet einen Coding-Agenten auf diesem Computer (Claude Code, Codex, Grok Build oder einen anderen) mit Wave, als externen Agenten.
+Alles liegt in deinem Home-Ordner und läuft als du; nichts braucht sudo, und als root wird abgelehnt.
+
+Befehle:
+  connect      Mit einem Code anmelden, den Schlüssel des Agenten von Wave holen, in einer privaten Datei ablegen, Wave beim
+               Agenten eintragen (ohne den Schlüssel in dessen Konfiguration) und, wenn du willst, den Weck-Dienst einrichten
+  status       Was hier eingerichtet ist und was Wave sagt (--json: ein JSON-Objekt, ohne Geheimnisse)
+  rotate       Den Schlüssel durch einen neuen ersetzen (der alte gilt nicht mehr); das Ablaufdatum bleibt gleich
+  disconnect   Den Schlüssel in Wave widerrufen, dann die Schlüsseldatei, den Eintrag `wave` und den Weck-Dienst löschen, die dieses Programm angelegt hat
+  run          Einen Befehl mit dem Schlüssel in seiner Umgebung starten: stonewave agent run [--agent <Name>] -- claude
+  station      Den Agenten wecken, wenn jemand ihn in Wave erwähnt, und dazu seine Sitzung weiterführen (eine pro Raum): `stonewave agent station --help`
+
+Optionen:
+  --engine <claude-code|codex|grok|other>  connect: welcher Agent (Standard: der, der auf deinem PATH liegt)
+  --company <Kurzname>  connect: eine Firma auf der Bestätigungsseite vorschlagen
+  --name <Name>         connect: einen Namen für den Agenten auf der Bestätigungsseite vorschlagen
+  --no-station          connect: den Weck-Dienst nicht anbieten
+  --no-browser          connect: den Browser nicht öffnen, nur den Link und den Code zeigen
+  --lang <de|en>        die Sprache aller Texte, für jeden Befehl, vor oder nach ihm (Standard: de = Deutsch; die Systemsprache wird nicht gefragt)
+  --yes                 connect: den Weck-Dienst ohne Nachfrage einrichten; disconnect: nicht nachfragen
+  --keep-remote         disconnect: nur hier aufräumen; der Schlüssel gilt in Wave weiter, bis jemand ihn widerruft
+  --json                status: maschinenlesbare Ausgabe
+  --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind
+  --account <url>       connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); https, http nur für diesen Computer
+  --wave <url>          Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst sagt es das Konto); https, http nur für diesen Computer
+  --no-anim             nur die Endzustände
+  -h, --help            diese Hilfe
+
+Dateien (nur du: Ordner 0700, Dateien 0600, unter Windows nur dein Konto):
+  ~/.config/wave/<agent>.key      der Schlüssel (Windows: %LOCALAPPDATA%\\wave, nie das Roaming-Profil)
+  ~/.config/wave/<agent>.json     was dieses Programm angelegt hat, für `disconnect`; kein Schlüssel darin
+  ~/.local/state/wave/<agent>.wake.log   das Protokoll des Weck-Dienstes (Windows: %LOCALAPPDATA%\\wave)
+";
+
+const HELP_EN: &str = "\
 Usage: stonewave agent <command> [options]
 
 Connect a coding agent on this machine (Claude Code, Codex, Grok Build, or another one) to Wave as an external agent.
@@ -38,6 +77,11 @@ Files (user only: folders 0700, files 0600, on Windows only your account):
   ~/.config/wave/<agent>.json     what this tool made, for `disconnect`; no key inside
   ~/.local/state/wave/<agent>.wake.log   the wake service's log (Windows: %LOCALAPPDATA%\\wave)
 ";
+
+/// The help of `stonewave agent`, in the language of the text for people (German unless `--lang en`).
+pub fn help(lang: Lang) -> &'static str {
+    lang.pick(HELP_DE, HELP_EN)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sub {
@@ -75,7 +119,8 @@ fn slug_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-pub fn parse(raw: &[String]) -> Result<Args, String> {
+/// The words after `stonewave agent`, or what is wrong with them in words of `lang` (German unless `--lang en`; exit code 2 either way).
+pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args {
         sub: Sub::Help,
         engine: None,
@@ -110,7 +155,12 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                 .clone()
                 .or_else(|| it.next())
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| format!("{name} needs a value"))
+                .ok_or_else(|| {
+                    lang.pick(
+                        format!("{name} braucht einen Wert"),
+                        format!("{name} needs a value"),
+                    )
+                })
         };
         match flag.as_str() {
             "-h" | "--help" | "help" => {
@@ -120,14 +170,22 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             "--engine" => {
                 let v = value("--engine")?;
                 a.engine = Some(Engine::parse(&v).ok_or_else(|| {
-                    format!("--engine: `{v}` is not one of claude-code, codex, grok, other")
+                    lang.pick(
+                        format!("--engine: `{v}` ist keins von claude-code, codex, grok, other"),
+                        format!("--engine: `{v}` is not one of claude-code, codex, grok, other"),
+                    )
                 })?);
                 used.push("--engine");
             }
             "--company" => {
                 let v = value("--company")?;
                 if !slug_ok(&v) {
-                    return Err("--company: use the company's short name (lower case letters, digits, dashes)".into());
+                    return Err(lang
+                        .pick(
+                            "--company: nimm den Kurznamen der Firma (Kleinbuchstaben, Ziffern, Bindestriche)",
+                            "--company: use the company's short name (lower case letters, digits, dashes)",
+                        )
+                        .into());
                 }
                 a.company = Some(v);
                 used.push("--company");
@@ -135,7 +193,12 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             "--name" => {
                 let v = value("--name")?;
                 if v.chars().count() > 60 || v.chars().any(char::is_control) {
-                    return Err("--name: at most 60 characters, no control characters".into());
+                    return Err(lang
+                        .pick(
+                            "--name: höchstens 60 Zeichen, keine Steuerzeichen",
+                            "--name: at most 60 characters, no control characters",
+                        )
+                        .into());
                 }
                 a.name = Some(v);
                 used.push("--name");
@@ -143,9 +206,12 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             "--agent" => {
                 let v = value("--agent")?;
                 if !crate::connect::is_agent_slug(&v) {
-                    return Err(
-                        "--agent: an agent name has lower case letters, digits and dashes".into(),
-                    );
+                    return Err(lang
+                        .pick(
+                            "--agent: Ein Agentenname besteht aus Kleinbuchstaben, Ziffern und Bindestrichen",
+                            "--agent: an agent name has lower case letters, digits and dashes",
+                        )
+                        .into());
                 }
                 a.agent = Some(v);
                 used.push("--agent");
@@ -179,7 +245,12 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                 a.no_browser = true;
                 used.push("--no-browser");
             }
-            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if s.starts_with('-') => {
+                return Err(lang.pick(
+                    format!("unbekannte Option {s}"),
+                    format!("unknown option {s}"),
+                ));
+            }
             word if !sub_set => {
                 a.sub = match word {
                     "connect" => Sub::Connect,
@@ -187,14 +258,27 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                     "rotate" => Sub::Rotate,
                     "disconnect" => Sub::Disconnect,
                     "run" => Sub::Run,
-                    other => return Err(format!("unknown command {other}")),
+                    other => {
+                        return Err(lang.pick(
+                            format!("unbekannter Befehl {other}"),
+                            format!("unknown command {other}"),
+                        ));
+                    }
                 };
                 sub_set = true;
             }
             extra if a.sub == Sub::Run => {
-                return Err(format!("unexpected `{extra}`: put the command after `--`"));
+                return Err(lang.pick(
+                    format!("unerwartet: `{extra}`. Der Befehl kommt nach `--`"),
+                    format!("unexpected `{extra}`: put the command after `--`"),
+                ));
             }
-            extra => return Err(format!("unexpected argument {extra}")),
+            extra => {
+                return Err(lang.pick(
+                    format!("unerwartetes Argument {extra}"),
+                    format!("unexpected argument {extra}"),
+                ));
+            }
         }
     }
     if !sub_set {
@@ -220,14 +304,19 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
     };
     for u in used {
         if !allowed.contains(&u) {
-            return Err(format!("{u} does not work with `{}`", sub_name(a.sub)));
+            return Err(lang.pick(
+                format!("{u} geht nicht mit `{}`", sub_name(a.sub)),
+                format!("{u} does not work with `{}`", sub_name(a.sub)),
+            ));
         }
     }
     if a.sub == Sub::Run && a.cmd.is_empty() {
-        return Err(
-            "`run` needs a command after `--`: stonewave agent run [--agent <name>] -- claude"
-                .into(),
-        );
+        return Err(lang
+            .pick(
+                "`run` braucht einen Befehl nach `--`: stonewave agent run [--agent <Name>] -- claude",
+                "`run` needs a command after `--`: stonewave agent run [--agent <name>] -- claude",
+            )
+            .into());
     }
     Ok(a)
 }
@@ -248,7 +337,17 @@ mod tests {
     use super::*;
 
     fn p(a: &[&str]) -> Result<Args, String> {
-        parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+        parse(
+            &a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            Lang::En,
+        )
+    }
+
+    fn pd(a: &[&str]) -> Result<Args, String> {
+        parse(
+            &a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            Lang::De,
+        )
     }
 
     #[test]
@@ -316,9 +415,77 @@ mod tests {
         assert_eq!(p(&[]).unwrap().sub, Sub::Help);
         assert_eq!(p(&["--help"]).unwrap().sub, Sub::Help);
         assert_eq!(p(&["connect", "--help"]).unwrap().sub, Sub::Help);
-        assert!(HELP.contains("stonewave agent run"));
+        assert!(help(Lang::En).contains("stonewave agent run"));
+        assert!(help(Lang::De).contains("stonewave agent run"));
         // `--lang` is global: `main` takes it out before this parser runs, so the parser does not know it
         assert!(p(&["connect", "--lang", "en"]).is_err());
-        assert!(HELP.contains("--lang <de|en>") && HELP.contains("default: de"));
+        assert!(
+            help(Lang::En).contains("--lang <de|en>") && help(Lang::En).contains("default: de")
+        );
+        assert!(
+            help(Lang::De).contains("--lang <de|en>") && help(Lang::De).contains("Standard: de")
+        );
+    }
+
+    #[test]
+    fn the_help_is_german_by_default_and_has_the_same_options_in_english() {
+        let (de, en) = (help(Lang::De), help(Lang::En));
+        assert!(
+            de.starts_with("Aufruf: stonewave agent") && en.starts_with("Usage: stonewave agent")
+        );
+        assert!(!de.contains("Usage:") && !en.contains("Aufruf"));
+        // the same commands and the same options, in the same order
+        let words = |h: &str| -> Vec<String> {
+            h.lines()
+                .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+                .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(words(de), words(en));
+    }
+
+    #[test]
+    fn the_mistakes_are_said_in_german_unless_english_is_asked() {
+        for (args, de, en) in [
+            (
+                &["--bogus"][..],
+                "unbekannte Option --bogus",
+                "unknown option --bogus",
+            ),
+            (
+                &["deploy"][..],
+                "unbekannter Befehl deploy",
+                "unknown command deploy",
+            ),
+            (
+                &["status", "extra"][..],
+                "unerwartetes Argument extra",
+                "unexpected argument extra",
+            ),
+            (
+                &["connect", "--account"][..],
+                "braucht einen Wert",
+                "needs a value",
+            ),
+            (
+                &["status", "--yes"][..],
+                "geht nicht mit `status`",
+                "does not work with `status`",
+            ),
+            (
+                &["run"][..],
+                "braucht einen Befehl nach `--`",
+                "needs a command after `--`",
+            ),
+            (
+                &["connect", "--engine", "cursor"][..],
+                "ist keins von",
+                "is not one of",
+            ),
+        ] {
+            let (d, e) = (pd(args).unwrap_err(), p(args).unwrap_err());
+            assert!(d.contains(de), "{args:?}: {d}");
+            assert!(e.contains(en), "{args:?}: {e}");
+        }
     }
 }

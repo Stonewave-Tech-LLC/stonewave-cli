@@ -9,7 +9,11 @@
 //! * macOS: `codesign --verify --strict -R=<our requirement>` and `codesign -dv`, with the Team ID pinned;
 //! * Linux: SHA-256 over HTTPS only (there is no signature on Linux builds);
 //! * the downloaded program runs once with `--version` and must say what the manifest says; only then it takes the place of this one;
-//! * never to an older version; every refusal ends with "Nichts wurde installiert.".
+//! * never to an older version; every refusal ends with "Nichts wurde installiert.", the installers' own sentence, in both languages: the
+//!   installers say it in German, and what the installers say must stay what this says.
+//!
+//! The text for people is German unless `--lang en` is given; the JSON (`--check --json`) is the same in both: its `error` is the German
+//! sentence, so a check with `--json` always reads its errors in German.
 //!
 //! On a server install (root, or `/usr/local/bin`) only `--check` works: replacing stays with `install.sh`.
 //!
@@ -24,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use sha2::{Digest, Sha256};
+
+use crate::lang::Lang;
 
 /// The address of the public folder: the same as in the installers.
 const BASE: &str = "https://stonewavetech.com/cli";
@@ -49,18 +55,39 @@ const EXIT_NEWER: u8 = 1;
 const EXIT_REFUSED: u8 = 3;
 const REFUSED_END: &str = "Nichts wurde installiert.";
 
-const HELP: &str = "\
+/// The help in German, the language of the program unless `--lang en` is given. Same options and exit codes as [`HELP_EN`].
+const HELP_DE: &str = "\
+Aufruf: stonewave update [--check] [--json]
+
+Bringt dieses Programm auf die neueste Version, mit denselben Prüfungen wie die Installer
+(Größe und SHA-256 aus dem Manifest; Windows: die Authenticode-Signatur der Firma;
+macOS: die Developer ID des Teams der Firma; Linux: nur SHA-256 über HTTPS).
+Es installiert nie eine ältere Version, und jede Ablehnung endet mit \"Nichts wurde installiert.\".
+Bei einer Server-Installation (root, /usr/local/bin) geht nur --check: Dort ersetzt install.sh das Programm.
+
+Optionen:
+  --check   nur nachsehen: \"aktuell\" oder \"neu: x.y.z\"; nichts wird geladen oder geändert
+  --json    mit --check: ein JSON-Objekt (Schema stonewave.update/1)
+  --lang <de|en>  die Sprache der Texte (Standard: de); JSON ändert sich nicht
+  -h, --help  Diese Hilfe
+
+Exit-Codes: 0 aktuell (oder aktualisiert), 1 --check hat eine neuere Version gefunden, 2 falscher Aufruf,
+3 nicht prüfbar, oder das Update wurde abgelehnt (nichts wurde installiert).
+";
+
+const HELP_EN: &str = "\
 Usage: stonewave update [--check] [--json]
 
 Brings this program to the newest release, with the same checks as the installers
 (size and SHA-256 from the manifest; Windows: the Authenticode signature of the company;
 macOS: the Developer ID of the company's team; Linux: SHA-256 over HTTPS only).
-It never installs an older version, and every refusal ends with \"Nichts wurde installiert.\".
+It never installs an older version, and every refusal ends with \"Nichts wurde installiert.\" (the installers' own sentence, German in both languages).
 On a server install (root, /usr/local/bin) only --check works: install.sh replaces there.
 
 Options:
-  --check   only look: \"aktuell\" or \"neu: x.y.z\", nothing is downloaded or changed
+  --check   only look: \"up to date\" or \"new: x.y.z\", nothing is downloaded or changed
   --json    with --check: one JSON object (schema stonewave.update/1)
+  --lang <de|en>  the language of the text (default: de); JSON does not change
   -h, --help  This help
 
 Exit codes: 0 up to date (or updated), 1 --check found a newer release, 2 wrong command line,
@@ -91,10 +118,15 @@ fn is_hex(s: &str, min: usize, max: usize) -> bool {
 }
 
 /// Read as the installers read it: what came from outside must look exactly like what is expected before it is used in a path or a command.
-fn parse_manifest(text: &str, target: &str) -> Result<Manifest, String> {
+fn parse_manifest(text: &str, target: &str, lang: Lang) -> Result<Manifest, String> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() < 3 || lines[0].trim() != "stonewave-manifest 1" {
-        return Err("das Manifest hat ein Format, das dieses Programm nicht kennt".into());
+        return Err(lang
+            .pick(
+                "das Manifest hat ein Format, das dieses Programm nicht kennt",
+                "the manifest has a format this program does not know",
+            )
+            .into());
     }
     let (mut version, mut commit) = (String::new(), String::new());
     let mut file: Option<(String, String, String)> = None;
@@ -110,30 +142,44 @@ fn parse_manifest(text: &str, target: &str) -> Result<Manifest, String> {
         }
     }
     if !is_semver(&version) {
-        return Err("das Manifest hat keine brauchbare Version".into());
+        return Err(lang
+            .pick(
+                "das Manifest hat keine brauchbare Version",
+                "the manifest has no usable version",
+            )
+            .into());
     }
     if !is_hex(&commit, 7, 40) {
-        return Err("das Manifest hat keinen brauchbaren Commit".into());
+        return Err(lang
+            .pick(
+                "das Manifest hat keinen brauchbaren Commit",
+                "the manifest has no usable commit",
+            )
+            .into());
     }
     let Some((sha, size, name)) = file else {
-        return Err(format!(
-            "die Version {version} hat kein Programm für {target}"
+        return Err(lang.pick(
+            format!("die Version {version} hat kein Programm für {target}"),
+            format!("version {version} has no program for {target}"),
         ));
     };
     if !is_hex(&sha, 64, 64) {
-        return Err(format!(
-            "das Manifest hat keine brauchbare Prüfsumme für {target}"
+        return Err(lang.pick(
+            format!("das Manifest hat keine brauchbare Prüfsumme für {target}"),
+            format!("the manifest has no usable checksum for {target}"),
         ));
     }
     if size.is_empty() || size.len() > 12 || !size.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "das Manifest hat keine brauchbare Größe für {target}"
+        return Err(lang.pick(
+            format!("das Manifest hat keine brauchbare Größe für {target}"),
+            format!("the manifest has no usable size for {target}"),
         ));
     }
     let want = file_name(&version, target);
     if name != want {
-        return Err(format!(
-            "das Manifest nennt {name} für {target}, das passt nicht"
+        return Err(lang.pick(
+            format!("das Manifest nennt {name} für {target}, das passt nicht"),
+            format!("the manifest names {name} for {target}, which does not fit"),
         ));
     }
     Ok(Manifest {
@@ -141,9 +187,10 @@ fn parse_manifest(text: &str, target: &str) -> Result<Manifest, String> {
         commit,
         file: name,
         sha,
-        size: size
-            .parse()
-            .map_err(|_| "die Größe ist zu groß".to_owned())?,
+        size: size.parse().map_err(|_| {
+            lang.pick("die Größe ist zu groß", "the size is too large")
+                .to_owned()
+        })?,
     })
 }
 
@@ -190,19 +237,29 @@ fn relate(have_v: &str, have_c: &str, new_v: &str, new_c: &str) -> Relation {
 // ------------------------------------------------------------------ where it runs
 
 /// `<cpu>-<system>` as in the manifest, or why there is no build for this machine.
-fn target() -> Result<String, String> {
+fn target(lang: Lang) -> Result<String, String> {
     if cfg!(target_os = "windows") {
         if cfg!(target_arch = "x86_64") {
             return Ok("x86_64-windows".into());
         }
-        return Err("für diesen Windows-Prozessor gibt es keine Version".into());
+        return Err(lang
+            .pick(
+                "für diesen Windows-Prozessor gibt es keine Version",
+                "there is no build for this Windows processor",
+            )
+            .into());
     }
     let arch = if cfg!(target_arch = "x86_64") {
         "x86_64"
     } else if cfg!(target_arch = "aarch64") {
         "aarch64"
     } else {
-        return Err("für diesen Prozessor gibt es keine Version".into());
+        return Err(lang
+            .pick(
+                "für diesen Prozessor gibt es keine Version",
+                "there is no build for this processor",
+            )
+            .into());
     };
     if cfg!(target_os = "macos") {
         // a program that runs under Rosetta says x86_64 on an Apple silicon Mac: the native build is wanted
@@ -219,7 +276,12 @@ fn target() -> Result<String, String> {
     if cfg!(target_os = "linux") {
         return Ok(format!("{arch}-linux"));
     }
-    Err("für dieses System gibt es keine Version".into())
+    Err(lang
+        .pick(
+            "für dieses System gibt es keine Version",
+            "there is no build for this system",
+        )
+        .into())
 }
 
 /// A server install is replaced by `install.sh`, never by this command: root, or a system folder.
@@ -256,31 +318,44 @@ impl Source {
     }
 
     /// The bytes of `relative` (at most `max` of them for the web). `into` writes them to a file instead and returns nothing.
-    fn fetch(&self, relative: &str, max: u64, into: Option<&Path>) -> Result<Vec<u8>, String> {
+    fn fetch(
+        &self,
+        relative: &str,
+        max: u64,
+        into: Option<&Path>,
+        lang: Lang,
+    ) -> Result<Vec<u8>, String> {
         match self {
             Source::Dir(d) => {
                 let from = d.join(relative);
                 if !from.is_file() {
-                    return Err(format!(
-                        "nicht gefunden in {}: {relative}",
-                        d.to_string_lossy()
+                    return Err(lang.pick(
+                        format!("nicht gefunden in {}: {relative}", d.to_string_lossy()),
+                        format!("not found in {}: {relative}", d.to_string_lossy()),
                     ));
                 }
                 match into {
-                    Some(to) => std::fs::copy(&from, to)
-                        .map(|_| Vec::new())
-                        .map_err(|e| format!("kann {relative} nicht kopieren: {e}")),
-                    None => std::fs::read(&from)
-                        .map_err(|e| format!("kann {relative} nicht lesen: {e}")),
+                    Some(to) => std::fs::copy(&from, to).map(|_| Vec::new()).map_err(|e| {
+                        lang.pick(
+                            format!("kann {relative} nicht kopieren: {e}"),
+                            format!("cannot copy {relative}: {e}"),
+                        )
+                    }),
+                    None => std::fs::read(&from).map_err(|e| {
+                        lang.pick(
+                            format!("kann {relative} nicht lesen: {e}"),
+                            format!("cannot read {relative}: {e}"),
+                        )
+                    }),
                 }
             }
-            Source::Web => curl(&format!("{BASE}/{relative}"), max, into),
+            Source::Web => curl(&format!("{BASE}/{relative}"), max, into, lang),
         }
     }
 }
 
 /// The system's curl, fed through a config on stdin (`-q`: no ~/.curlrc). https only, also for redirects, TLS 1.2 or better.
-fn curl(url: &str, max: u64, into: Option<&Path>) -> Result<Vec<u8>, String> {
+fn curl(url: &str, max: u64, into: Option<&Path>, lang: Lang) -> Result<Vec<u8>, String> {
     let mut c = String::from(
         "silent\nshow-error\nfail\nlocation\nmax-redirs = 3\nproto = \"=https\"\nproto-redir = \"=https\"\ntlsv1.2\nretry = 2\nconnect-timeout = 20\nmax-time = 300\n",
     );
@@ -304,23 +379,34 @@ fn curl(url: &str, max: u64, into: Option<&Path>) -> Result<Vec<u8>, String> {
         .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                "curl fehlt: bitte installieren und noch einmal versuchen".to_owned()
+                lang.pick(
+                    "curl fehlt: bitte installieren und noch einmal versuchen",
+                    "curl is missing: please install it and try again",
+                )
+                .to_owned()
             } else {
-                format!("curl lässt sich nicht starten: {e}")
+                lang.pick(
+                    format!("curl lässt sich nicht starten: {e}"),
+                    format!("curl cannot be started: {e}"),
+                )
             }
         })?;
     let _ = child.stdin.take().map(|mut s| s.write_all(c.as_bytes()));
     let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
-        let first = why.lines().next().unwrap_or("curl ist fehlgeschlagen");
-        return Err(format!(
-            "Download fehlgeschlagen: {url} ({})",
-            first
-                .trim_start_matches("curl: ")
-                .chars()
-                .take(160)
-                .collect::<String>()
+        let first = why
+            .lines()
+            .next()
+            .unwrap_or(lang.pick("curl ist fehlgeschlagen", "curl failed"));
+        let first: String = first
+            .trim_start_matches("curl: ")
+            .chars()
+            .take(160)
+            .collect();
+        return Err(lang.pick(
+            format!("Download fehlgeschlagen: {url} ({first})"),
+            format!("Download failed: {url} ({first})"),
         ));
     }
     Ok(out.stdout)
@@ -328,11 +414,16 @@ fn curl(url: &str, max: u64, into: Option<&Path>) -> Result<Vec<u8>, String> {
 
 // ------------------------------------------------------------------ the checks of the download
 
-fn sha256_of(path: &Path) -> Result<String, String> {
-    let mut f =
-        std::fs::File::open(path).map_err(|e| format!("kann die Datei nicht lesen: {e}"))?;
+fn sha256_of(path: &Path, lang: Lang) -> Result<String, String> {
+    let unreadable = |e: std::io::Error| {
+        lang.pick(
+            format!("kann die Datei nicht lesen: {e}"),
+            format!("cannot read the file: {e}"),
+        )
+    };
+    let mut f = std::fs::File::open(path).map_err(unreadable)?;
     let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).map_err(|e| format!("kann die Datei nicht lesen: {e}"))?;
+    std::io::copy(&mut f, &mut h).map_err(unreadable)?;
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -380,16 +471,34 @@ fn system_directory() -> Option<PathBuf> {
 }
 
 /// Windows: the installer's check, run by PowerShell. Ok(lines to show) or Err(why).
-fn check_windows_signature(file: &Path, work: &Path, version: &str) -> Result<Vec<String>, String> {
-    let part = windows_installer_part()
-        .ok_or_else(|| "die Signaturprüfung ist in diesem Programm nicht vorbereitet".to_owned())?;
+fn check_windows_signature(
+    file: &Path,
+    work: &Path,
+    version: &str,
+    lang: Lang,
+) -> Result<Vec<String>, String> {
+    let part = windows_installer_part().ok_or_else(|| {
+        lang.pick(
+            "die Signaturprüfung ist in diesem Programm nicht vorbereitet",
+            "the signature check is not prepared in this program",
+        )
+        .to_owned()
+    })?;
     // PowerShell 5.1 reads a file without a byte order mark as ANSI
     let bom = "\u{feff}";
     std::fs::write(work.join("installer-part.ps1"), format!("{bom}{part}"))
         .and_then(|()| std::fs::write(work.join("check.ps1"), format!("{bom}{WINDOWS_RUN}")))
-        .map_err(|e| format!("kann die Signaturprüfung nicht vorbereiten: {e}"))?;
+        .map_err(|e| {
+            lang.pick(
+                format!("kann die Signaturprüfung nicht vorbereiten: {e}"),
+                format!("cannot prepare the signature check: {e}"),
+            )
+        })?;
     let ps = system_directory()
-        .ok_or("kann den Windows-Ordner nicht finden, die Signatur kann nicht geprüft werden")?
+        .ok_or(lang.pick(
+            "kann den Windows-Ordner nicht finden, die Signatur kann nicht geprüft werden",
+            "cannot find the Windows folder, the signature cannot be checked",
+        ))?
         .join("WindowsPowerShell")
         .join("v1.0")
         .join("powershell.exe");
@@ -408,8 +517,11 @@ fn check_windows_signature(file: &Path, work: &Path, version: &str) -> Result<Ve
         .stdin(Stdio::null())
         .output()
         .map_err(|e| {
-            format!(
-                "PowerShell lässt sich nicht starten, die Signatur kann nicht geprüft werden ({e})"
+            lang.pick(
+                format!(
+                    "PowerShell lässt sich nicht starten, die Signatur kann nicht geprüft werden ({e})"
+                ),
+                format!("PowerShell cannot be started, the signature cannot be checked ({e})"),
             )
         })?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -422,9 +534,12 @@ fn check_windows_signature(file: &Path, work: &Path, version: &str) -> Result<Ve
         return Ok(lines
             .into_iter()
             .map(|l| match l.strip_prefix("signature ok ") {
-                Some(rest) => format!("Signatur in Ordnung {rest}"),
+                Some(rest) => lang.pick(
+                    format!("Signatur in Ordnung {rest}"),
+                    format!("Signature OK {rest}"),
+                ),
                 None => match l.strip_prefix("note: ") {
-                    Some(n) => format!("Hinweis: {n}"),
+                    Some(n) => lang.pick(format!("Hinweis: {n}"), format!("Note: {n}")),
                     None => l,
                 },
             })
@@ -440,23 +555,35 @@ fn check_windows_signature(file: &Path, work: &Path, version: &str) -> Result<Ve
         })
         .unwrap_or_else(|| {
             let err = String::from_utf8_lossy(&out.stderr);
-            format!(
-                "die Prüfung lief nicht durch ({})",
-                err.lines().next().unwrap_or("kein Ergebnis")
+            let first = err
+                .lines()
+                .next()
+                .unwrap_or(lang.pick("kein Ergebnis", "no result"));
+            lang.pick(
+                format!("die Prüfung lief nicht durch ({first})"),
+                format!("the check did not run through ({first})"),
             )
         });
-    Err(format!("Signatur abgelehnt: {reason}"))
+    Err(lang.pick(
+        format!("Signatur abgelehnt: {reason}"),
+        format!("Signature refused: {reason}"),
+    ))
 }
 
 /// macOS: a Developer ID signature of our team, checked against OUR requirement (not the one written into the file).
-fn check_macos_signature(file: &Path) -> Result<Vec<String>, String> {
+fn check_macos_signature(file: &Path, lang: Lang) -> Result<Vec<String>, String> {
     let team = MAC_TEAM_ID;
     if team.len() != 10
         || !team
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
     {
-        return Err("die Team-ID in diesem Programm ist nicht gültig".into());
+        return Err(lang
+            .pick(
+                "die Team-ID in diesem Programm ist nicht gültig",
+                "the team ID in this program is not valid",
+            )
+            .into());
     }
     let req = format!(
         "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{team}\""
@@ -466,17 +593,30 @@ fn check_macos_signature(file: &Path) -> Result<Vec<String>, String> {
         .arg(format!("-R={req}"))
         .arg(file)
         .output()
-        .map_err(|e| format!("codesign fehlt, die Signatur kann nicht geprüft werden ({e})"))?;
+        .map_err(|e| {
+            lang.pick(
+                format!("codesign fehlt, die Signatur kann nicht geprüft werden ({e})"),
+                format!("codesign is missing, the signature cannot be checked ({e})"),
+            )
+        })?;
     if !verified.status.success() {
-        return Err(
-            "die Codesignatur ist keine gültige Developer-ID-Signatur unseres Teams".into(),
-        );
+        return Err(lang
+            .pick(
+                "die Codesignatur ist keine gültige Developer-ID-Signatur unseres Teams",
+                "the code signature is not a valid Developer ID signature of our team",
+            )
+            .into());
     }
     let info = Command::new("codesign")
         .args(["-dv", "--verbose=4"])
         .arg(file)
         .output()
-        .map_err(|e| format!("kann die Signatur nicht lesen: {e}"))?;
+        .map_err(|e| {
+            lang.pick(
+                format!("kann die Signatur nicht lesen: {e}"),
+                format!("cannot read the signature: {e}"),
+            )
+        })?;
     // codesign writes this to stderr
     let text = format!(
         "{}{}",
@@ -484,24 +624,38 @@ fn check_macos_signature(file: &Path) -> Result<Vec<String>, String> {
         String::from_utf8_lossy(&info.stderr)
     );
     if !info.status.success() {
-        return Err("kann die Codesignatur nicht lesen".into());
+        return Err(lang
+            .pick(
+                "kann die Codesignatur nicht lesen",
+                "cannot read the code signature",
+            )
+            .into());
     }
     if !text
         .lines()
         .any(|l| l.starts_with("Authority=Developer ID Application"))
     {
-        return Err("die Datei ist nicht mit einem Developer-ID-Zertifikat signiert".into());
+        return Err(lang
+            .pick(
+                "die Datei ist nicht mit einem Developer-ID-Zertifikat signiert",
+                "the file is not signed with a Developer ID certificate",
+            )
+            .into());
     }
     let got = text
         .lines()
         .find_map(|l| l.strip_prefix("TeamIdentifier="))
         .unwrap_or("");
     if got.is_empty() || got != team {
-        return Err(format!(
-            "die Datei ist von einem anderen Team signiert ({got})"
+        return Err(lang.pick(
+            format!("die Datei ist von einem anderen Team signiert ({got})"),
+            format!("the file is signed by another team ({got})"),
         ));
     }
-    let mut lines = vec![format!("Signatur in Ordnung (Developer ID, Team {got})")];
+    let mut lines = vec![lang.pick(
+        format!("Signatur in Ordnung (Developer ID, Team {got})"),
+        format!("Signature OK (Developer ID, team {got})"),
+    )];
     // Gatekeeper's word on the notarization is told only when it is good, as the installer does; it never decides
     if let Ok(o) = Command::new("spctl")
         .args(["--assess", "--type", "install", "-vv"])
@@ -521,10 +675,11 @@ fn check_macos_signature(file: &Path) -> Result<Vec<String>, String> {
             .chars()
             .filter(|c| !c.is_control())
             .collect();
-        lines.push(if source.is_empty() {
-            "Gatekeeper: angenommen".into()
-        } else {
-            format!("Gatekeeper: angenommen ({source})")
+        lines.push(match (source.is_empty(), lang) {
+            (true, Lang::De) => "Gatekeeper: angenommen".into(),
+            (true, Lang::En) => "Gatekeeper: accepted".into(),
+            (false, Lang::De) => format!("Gatekeeper: angenommen ({source})"),
+            (false, Lang::En) => format!("Gatekeeper: accepted ({source})"),
         });
     }
     Ok(lines)
@@ -554,8 +709,10 @@ fn probe(file: &Path) -> String {
 struct Work(PathBuf);
 
 impl Work {
-    fn make(near: &Path) -> Result<Work, String> {
-        let dir = near.parent().ok_or("kein Ordner für die Datei")?;
+    fn make(near: &Path, lang: Lang) -> Result<Work, String> {
+        let dir = near
+            .parent()
+            .ok_or(lang.pick("kein Ordner für die Datei", "no folder for the file"))?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
@@ -563,8 +720,12 @@ impl Work {
             ".stonewave-update.{}-{stamp:x}",
             std::process::id()
         ));
-        std::fs::create_dir(&p)
-            .map_err(|e| format!("kann in {} nichts anlegen ({e})", dir.to_string_lossy()))?;
+        std::fs::create_dir(&p).map_err(|e| {
+            lang.pick(
+                format!("kann in {} nichts anlegen ({e})", dir.to_string_lossy()),
+                format!("cannot create anything in {} ({e})", dir.to_string_lossy()),
+            )
+        })?;
         Ok(Work(p))
     }
 }
@@ -577,27 +738,33 @@ impl Drop for Work {
 
 /// Takes the checked file's place. Unix: one rename over the running program. Windows: the running program cannot be overwritten, but it can
 /// be renamed: it is put aside (and keeps running), the new one takes its place, and when that fails the old one comes back.
-fn put_in_place(new: &Path, exe: &Path) -> Result<(), String> {
+fn put_in_place(new: &Path, exe: &Path, lang: Lang) -> Result<(), String> {
+    let cannot_replace = |e: std::io::Error| {
+        lang.pick(
+            format!("kann {} nicht ersetzen ({e})", exe.to_string_lossy()),
+            format!("cannot replace {} ({e})", exe.to_string_lossy()),
+        )
+    };
     if cfg!(windows) {
         let name = exe.file_name().map_or_else(
             || "stonewave.exe".into(),
             |n| n.to_string_lossy().into_owned(),
         );
         let aside = exe.with_file_name(format!("{name}.old-{}", std::process::id()));
-        std::fs::rename(exe, &aside)
-            .map_err(|e| format!("kann {} nicht zur Seite legen ({e})", exe.to_string_lossy()))?;
+        std::fs::rename(exe, &aside).map_err(|e| {
+            lang.pick(
+                format!("kann {} nicht zur Seite legen ({e})", exe.to_string_lossy()),
+                format!("cannot put {} aside ({e})", exe.to_string_lossy()),
+            )
+        })?;
         if let Err(e) = std::fs::rename(new, exe) {
             let _ = std::fs::rename(&aside, exe);
-            return Err(format!(
-                "kann {} nicht ersetzen ({e})",
-                exe.to_string_lossy()
-            ));
+            return Err(cannot_replace(e));
         }
         clean_aside(exe);
         Ok(())
     } else {
-        std::fs::rename(new, exe)
-            .map_err(|e| format!("kann {} nicht ersetzen ({e})", exe.to_string_lossy()))
+        std::fs::rename(new, exe).map_err(cannot_replace)
     }
 }
 
@@ -618,12 +785,13 @@ fn clean_aside(exe: &Path) {
 
 // ------------------------------------------------------------------ the command
 
+#[derive(Debug)]
 struct Opts {
     check: bool,
     json: bool,
 }
 
-fn parse_args(raw: &[String]) -> Result<Option<Opts>, String> {
+fn parse_args(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
     let mut o = Opts {
         check: false,
         json: false,
@@ -633,12 +801,27 @@ fn parse_args(raw: &[String]) -> Result<Option<Opts>, String> {
             "-h" | "--help" | "help" => return Ok(None),
             "--check" => o.check = true,
             "--json" => o.json = true,
-            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
-            w => return Err(format!("unexpected argument {w}")),
+            s if s.starts_with('-') => {
+                return Err(lang.pick(
+                    format!("unbekannte Option {s}"),
+                    format!("unknown option {s}"),
+                ));
+            }
+            w => {
+                return Err(lang.pick(
+                    format!("unerwartetes Argument {w}"),
+                    format!("unexpected argument {w}"),
+                ));
+            }
         }
     }
     if o.json && !o.check {
-        return Err("--json only works with --check".into());
+        return Err(lang
+            .pick(
+                "--json geht nur mit --check",
+                "--json only works with --check",
+            )
+            .into());
     }
     Ok(Some(o))
 }
@@ -651,7 +834,7 @@ struct Facts {
     replace_allowed: bool,
 }
 
-fn gather(source: &Source, exe: &Path) -> Facts {
+fn gather(source: &Source, exe: &Path, lang: Lang) -> Facts {
     let server = is_server_install(exe, crate::setup::Sys::euid(&crate::realsys::RealSys) == 0);
     let mut facts = Facts {
         target: None,
@@ -660,7 +843,7 @@ fn gather(source: &Source, exe: &Path) -> Facts {
         error: None,
         replace_allowed: !server,
     };
-    let target = match target() {
+    let target = match target(lang) {
         Ok(t) => t,
         Err(e) => {
             facts.error = Some(e);
@@ -668,14 +851,14 @@ fn gather(source: &Source, exe: &Path) -> Facts {
         }
     };
     facts.target = Some(target.clone());
-    let text = match source.fetch("latest/manifest.txt", 65536, None) {
+    let text = match source.fetch("latest/manifest.txt", 65536, None, lang) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
             facts.error = Some(e);
             return facts;
         }
     };
-    match parse_manifest(&text, &target) {
+    match parse_manifest(&text, &target, lang) {
         Ok(m) => {
             facts.relation = Some(relate(crate::VERSION, crate::COMMIT, &m.version, &m.commit));
             facts.latest = Some(m);
@@ -722,18 +905,26 @@ fn say(text: &str) {
     println!("  {text}");
 }
 
-pub fn main(raw: &[String]) -> ExitCode {
-    let opts = match parse_args(raw) {
+pub fn main(raw: &[String], lang: Lang) -> ExitCode {
+    let opts = match parse_args(raw, lang) {
         Ok(Some(o)) => o,
         Ok(None) => {
-            print!("{HELP}");
+            print!("{}", lang.pick(HELP_DE, HELP_EN));
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("stonewave: {e}\nTry `stonewave update --help`.");
+            eprintln!(
+                "stonewave: {e}\n{}",
+                lang.pick(
+                    "Hilfe: `stonewave update --help`.",
+                    "Try `stonewave update --help`."
+                )
+            );
             return ExitCode::from(2);
         }
     };
+    // the JSON of `--check --json` is the same in both languages, and its `error` is German: the facts are gathered in German then
+    let gather_lang = if opts.json { Lang::De } else { lang };
     let source = Source::from_env();
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -753,20 +944,21 @@ pub fn main(raw: &[String]) -> ExitCode {
                 );
                 ExitCode::from(EXIT_REFUSED)
             } else {
-                refuse(&format!(
-                    "kann nicht feststellen, wo dieses Programm liegt ({e})"
+                refuse(&lang.pick(
+                    format!("kann nicht feststellen, wo dieses Programm liegt ({e})"),
+                    format!("cannot tell where this program is ({e})"),
                 ))
             };
         }
     };
-    let facts = gather(&source, &exe);
+    let facts = gather(&source, &exe, gather_lang);
     if opts.check {
-        return check(&opts, &facts);
+        return check(&opts, &facts, lang);
     }
-    install(&source, &exe, facts)
+    install(&source, &exe, facts, lang)
 }
 
-fn check(opts: &Opts, f: &Facts) -> ExitCode {
+fn check(opts: &Opts, f: &Facts, lang: Lang) -> ExitCode {
     let code = match (&f.error, f.relation) {
         (Some(_), _) | (None, None) => EXIT_REFUSED,
         (None, Some(Relation::Newer)) => EXIT_NEWER,
@@ -778,131 +970,207 @@ fn check(opts: &Opts, f: &Facts) -> ExitCode {
     }
     let have = format!("{} ({})", crate::VERSION, crate::COMMIT);
     match (&f.error, &f.latest, f.relation) {
-        (Some(e), _, _) => eprintln!("  Die Suche nach Updates hat nicht geklappt: {e}"),
-        (None, Some(_), Some(Relation::Current)) => say(&format!("aktuell: stonewave {have}")),
-        (None, Some(m), Some(Relation::OtherBuild)) => say(&format!(
-            "Eigener Build {have}; veröffentlicht ist {} ({}).",
-            m.version, m.commit
+        (Some(e), _, _) => eprintln!(
+            "  {}: {e}",
+            lang.pick(
+                "Die Suche nach Updates hat nicht geklappt",
+                "Looking for updates did not work"
+            )
+        ),
+        (None, Some(_), Some(Relation::Current)) => say(&lang.pick(
+            format!("aktuell: stonewave {have}"),
+            format!("up to date: stonewave {have}"),
         )),
-        (None, Some(m), Some(Relation::Ahead)) => say(&format!(
-            "aktuell: du hast {have}, das ist neuer als die letzte Veröffentlichung {} ({})",
-            m.version, m.commit
+        (None, Some(m), Some(Relation::OtherBuild)) => say(&lang.pick(
+            format!(
+                "Eigener Build {have}; veröffentlicht ist {} ({}).",
+                m.version, m.commit
+            ),
+            format!(
+                "Own build {have}; the release is {} ({}).",
+                m.version, m.commit
+            ),
+        )),
+        (None, Some(m), Some(Relation::Ahead)) => say(&lang.pick(
+            format!(
+                "aktuell: du hast {have}, das ist neuer als die letzte Veröffentlichung {} ({})",
+                m.version, m.commit
+            ),
+            format!(
+                "up to date: you have {have}, which is newer than the latest release {} ({})",
+                m.version, m.commit
+            ),
         )),
         (None, Some(m), Some(Relation::Newer)) => {
-            say(&format!(
-                "neu: {} ({}), du hast {have}",
-                m.version, m.commit
+            say(&lang.pick(
+                format!("neu: {} ({}), du hast {have}", m.version, m.commit),
+                format!("new: {} ({}), you have {have}", m.version, m.commit),
             ));
             if f.replace_allowed {
-                say("Aktualisieren mit: stonewave update");
+                say(lang.pick(
+                    "Aktualisieren mit: stonewave update",
+                    "Update with: stonewave update",
+                ));
             } else {
-                say(
+                say(lang.pick(
                     "Auf einem Server ersetzt der Installer (install.sh) das Programm, nicht dieser Befehl.",
-                );
+                    "On a server the installer (install.sh) replaces the program, not this command.",
+                ));
             }
         }
-        _ => eprintln!("  Die Suche nach Updates hat nicht geklappt."),
+        _ => eprintln!(
+            "  {}.",
+            lang.pick(
+                "Die Suche nach Updates hat nicht geklappt",
+                "Looking for updates did not work"
+            )
+        ),
     }
     ExitCode::from(code)
 }
 
-fn install(source: &Source, exe: &Path, facts: Facts) -> ExitCode {
+fn install(source: &Source, exe: &Path, facts: Facts, lang: Lang) -> ExitCode {
     if let Some(e) = &facts.error {
         return refuse(e);
     }
     let (Some(m), Some(rel), Some(_)) = (facts.latest, facts.relation, facts.target) else {
-        return refuse("das Manifest konnte nicht gelesen werden");
+        return refuse(lang.pick(
+            "das Manifest konnte nicht gelesen werden",
+            "the manifest could not be read",
+        ));
     };
-    say(&format!("Neueste Version: {} ({})", m.version, m.commit));
-    say(&format!(
-        "Du hast:         {} ({})",
-        crate::VERSION,
-        crate::COMMIT
+    say(&lang.pick(
+        format!("Neueste Version: {} ({})", m.version, m.commit),
+        format!("Latest version: {} ({})", m.version, m.commit),
+    ));
+    say(&lang.pick(
+        format!("Du hast:         {} ({})", crate::VERSION, crate::COMMIT),
+        format!("You have:        {} ({})", crate::VERSION, crate::COMMIT),
     ));
     match rel {
         Relation::Current => {
-            say("aktuell: Es gibt nichts zu tun.");
+            say(lang.pick(
+                "aktuell: Es gibt nichts zu tun.",
+                "up to date: nothing to do.",
+            ));
             return ExitCode::SUCCESS;
         }
         Relation::Ahead => {
-            return refuse(&format!(
-                "Du hast {}, das ist neuer als die letzte Veröffentlichung {}. Zurück gehst du nur mit dem Installer (sh: --version, PowerShell: -Version)",
-                crate::VERSION,
-                m.version
+            return refuse(&lang.pick(
+                format!(
+                    "Du hast {}, das ist neuer als die letzte Veröffentlichung {}. Zurück gehst du nur mit dem Installer (sh: --version, PowerShell: -Version)",
+                    crate::VERSION,
+                    m.version
+                ),
+                format!(
+                    "You have {}, which is newer than the latest release {}. You only go back with the installer (sh: --version, PowerShell: -Version)",
+                    crate::VERSION,
+                    m.version
+                ),
             ));
         }
         Relation::OtherBuild => {
-            return refuse("Das ist ein eigener Build. Ersetzen nur mit dem Installer");
+            return refuse(lang.pick(
+                "Das ist ein eigener Build. Ersetzen nur mit dem Installer",
+                "This is an own build. Replace it only with the installer",
+            ));
         }
         Relation::Newer => {}
     }
     if !facts.replace_allowed {
-        return refuse(
+        return refuse(lang.pick(
             "Das ist eine Server-Installation: dort ersetzt der Installer (install.sh) das Programm, `stonewave update --check` zeigt nur, ob es etwas Neues gibt",
-        );
+            "This is a server install: there the installer (install.sh) replaces the program; `stonewave update --check` only shows whether there is something new",
+        ));
     }
-    let work = match Work::make(exe) {
+    let work = match Work::make(exe, lang) {
         Ok(w) => w,
         Err(e) => return refuse(&e),
     };
     let file = work.0.join(&m.file);
-    say(&format!("Lade {} …", m.file));
-    if let Err(e) = source.fetch(&format!("{}/{}", m.version, m.file), m.size, Some(&file)) {
+    say(&lang.pick(
+        format!("Lade {} …", m.file),
+        format!("Downloading {} …", m.file),
+    ));
+    if let Err(e) = source.fetch(
+        &format!("{}/{}", m.version, m.file),
+        m.size,
+        Some(&file),
+        lang,
+    ) {
         return refuse(&e);
     }
     let got = std::fs::metadata(&file).map_or(0, |x| x.len());
     if got != m.size {
-        return refuse(&format!(
-            "Die Größe ist {got}, das Manifest sagt {}",
-            m.size
+        return refuse(&lang.pick(
+            format!("Die Größe ist {got}, das Manifest sagt {}", m.size),
+            format!("The size is {got}, the manifest says {}", m.size),
         ));
     }
-    let hash = match sha256_of(&file) {
+    let hash = match sha256_of(&file, lang) {
         Ok(h) => h,
         Err(e) => return refuse(&e),
     };
     say(&format!("sha256 {hash}"));
     if hash != m.sha {
-        return refuse(&format!(
-            "Die Prüfsumme passt nicht zum Manifest ({})",
-            m.sha
+        return refuse(&lang.pick(
+            format!("Die Prüfsumme passt nicht zum Manifest ({})", m.sha),
+            format!("The checksum does not match the manifest ({})", m.sha),
         ));
     }
-    say("Prüfsumme in Ordnung");
+    say(lang.pick("Prüfsumme in Ordnung", "Checksum OK"));
     let signed = if cfg!(target_os = "windows") {
-        Some(check_windows_signature(&file, &work.0, &m.version))
+        Some(check_windows_signature(&file, &work.0, &m.version, lang))
     } else if cfg!(target_os = "macos") {
-        Some(check_macos_signature(&file))
+        Some(check_macos_signature(&file, lang))
     } else {
         None
     };
     match signed {
         Some(Ok(lines)) => lines.iter().for_each(|l| say(l)),
         Some(Err(e)) => return refuse(&e),
-        None => say("Linux: nur die Prüfsumme (Programme für Linux sind nicht signiert)"),
+        None => say(lang.pick(
+            "Linux: nur die Prüfsumme (Programme für Linux sind nicht signiert)",
+            "Linux: checksum only (Linux builds are not signed)",
+        )),
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if let Err(e) = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)) {
-            return refuse(&format!("kann die Datei nicht ausführbar machen ({e})"));
+            return refuse(&lang.pick(
+                format!("kann die Datei nicht ausführbar machen ({e})"),
+                format!("cannot make the file executable ({e})"),
+            ));
         }
     }
     // the program has been checked: now it may run once, to say who it is
     let want = format!("stonewave {} ({})", m.version, m.commit);
     let ran = probe(&file);
     if ran != want {
-        return refuse(&format!("Das Programm sagt '{ran}', nicht '{want}'"));
+        return refuse(&lang.pick(
+            format!("Das Programm sagt '{ran}', nicht '{want}'"),
+            format!("The program says '{ran}', not '{want}'"),
+        ));
     }
-    say(&format!("Probelauf: {ran}"));
-    if let Err(e) = put_in_place(&file, exe) {
+    say(&lang.pick(format!("Probelauf: {ran}"), format!("Test run: {ran}")));
+    if let Err(e) = put_in_place(&file, exe, lang) {
         return refuse(&e);
     }
     drop(work);
-    say(&format!("Ersetzt: {}", exe.to_string_lossy()));
-    say(&format!(
-        "Fertig: {} ({}) ist da. Starte das Programm neu, um sie zu benutzen.",
-        m.version, m.commit
+    say(&lang.pick(
+        format!("Ersetzt: {}", exe.to_string_lossy()),
+        format!("Replaced: {}", exe.to_string_lossy()),
+    ));
+    say(&lang.pick(
+        format!(
+            "Fertig: {} ({}) ist da. Starte das Programm neu, um sie zu benutzen.",
+            m.version, m.commit
+        ),
+        format!(
+            "Done: {} ({}) is here. Restart the program to use it.",
+            m.version, m.commit
+        ),
     ));
     ExitCode::SUCCESS
 }
@@ -921,24 +1189,30 @@ mod tests {
 
     #[test]
     fn the_manifest_is_read_as_the_installers_read_it() {
-        let m = parse_manifest(&manifest(""), "x86_64-windows").unwrap();
+        let m = parse_manifest(&manifest(""), "x86_64-windows", Lang::De).unwrap();
         assert_eq!(m.version, "0.3.0");
         assert_eq!(m.commit, "6e153d51");
         assert_eq!(m.size, 2_810_824);
         assert_eq!(m.file, "stonewave-0.3.0-x86_64-windows.exe");
-        let l = parse_manifest(&manifest(""), "x86_64-linux").unwrap();
+        let l = parse_manifest(&manifest(""), "x86_64-linux", Lang::De).unwrap();
         assert_eq!(l.file, "stonewave-0.3.0-x86_64-linux");
         // no build for this system
         assert!(
-            parse_manifest(&manifest(""), "aarch64-linux")
+            parse_manifest(&manifest(""), "aarch64-linux", Lang::De)
                 .unwrap_err()
                 .contains("kein Programm")
+        );
+        // the same refusal in English on request
+        assert!(
+            parse_manifest(&manifest(""), "aarch64-linux", Lang::En)
+                .unwrap_err()
+                .contains("has no program for")
         );
     }
 
     #[test]
     fn a_manifest_that_does_not_look_right_is_refused() {
-        let bad = |t: String| parse_manifest(&t, "x86_64-linux").is_err();
+        let bad = |t: String| parse_manifest(&t, "x86_64-linux", Lang::De).is_err();
         assert!(bad(
             "stonewave-manifest 2\nversion 0.3.0\ncommit 6e153d51\n".into()
         ));
@@ -1014,7 +1288,12 @@ mod tests {
 
     #[test]
     fn the_command_line() {
-        let a = |v: &[&str]| parse_args(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let a = |v: &[&str]| {
+            parse_args(
+                &v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                Lang::En,
+            )
+        };
         assert!(a(&[]).unwrap().is_some_and(|o| !o.check && !o.json));
         assert!(
             a(&["--check", "--json"])
@@ -1025,5 +1304,41 @@ mod tests {
         assert!(a(&["--json"]).is_err());
         assert!(a(&["--bogus"]).is_err());
         assert!(a(&["now"]).is_err());
+    }
+
+    #[test]
+    fn the_mistakes_and_the_help_are_german_unless_english_is_asked() {
+        let w = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(
+            parse_args(&w(&["--bogus"]), Lang::De)
+                .unwrap_err()
+                .contains("unbekannte Option")
+        );
+        assert!(
+            parse_args(&w(&["--bogus"]), Lang::En)
+                .unwrap_err()
+                .contains("unknown option")
+        );
+        assert!(
+            parse_args(&w(&["now"]), Lang::De)
+                .unwrap_err()
+                .contains("unerwartetes Argument")
+        );
+        assert!(
+            parse_args(&w(&["--json"]), Lang::De)
+                .unwrap_err()
+                .contains("geht nur mit --check")
+        );
+        assert!(
+            parse_args(&w(&["--json"]), Lang::En)
+                .unwrap_err()
+                .contains("only works with --check")
+        );
+        assert!(
+            HELP_DE.starts_with("Aufruf: stonewave update")
+                && HELP_EN.starts_with("Usage: stonewave update")
+        );
+        // both helps name the installers' sentence, which is the one every refusal ends with
+        assert!(HELP_DE.contains(REFUSED_END) && HELP_EN.contains(REFUSED_END));
     }
 }

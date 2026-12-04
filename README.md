@@ -54,7 +54,13 @@ commands on Linux gains `"applicable": true`; nothing else in them changed. The 
 
 **One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
 `--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
-`agent connect` follows it too, and no longer guesses from your locale. JSON does not change with it: the same keys and values in both languages. Still English for now (planned in the next step): the help of `agent`, `update` and `login`, the `setup`/`revoke` screens, `doctor --health`, and parser error messages.
+`agent connect` follows it too, and no longer guesses from your locale. JSON does not change with it: the same keys and values in both languages. The help of `agent` (also `agent station`), `update`, `login`, `logout`, `whoami`, `company` and `fleet`, their screens and messages, and the mistakes of the command line ("unbekannte Option", "Hilfe: `stonewave --help`") follow it as well; the exit codes do not change.
+
+Still English for now:
+- the `setup` and `revoke` screens, `doctor --health` and the health details the daemon reports (named by another step);
+- `agent connect` after the sign-in: the key, the `wave` entry and the wake-service screens;
+- what the station says about its wakes while it runs (`agent station run`), and the sentences that come from the system or from Wave itself, such as an error text of the keychain, of a file or of a program that was started;
+- the sentence every refusal of `update` ends with: it is the installers' own sentence, "Nichts wurde installiert.", and stays so in both languages.
 
 | Check | Fails when |
 |---|---|
@@ -167,13 +173,13 @@ what is checked per system and how to uninstall: [docs/install.md](docs/install.
 ### Update
 
 ```bash
-stonewave update --check          # only look: "aktuell" or "neu: x.y.z" (exit 0 or 1; --json: stonewave.update/1)
+stonewave update --check          # only look: "aktuell" or "neu: x.y.z" ("up to date" / "new: x.y.z" with --lang en; exit 0 or 1; --json: stonewave.update/1)
 stonewave update                  # fetch, check and replace this program
 ```
 
 `stonewave update` reads `latest/manifest.txt` from the same fixed address as the installers and makes the same checks (size and SHA-256, the Authenticode
 signature or the Developer ID, then one run with `--version`); only then it replaces itself, and never with an older version. Every refusal ends with
-"Nichts wurde installiert.". On a server install (root, `/usr/local/bin`) only `--check` works: `install.sh` replaces there. The menu does the
+"Nichts wurde installiert." (the sentence of the installers, also with `--lang en`, so that it stays one sentence everywhere). On a server install (root, `/usr/local/bin`) only `--check` works: `install.sh` replaces there. The menu does the
 same under **Werkzeug**, "Nach Updates suchen", and asks before it replaces anything. Details: [docs/install.md](docs/install.md#update-from-the-program).
 
 ### On a server (as root, pinned checksum)

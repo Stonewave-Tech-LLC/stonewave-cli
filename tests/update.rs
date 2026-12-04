@@ -277,7 +277,22 @@ fn the_command_line_is_checked() {
     let s = Scratch::new("cli");
     let o = run(&s.program(), &s.rel(), &["update", "--json"]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(err(&o).contains("--json only works with --check"));
+    assert!(
+        err(&o).contains("--json geht nur mit --check"),
+        "{}",
+        err(&o)
+    );
+    let o = run(
+        &s.program(),
+        &s.rel(),
+        &["--lang", "en", "update", "--json"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        err(&o).contains("--json only works with --check"),
+        "{}",
+        err(&o)
+    );
     assert_eq!(
         run(&s.program(), &s.rel(), &["update", "--bogus"])
             .status
@@ -291,6 +306,14 @@ fn the_command_line_is_checked() {
         Some(2)
     );
     let h = run(&s.program(), &s.rel(), &["update", "--help"]);
+    assert_eq!(h.status.code(), Some(0));
+    assert!(out(&h).contains("Aufruf: stonewave update"));
+    assert!(out(&h).contains("Nichts wurde installiert."));
+    let h = run(
+        &s.program(),
+        &s.rel(),
+        &["update", "--help", "--lang", "en"],
+    );
     assert_eq!(h.status.code(), Some(0));
     assert!(out(&h).contains("Usage: stonewave update"));
     assert!(out(&h).contains("Nichts wurde installiert."));
@@ -484,5 +507,96 @@ fn the_same_version_from_another_commit_is_an_own_build_and_is_not_replaced() {
         &before,
         &o,
         "Das ist ein eigener Build. Ersetzen nur mit dem Installer",
+    );
+}
+
+#[test]
+fn the_text_is_german_by_default_english_on_request_and_the_json_is_one_form() {
+    let s = Scratch::new("lang");
+    good_release(&s.rel(), b"a new program");
+    let program = s.program();
+    // `--check`: a newer release exists, exit code 1 in both languages
+    let de = run(&program, &s.rel(), &["update", "--check"]);
+    let en = run(&program, &s.rel(), &["--lang", "en", "update", "--check"]);
+    let en_after = run(&program, &s.rel(), &["update", "--check", "--lang=en"]);
+    assert_eq!((de.status.code(), en.status.code()), (Some(1), Some(1)));
+    assert_eq!(out(&en), out(&en_after));
+    assert!(
+        out(&de).contains("neu: 99.0.0") && out(&de).contains("du hast"),
+        "{}",
+        out(&de)
+    );
+    assert!(
+        out(&en).contains("new: 99.0.0") && out(&en).contains("you have"),
+        "{}",
+        out(&en)
+    );
+    assert!(
+        !out(&en).contains("neu:") && !out(&en).contains("du hast"),
+        "{}",
+        out(&en)
+    );
+    // the JSON is the same in both
+    let jde = run(&program, &s.rel(), &["update", "--check", "--json"]);
+    let jen = run(
+        &program,
+        &s.rel(),
+        &["update", "--check", "--json", "--lang", "en"],
+    );
+    assert_eq!(out(&jde), out(&jen));
+    // a release that is broken: the refusal is German by default and English on request, and ends with the installers' sentence in both
+    let bad = Scratch::new("lang-bad");
+    release(
+        &bad.rel(),
+        NEW_VERSION,
+        NEW_COMMIT,
+        b"abc",
+        &sha_hex(b"other"),
+        3,
+    );
+    let program = bad.program();
+    let de = run(&program, &bad.rel(), &["update"]);
+    let en = run(&program, &bad.rel(), &["--lang", "en", "update"]);
+    assert_eq!((de.status.code(), en.status.code()), (Some(3), Some(3)));
+    assert!(
+        err(&de).contains("Die Prüfsumme passt nicht zum Manifest"),
+        "{}",
+        err(&de)
+    );
+    assert!(
+        err(&en).contains("The checksum does not match the manifest"),
+        "{}",
+        err(&en)
+    );
+    for e in [err(&de), err(&en)] {
+        assert!(e.trim_end().ends_with("Nichts wurde installiert."), "{e}");
+    }
+    assert!(out(&en).contains("Latest version") && out(&de).contains("Neueste Version"));
+    // and a broken check: the JSON error is German in both, the text error follows the language
+    let broken = Scratch::new("lang-broken");
+    std::fs::create_dir_all(broken.rel().join("latest")).unwrap();
+    std::fs::write(
+        broken.rel().join("latest").join("manifest.txt"),
+        "stonewave-manifest 9\nversion 99.0.0\ncommit cafe0123\n",
+    )
+    .unwrap();
+    let program = broken.program();
+    let jde = run(&program, &broken.rel(), &["update", "--check", "--json"]);
+    let jen = run(
+        &program,
+        &broken.rel(),
+        &["--lang", "en", "update", "--check", "--json"],
+    );
+    assert_eq!(out(&jde), out(&jen));
+    assert!(out(&jde).contains("Format"), "{}", out(&jde));
+    let en = run(
+        &program,
+        &broken.rel(),
+        &["--lang", "en", "update", "--check"],
+    );
+    assert!(
+        err(&en).contains("format this program does not know"),
+        "{}",
+        err(&en)
     );
 }

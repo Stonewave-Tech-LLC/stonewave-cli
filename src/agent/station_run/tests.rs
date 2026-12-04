@@ -1193,7 +1193,7 @@ fn the_status_text_says_sessions_and_counts_without_any_text() {
         },
     );
     s.save(&p.sessions).unwrap();
-    let t = crate::agent::station_cli::status_text("demo", &p, 1_200);
+    let t = crate::agent::station_cli::status_text("demo", &p, 1_200, crate::lang::Lang::En);
     assert!(
         t.contains("2 in the last hour")
             && t.contains("inbox position: 9")

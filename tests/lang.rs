@@ -77,12 +77,166 @@ fn a_wrong_language_is_a_wrong_command_line() {
 fn the_agent_help_names_the_global_flag_and_the_new_default() {
     let t = out(&run(&["agent", "--help"]));
     assert!(
-        t.contains("--lang <de|en>") && t.contains("default: de"),
+        t.contains("--lang <de|en>") && t.contains("Standard: de"),
         "{t}"
     );
-    assert!(!t.contains("from your locale"), "{t}");
-    // before the word `agent`, too
-    assert_eq!(out(&run(&["--lang", "en", "agent", "--help"])), t);
+    assert!(t.starts_with("Aufruf: stonewave agent"), "{t}");
+    let en = out(&run(&["--lang", "en", "agent", "--help"]));
+    assert!(
+        en.starts_with("Usage: stonewave agent") && en.contains("default: de"),
+        "{en}"
+    );
+    assert!(!en.contains("from your locale"), "{en}");
+    // before or after the word `agent`, with `=`: the same English help
+    assert_eq!(out(&run(&["agent", "--help", "--lang", "en"])), en);
+    assert_eq!(out(&run(&["agent", "--lang=en", "--help"])), en);
+}
+
+/// (arguments, a word the German help must have, a word the English help must have)
+const HELPS: [(&[&str], &str, &str); 7] = [
+    (&["agent", "--help"], "Befehle:", "Commands:"),
+    (&["agent", "connect", "--help"], "Befehle:", "Commands:"),
+    (&["agent", "station", "--help"], "Posteingang", "inbox"),
+    (&["update", "--help"], "Optionen:", "Options:"),
+    (&["login", "--help"], "Schlüsselbund", "keychain"),
+    (&["whoami", "--help"], "Schlüsselbund", "keychain"),
+    (&["fleet", "--help"], "Freigaben", "approvals"),
+];
+
+#[test]
+fn the_help_of_every_command_is_german_by_default_and_english_with_the_flag() {
+    for (args, de_word, en_word) in HELPS {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}");
+        let de = out(&o);
+        assert!(
+            de.contains(de_word) && !de.contains(en_word),
+            "{args:?}\n{de}"
+        );
+        let mut front = vec!["--lang", "en"];
+        front.extend(args);
+        let mut back = args.to_vec();
+        back.extend(["--lang=en"]);
+        for a in [front, back] {
+            let o = run(&a);
+            assert_eq!(o.status.code(), Some(0), "{a:?}");
+            let en = out(&o);
+            assert!(en.contains(en_word) && !en.contains(de_word), "{a:?}\n{en}");
+        }
+    }
+    // `company` and `logout` are the one help of `login`
+    assert_eq!(
+        out(&run(&["company", "--help"])),
+        out(&run(&["login", "--help"]))
+    );
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn the_mistakes_of_the_command_line_are_german_by_default_with_the_same_exit_code() {
+    // (arguments, German words, English words): every one is exit code 2
+    let cases: [(&[&str], &str, &str); 9] = [
+        (
+            &["--bogus"],
+            "unbekannte Option --bogus",
+            "unknown option --bogus",
+        ),
+        (
+            &["deploy"],
+            "unbekannter Befehl deploy",
+            "unknown command deploy",
+        ),
+        (
+            &["status", "extra"],
+            "unerwartetes Argument extra",
+            "unexpected argument extra",
+        ),
+        (&["--json"], "--json geht nur mit", "--json only works with"),
+        (
+            &["server"],
+            "server braucht eins von",
+            "server needs one of",
+        ),
+        (
+            &["agent", "--bogus"],
+            "unbekannte Option --bogus",
+            "unknown option --bogus",
+        ),
+        (
+            &["agent", "run"],
+            "braucht einen Befehl nach `--`",
+            "needs a command after `--`",
+        ),
+        (
+            &["update", "--json"],
+            "--json geht nur mit --check",
+            "--json only works with --check",
+        ),
+        (
+            &["whoami", "--bogus"],
+            "unbekannte Option --bogus",
+            "unknown option --bogus",
+        ),
+    ];
+    for (args, de_words, en_words) in cases {
+        let de = run(args);
+        assert_eq!(de.status.code(), Some(2), "{args:?}");
+        let e = err(&de);
+        assert!(
+            e.contains(de_words) && e.contains("Hilfe: `stonewave"),
+            "{args:?}: {e}"
+        );
+        assert!(
+            !e.contains(en_words) && !e.contains("Try `"),
+            "{args:?}: {e}"
+        );
+        let mut front = vec!["--lang", "en"];
+        front.extend(args);
+        let o = run(&front);
+        assert_eq!(o.status.code(), Some(2), "{front:?}");
+        let e = err(&o);
+        assert!(
+            e.contains(en_words) && e.contains("Try `stonewave"),
+            "{front:?}: {e}"
+        );
+        assert!(
+            !e.contains(de_words) && !e.contains("Hilfe:"),
+            "{front:?}: {e}"
+        );
+    }
+}
+
+#[test]
+fn the_json_of_the_agent_side_commands_does_not_depend_on_the_language() {
+    // no agent connected: one JSON object, the same in both languages (`reason` stays English)
+    let home = std::env::temp_dir().join(format!("swlang-home-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let run_home = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stonewave"))
+            .args(args)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", home.join("roaming"))
+            .env("LOCALAPPDATA", home.join("local"))
+            .env("STONEWAVE_KEYCHAIN", "off")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the binary runs")
+    };
+    let de = run_home(&["agent", "status", "--json"]);
+    let en = run_home(&["agent", "status", "--json", "--lang", "en"]);
+    let en_front = run_home(&["--lang", "en", "agent", "status", "--json"]);
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(de.status.code(), en.status.code());
+    assert_eq!(out(&de), out(&en));
+    assert_eq!(out(&de), out(&en_front));
+    assert!(out(&de).contains("\"connected\":false"), "{}", out(&de));
+    assert!(out(&de).contains("no agent is connected"), "{}", out(&de));
 }
 
 #[test]

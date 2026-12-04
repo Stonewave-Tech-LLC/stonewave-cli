@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::connect::{Account, Curl, Http};
 use crate::flow::{Host, Outcome};
+use crate::lang::Lang;
 use crate::term;
 
 pub mod claude;
@@ -79,6 +80,8 @@ pub struct Ctx<'a> {
     pub host: &'a str,
     pub os: &'a str,
     pub timing: Timing,
+    /// The language of the text for people (German unless `--lang en`). JSON never depends on it.
+    pub lang: Lang,
 }
 
 fn env_url(name: &str) -> Option<String> {
@@ -105,25 +108,35 @@ pub(crate) fn running_as_root() -> bool {
 }
 
 /// `stonewave agent ...`. `lang` is the global `--lang`: German unless `--lang en` was given (the locale is not asked).
-pub fn main(raw: &[String], lang: crate::lang::Lang) -> ExitCode {
+pub fn main(raw: &[String], lang: Lang) -> ExitCode {
     // `stonewave agent station ...` has its own words and options
     if raw.first().map(String::as_str) == Some("station") {
-        return station_cli::main(&raw[1..]);
+        return station_cli::main(&raw[1..], lang);
     }
-    let args = match cli::parse(raw) {
+    let args = match cli::parse(raw, lang) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("stonewave agent: {e}\nTry `stonewave agent --help`.");
+            eprintln!(
+                "stonewave agent: {e}\n{}",
+                lang.pick(
+                    "Hilfe: `stonewave agent --help`.",
+                    "Try `stonewave agent --help`."
+                )
+            );
             return ExitCode::from(2);
         }
     };
     if args.sub == cli::Sub::Help {
-        print!("{}", cli::HELP);
+        print!("{}", cli::help(lang));
         return ExitCode::SUCCESS;
     }
     if running_as_root() {
         eprintln!(
-            "stonewave agent: run this as your normal user, not as root (a key made by root would belong to nobody, and no part of this needs sudo)."
+            "stonewave agent: {}",
+            lang.pick(
+                "Starte das als dein normaler Benutzer, nicht als root (ein Schlüssel von root würde niemandem gehören, und nichts davon braucht sudo).",
+                "run this as your normal user, not as root (a key made by root would belong to nobody, and no part of this needs sudo)."
+            )
         );
         return ExitCode::from(2);
     }
@@ -143,6 +156,7 @@ pub fn main(raw: &[String], lang: crate::lang::Lang) -> ExitCode {
         host: &host.name,
         os: &host.os,
         timing: Timing::default(),
+        lang,
     };
     let wave = args.wave.clone().or_else(|| env_url("STONEWAVE_WAVE_URL"));
 
@@ -185,7 +199,10 @@ pub fn main(raw: &[String], lang: crate::lang::Lang) -> ExitCode {
     }) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("stonewave agent: cannot start: {e}");
+            eprintln!(
+                "stonewave agent: {}: {e}",
+                lang.pick("kann nicht starten", "cannot start")
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -233,7 +250,11 @@ pub fn main(raw: &[String], lang: crate::lang::Lang) -> ExitCode {
         Ok(Outcome::Declined | Outcome::Failed) => ExitCode::from(1),
         Err(term::Error::Interrupted) => {
             eprintln!(
-                "\n  stopped. A key file is only ever written whole, so nothing is half done; `stonewave agent status` shows what exists."
+                "\n  {}",
+                lang.pick(
+                    "gestoppt. Eine Schlüsseldatei wird immer ganz geschrieben, also ist nichts halb fertig; `stonewave agent status` zeigt, was es gibt.",
+                    "stopped. A key file is only ever written whole, so nothing is half done; `stonewave agent status` shows what exists."
+                )
             );
             ExitCode::from(130)
         }
@@ -247,7 +268,8 @@ pub fn main(raw: &[String], lang: crate::lang::Lang) -> ExitCode {
 
 /// `agent run -- <command>`: the key goes into the environment of that one process.
 fn run(ctx: &Ctx<'_>, args: &cli::Args) -> ExitCode {
-    let plan = match manage::plan_run(ctx.dirs, ctx.exec, args.agent.as_deref(), &args.cmd) {
+    let lang = ctx.lang;
+    let plan = match manage::plan_run(ctx.dirs, ctx.exec, args.agent.as_deref(), &args.cmd, lang) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("stonewave agent: {}", key::scrub(&e));
@@ -255,7 +277,11 @@ fn run(ctx: &Ctx<'_>, args: &cli::Args) -> ExitCode {
         }
     };
     if let Some(w) = &plan.warning {
-        eprintln!("stonewave agent: warning: {}", key::scrub(w));
+        eprintln!(
+            "stonewave agent: {}: {}",
+            lang.pick("Warnung", "warning"),
+            key::scrub(w)
+        );
     }
     let mut cmd = std::process::Command::new(&plan.program);
     cmd.args(&plan.args).env(engine::KEY_VAR, plan.key.expose());
@@ -265,9 +291,8 @@ fn run(ctx: &Ctx<'_>, args: &cli::Args) -> ExitCode {
         // only returns when the program could not be started
         let e = cmd.exec();
         eprintln!(
-            "stonewave agent: cannot start {}: {}",
-            plan.program.display(),
-            key::scrub(&e.to_string())
+            "stonewave agent: {}",
+            cannot_start(lang, &plan.program, &e.to_string())
         );
         ExitCode::from(127)
     }
@@ -277,12 +302,20 @@ fn run(ctx: &Ctx<'_>, args: &cli::Args) -> ExitCode {
             Ok(s) => ExitCode::from(u8::try_from(s.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1)),
             Err(e) => {
                 eprintln!(
-                    "stonewave agent: cannot start {}: {}",
-                    plan.program.display(),
-                    key::scrub(&e.to_string())
+                    "stonewave agent: {}",
+                    cannot_start(lang, &plan.program, &e.to_string())
                 );
                 ExitCode::from(127)
             }
         }
+    }
+}
+
+/// "cannot start <program>: <why>" in the language of the text for people.
+fn cannot_start(lang: Lang, program: &std::path::Path, why: &str) -> String {
+    let why = key::scrub(why);
+    match lang {
+        Lang::De => format!("kann {} nicht starten: {why}", program.display()),
+        Lang::En => format!("cannot start {}: {why}", program.display()),
     }
 }
