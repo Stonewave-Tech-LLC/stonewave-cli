@@ -14,8 +14,22 @@ fn run(args: &[&str]) -> std::process::Output {
         .expect("the binary runs")
 }
 
+/// Not on Linux the command is not for this machine: one calm line, exit code 4, no check runs (the whole matrix is in `not_a_server.rs`).
+/// Returns true then, and the test has nothing more to look at.
+fn not_here(args: &[&str]) -> bool {
+    if cfg!(target_os = "linux") {
+        return false;
+    }
+    let o = run(args);
+    assert_eq!(o.status.code(), Some(4), "{args:?}");
+    true
+}
+
 #[test]
 fn one_json_object_in_the_fixed_schema() {
+    if not_here(&["doctor", "--health", "--json"]) {
+        return;
+    }
     let out = run(&["doctor", "--health", "--json"]);
     // 0: nothing high or critical; 1: something is. Never anything else (2 would be a refused call).
     let code = out.status.code();
@@ -79,6 +93,9 @@ fn one_json_object_in_the_fixed_schema() {
 
 #[test]
 fn the_plain_screen_has_no_escape_codes_and_names_what_it_could_not_check() {
+    if not_here(&["doctor", "--health"]) {
+        return;
+    }
     let out = run(&["doctor", "--health"]);
     let text = String::from_utf8(out.stdout).expect("utf-8");
     assert!(text.starts_with("stonewave doctor --health"), "{text}");

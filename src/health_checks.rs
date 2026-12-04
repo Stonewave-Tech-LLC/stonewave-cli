@@ -1339,6 +1339,7 @@ pub fn to_json(host: &str, root: bool, now: u64, areas: &[Area]) -> Value {
         .count();
     json!({
         "schema": SCHEMA,
+        "applicable": true,
         "stonewave": crate::VERSION,
         "host": clean(host),
         "ts": now,
@@ -1569,6 +1570,7 @@ mod tests {
         let (root, areas) = collect(&healthy(), NOW);
         let v = to_json("srv-1", root, NOW, &areas);
         assert_eq!(v["schema"], "stonewave.health/1");
+        assert_eq!(v["applicable"], true);
         assert_eq!(v["host"], "srv-1");
         assert_eq!(v["ts"], NOW);
         assert_eq!(v["root"], false);

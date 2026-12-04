@@ -594,7 +594,7 @@ pub fn to_json(host: &str, checks: &[Check]) -> String {
         })
         .collect();
     format!(
-        r#"{{"host":"{}","passed":{},"checks":[{}]}}"#,
+        r#"{{"host":"{}","passed":{},"checks":[{}],"applicable":true}}"#,
         json_escape(host),
         passed(checks),
         items.join(",")
@@ -944,6 +944,7 @@ mod tests {
             "{j}"
         );
         assert_eq!(j.matches(r#""id":"#).count(), CHECKS.len());
+        assert!(j.ends_with(r#""applicable":true}"#), "{j}");
     }
 
     #[test]

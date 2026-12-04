@@ -660,6 +660,7 @@ pub fn to_json(
 ) -> Value {
     json!({
         "schema": SCHEMA,
+        "applicable": true,
         "stonewave": crate::VERSION,
         "host": crate::health_checks::clean(host),
         "ts": now,

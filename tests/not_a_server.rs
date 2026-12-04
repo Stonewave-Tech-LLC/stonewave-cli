@@ -1,0 +1,177 @@
+//! A Windows PC or a Mac is not a Linux server: `doctor`, `status` and every `server …` command say so in one calm line (exit code 4) and check
+//! nothing. The real binary is run; what it should say depends on the system the test runs on, so every runner checks its own case (the three
+//! cases themselves are covered by the unit tests of `platform.rs`, whatever the runner is).
+
+use std::process::{Command, Output};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+        .args(args)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the binary runs")
+}
+
+/// The sentence this system must get, or `None` on Linux.
+fn sentence() -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        None
+    } else if cfg!(windows) {
+        Some(
+            "Das ist ein Windows-PC. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`).",
+        )
+    } else if cfg!(target_os = "macos") {
+        Some(
+            "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`).",
+        )
+    } else {
+        Some(
+            "Das ist kein Linux-Server. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`).",
+        )
+    }
+}
+
+fn os_name() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+const COMMANDS: [&[&str]; 13] = [
+    &["doctor"],
+    &["status"],
+    &["doctor", "--health"],
+    &["setup", "--dry-run"],
+    &["revoke", "--dry-run"],
+    &["server", "check"],
+    &["server", "health"],
+    &["server", "status"],
+    &["server", "setup", "--dry-run"],
+    &["server", "revoke", "--dry-run"],
+    &["server", "updates"],
+    &["server", "logs"],
+    &["server", "logs", "nginx", "--since", "2h", "--errors"],
+];
+
+#[test]
+fn every_server_command_says_not_here_with_exit_4() {
+    let Some(want) = sentence() else { return };
+    for args in COMMANDS {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(4), "{args:?}");
+        assert_eq!(
+            String::from_utf8(o.stdout).unwrap(),
+            format!("{want}\n"),
+            "{args:?}"
+        );
+        assert!(o.stderr.is_empty(), "{args:?}: nothing on stderr");
+    }
+}
+
+#[test]
+fn the_line_is_calm_no_red_no_list_no_sudo() {
+    let Some(_) = sentence() else { return };
+    for args in [&["doctor"][..], &["server", "check"], &["status"]] {
+        let o = run(args);
+        let t = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(t.lines().count(), 1, "{t}");
+        for bad in ["sudo", "os-release", "\u{1b}", "✗", "nicht"] {
+            assert!(!t.contains(bad), "{bad}: {t}");
+        }
+    }
+}
+
+#[test]
+fn json_says_not_applicable_and_keeps_the_usual_schema() {
+    let Some(want) = sentence() else { return };
+    for (args, schema) in [
+        (&["doctor", "--json"][..], None),
+        (&["status", "--json"][..], None),
+        (&["server", "status", "--json"][..], None),
+        (&["server", "check", "--json"][..], None),
+        (
+            &["doctor", "--health", "--json"][..],
+            Some("stonewave.health/1"),
+        ),
+        (
+            &["server", "health", "--json"][..],
+            Some("stonewave.health/1"),
+        ),
+        (
+            &["server", "updates", "--json"][..],
+            Some("stonewave.updates/1"),
+        ),
+        (&["server", "logs", "--json"][..], Some("stonewave.logs/1")),
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(4), "{args:?}");
+        let out = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(out.lines().count(), 1, "{args:?}: {out}");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(v["applicable"], false, "{args:?}");
+        assert_eq!(v["reason"], "not_linux");
+        assert_eq!(v["os"], os_name());
+        assert_eq!(v["message"], want);
+        match schema {
+            Some(s) => assert_eq!(v["schema"], s, "{args:?}"),
+            None => assert!(v.get("schema").is_none(), "{args:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_wrong_command_line_is_still_exit_2_not_exit_4() {
+    for args in [
+        &["server", "logs", "--since", "8d"][..],
+        &["server", "updates", "--errors"],
+        &["server", "bogus"],
+        &["status", "--health"],
+        &["setup", "--json"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn the_demos_and_the_agent_area_are_for_every_machine() {
+    // `status --demo` plays made-up screens; `agents --plain` is the area this program is for on a PC
+    assert_eq!(
+        run(&["status", "--demo", "--no-anim", "--seed", "1"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run(&["agents", "--plain"]).status.code(), Some(0));
+}
+
+#[test]
+fn on_linux_the_json_is_applicable() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    for args in [
+        &["status", "--json"][..],
+        &["doctor", "--json"],
+        &["doctor", "--health", "--json"],
+        &["server", "updates", "--json"],
+        &["server", "logs", "--json"],
+    ] {
+        let o = run(args);
+        let v: serde_json::Value =
+            serde_json::from_str(String::from_utf8(o.stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["applicable"], true, "{args:?}");
+        assert_ne!(o.status.code(), Some(4), "{args:?}");
+    }
+}
+
+#[test]
+fn the_help_and_the_exit_code_four_are_documented() {
+    let t = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    assert!(t.contains("4 not for this machine"), "{t}");
+    assert!(t.contains("not_linux"), "{t}");
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    assert!(readme.contains("exit code 4"), "README names exit code 4");
+}

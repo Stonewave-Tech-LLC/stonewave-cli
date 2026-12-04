@@ -4,6 +4,15 @@ use std::process::Command;
 
 #[test]
 fn one_json_object_no_colour_exit_zero() {
+    // not on Linux there is no line to report: "not here" (exit 4), see `not_a_server.rs`
+    if !cfg!(target_os = "linux") {
+        let out = Command::new(env!("CARGO_BIN_EXE_stonewave"))
+            .args(["status", "--json"])
+            .output()
+            .expect("the binary runs");
+        assert_eq!(out.status.code(), Some(4));
+        return;
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_stonewave"))
         .args(["status", "--json"])
         .env_remove("NO_COLOR")
