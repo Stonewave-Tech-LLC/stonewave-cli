@@ -385,8 +385,8 @@ server. If the audit line cannot be written, no log lines are given. **The agent
 to the optional own-logs step of `setup`**, `stonewaved.log` and `stonewave-sshd.log`. The journal part says so in one line (`journal_note`). Everything is
 blacked out first and cut afterwards (at most the last 128 KiB of a file, then the newest 200 lines).
 
-The own-logs step is a question with *no* as the answer (`sudo stonewave setup --dry-run` shows it; `--yes` alone does not say yes, `--own-logs` does). With
-yes, the daemon (`StandardOutput=append:`) and the agent sshd (`-E`) write to those two files **instead of the journal** (systemd drop-ins named
+The own-logs step is a question with *no* as the answer (`sudo stonewave setup --dry-run` shows it; `--yes` alone does not ask and does not say yes, `--own-logs` does). With
+yes, the daemon (`StandardOutput=append:`) and the agent sshd (`-E`) write to those two files **instead of the journal**, and `stonewave server logs` then shows those files (with `sudo`; without it one sentence says only root can read them) (systemd drop-ins named
 `stonewave-logs.conf`); the files belong to root and are readable by root and the agent user's group only; `/etc/logrotate.d/stonewave-logs` rotates them daily
 (`maxsize 5M`, `rotate 7`, `copytruncate`, copies in `/var/log/stonewave/old`, root only). `sudo stonewave revoke` removes the drop-ins and the rotation and makes the
 files root-only (they stay). The role `sw.logs` counts only if the certificate carries it and the server's own list `/etc/stonewave/ssh/principals/stonewave-agent`

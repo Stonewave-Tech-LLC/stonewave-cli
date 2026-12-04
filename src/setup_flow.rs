@@ -22,7 +22,7 @@ pub struct SetupArgs {
 
 /// What the optional own-logs step means, in plain words (shown with its plan).
 const OWN_LOGS_TEXT: [&str; 3] = [
-    "The daemon and the agent sshd then write to files in /var/log/stonewave/ (and no longer to the journal).",
+    "The daemon and the agent sshd then write to these files instead of the journal; `stonewave server logs` shows the files (with sudo).",
     "Only root and the agent user's group can read those files; the journal and other services stay closed to the agent.",
     "`sudo stonewave revoke` takes the read right back; the files stay.",
 ];
@@ -197,6 +197,15 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
         for text in OWN_LOGS_TEXT {
             term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, text)));
         }
+        if args.yes && !args.own_logs && !args.dry_run {
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    "Eigene Log-Dateien: aus (mit --own-logs einschalten)"
+                )
+            ));
+        }
         term.blank();
     }
     if args.dry_run {
@@ -229,10 +238,14 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
         }
         term.blank();
     }
-    // Only an answer of yes (or --own-logs) turns it on; Enter, n, no terminal and --yes alone leave it off.
-    let want_own_logs = own_logs_on
-        || args.own_logs
-        || (own_logs_plan.is_some() && ask_default_no(term, "Let the agent read these logs?")?);
+    // Only an answer of yes (or --own-logs) turns it on; Enter, n, no terminal and --yes alone leave it off. With --yes nothing is asked.
+    let want_own_logs = decide_own_logs(
+        own_logs_on,
+        args.own_logs,
+        args.yes,
+        own_logs_plan.is_some(),
+        || ask_default_no(term, "Let the agent read these logs?"),
+    )?;
 
     match setup::run_steps(&sys, false, &cfg, &checks, |_| {}) {
         Ok(mut done) => {
@@ -389,5 +402,41 @@ pub fn revoke(
             term.flush()?;
             Ok(FlowOutcome::Failed)
         }
+    }
+}
+
+/// Whether the optional own-logs step is switched on: already in place, `--own-logs`, or a yes to the question. With `--yes` (and no
+/// `--own-logs`) nothing is asked and the answer is no.
+fn decide_own_logs(
+    in_place: bool,
+    flag: bool,
+    yes: bool,
+    offered: bool,
+    ask: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if in_place || flag {
+        return Ok(true);
+    }
+    if !offered || yes {
+        return Ok(false);
+    }
+    ask()
+}
+
+#[cfg(test)]
+mod own_logs_tests {
+    use super::*;
+
+    #[test]
+    fn yes_alone_never_asks_and_never_turns_the_step_on() {
+        let never = || -> Result<bool> { panic!("asked") };
+        assert!(!decide_own_logs(false, false, true, true, never).unwrap());
+        assert!(decide_own_logs(false, true, true, true, never).unwrap());
+        assert!(decide_own_logs(true, false, true, false, never).unwrap());
+        // without --yes it asks, and the answer decides
+        assert!(decide_own_logs(false, false, false, true, || Ok(true)).unwrap());
+        assert!(!decide_own_logs(false, false, false, true, || Ok(false)).unwrap());
+        // nothing offered, nothing asked
+        assert!(!decide_own_logs(false, false, false, false, never).unwrap());
     }
 }

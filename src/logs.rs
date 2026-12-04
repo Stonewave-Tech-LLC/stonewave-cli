@@ -546,26 +546,70 @@ pub fn local(p: &dyn Probe, scope: &Scope, since: Since, errors: bool) -> Vec<Pa
     vec![read_journal(p, &id, scope, since, errors, false)]
 }
 
-/// Only the files of [`OWN_FILES`], whatever else lies in the folder.
-struct Fixed<'a>(&'a dyn LogFiles);
+/// What a person gets for a log file they may not read.
+const ROOT_ONLY: &str = "Diese Log-Datei kann nur root lesen. Starte den Befehl mit sudo.";
 
-impl LogFiles for Fixed<'_> {
+/// [`local`], and, when the optional own-logs step is in place (`own_files`), the file the unit writes to instead of the journal
+/// (`stonewaved.log`, `stonewave-sshd.log`; for the whole system both). Unredacted, as the journal is. Whoever may not read a file
+/// gets one sentence for it.
+pub fn local_with_files(
+    p: &dyn Probe,
+    files: &dyn LogFiles,
+    own_files: bool,
+    scope: &Scope,
+    since: Since,
+    errors: bool,
+    now: u64,
+) -> Vec<Part> {
+    let mut parts = local(p, scope, since, errors);
+    if !own_files {
+        return parts;
+    }
+    let names: Vec<&str> = match scope {
+        Scope::System => vec!["stonewaved.log", "stonewave-sshd.log"],
+        Scope::Unit(u) => match u.trim_end_matches(".service") {
+            "stonewaved" => vec!["stonewaved.log"],
+            "stonewave-sshd" => vec!["stonewave-sshd.log"],
+            _ => Vec::new(),
+        },
+    };
+    if names.is_empty() {
+        return parts;
+    }
+    for mut part in read_files(&Only(files, &names), OWN_LOG_DIR, since, errors, now, false) {
+        if !part.readable
+            && part
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("nicht lesen"))
+        {
+            part.reason = Some(ROOT_ONLY.to_owned());
+        }
+        parts.push(part);
+    }
+    parts
+}
+
+/// Only the named files of the folder, whatever else lies there.
+struct Only<'a>(&'a dyn LogFiles, &'a [&'a str]);
+
+impl LogFiles for Only<'_> {
     fn names(&self) -> Result<Vec<String>, String> {
         self.0.names().map(|n| {
             n.into_iter()
-                .filter(|f| OWN_FILES.contains(&f.as_str()))
+                .filter(|f| self.1.contains(&f.as_str()))
                 .collect()
         })
     }
     fn tail(&self, name: &str) -> Result<String, String> {
-        if OWN_FILES.contains(&name) {
+        if self.1.contains(&name) {
             self.0.tail(name)
         } else {
             Err("Der Dateiname ist nicht erlaubt.".into())
         }
     }
     fn modified(&self, name: &str) -> Option<u64> {
-        OWN_FILES
+        self.1
             .contains(&name)
             .then(|| self.0.modified(name))
             .flatten()
@@ -594,7 +638,7 @@ pub fn own_service(
         })
         .collect();
     parts.extend(read_files(
-        &Fixed(files),
+        &Only(files, &OWN_FILES),
         OWN_LOG_DIR,
         since,
         errors,
@@ -1223,5 +1267,97 @@ mod tests {
         );
         let d = parts.iter().find(|p| p.id == "stonewaved.log").unwrap();
         assert_eq!(d.lines.len(), 2, "{:?}", d.lines);
+    }
+
+    /// A folder where one file may not be read (a person who is not root).
+    struct Denied(Files);
+
+    impl LogFiles for Denied {
+        fn names(&self) -> Result<Vec<String>, String> {
+            self.0.names()
+        }
+        fn tail(&self, name: &str) -> Result<String, String> {
+            if name == "stonewave-sshd.log" {
+                Err("Dieser Benutzer darf die Datei nicht lesen.".into())
+            } else {
+                self.0.tail(name)
+            }
+        }
+    }
+
+    #[test]
+    fn server_logs_shows_the_own_files_when_the_step_is_on_and_one_sentence_when_it_may_not() {
+        let line = format!(
+            "{} stonewaved: hello password=hunter2xyz",
+            crate::agent::timefmt::format_iso(NOW as i64 - 30)
+        );
+        let files = Files(vec![
+            ("stonewaved.log", line.clone()),
+            ("stonewave-sshd.log", "x".into()),
+            ("audit.jsonl", "NOT FOR THIS".into()),
+        ]);
+        let fake = Fake::default().answer("--unit=stonewaved", ok("journal line\n"));
+        let since = Since::parse("1h").unwrap();
+        let ids = |parts: &[Part]| parts.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        // step off: the journal only
+        let off = local_with_files(
+            &fake,
+            &files,
+            false,
+            &Scope::Unit("stonewaved".into()),
+            since,
+            false,
+            NOW,
+        );
+        assert_eq!(ids(&off), ["stonewaved"]);
+        // step on: the journal and the file of that unit, as written (nothing blacked out), and no other file
+        let on = local_with_files(
+            &fake,
+            &files,
+            true,
+            &Scope::Unit("stonewaved".into()),
+            since,
+            false,
+            NOW,
+        );
+        assert_eq!(ids(&on), ["stonewaved", "stonewaved.log"]);
+        assert_eq!(on[1].lines, [line]);
+        assert_eq!(on[1].redacted, 0);
+        // another unit gets nothing from the files; the system gets both, never the audit log
+        let other = local_with_files(
+            &fake,
+            &files,
+            true,
+            &Scope::Unit("nginx".into()),
+            since,
+            false,
+            NOW,
+        );
+        assert_eq!(ids(&other), ["nginx"]);
+        let all = local_with_files(&fake, &files, true, &Scope::System, since, false, NOW);
+        assert_eq!(
+            ids(&all),
+            ["journal", "stonewaved.log", "stonewave-sshd.log"]
+        );
+        // not root: one sentence for the file, the rest stays
+        let denied = Denied(Files(vec![
+            ("stonewaved.log", "a".into()),
+            ("stonewave-sshd.log", "b".into()),
+        ]));
+        let d = local_with_files(
+            &fake,
+            &denied,
+            true,
+            &Scope::Unit("stonewave-sshd".into()),
+            since,
+            false,
+            NOW,
+        );
+        let f = d.iter().find(|p| p.id == "stonewave-sshd.log").unwrap();
+        assert!(!f.readable);
+        assert_eq!(
+            f.reason.as_deref(),
+            Some("Diese Log-Datei kann nur root lesen. Starte den Befehl mit sudo.")
+        );
     }
 }

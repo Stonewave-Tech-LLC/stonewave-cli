@@ -357,7 +357,20 @@ Try `stonewave --help`."
             return ExitCode::from(2);
         }
     };
-    let parts = logs::local(&doctor::SYSTEM, &scope, since, args.errors);
+    let own_files = [setup::DAEMON_DROPIN, setup::SSHD_DROPIN]
+        .iter()
+        .any(|f| std::path::Path::new(f).exists());
+    let parts = logs::local_with_files(
+        &doctor::SYSTEM,
+        &logs::RealFiles {
+            dir: logs::OWN_LOG_DIR,
+        },
+        own_files,
+        &scope,
+        since,
+        args.errors,
+        daemon::now_secs(),
+    );
     let name = match &scope {
         logs::Scope::System => "Journal".to_owned(),
         logs::Scope::Unit(u) => u.clone(),
