@@ -54,7 +54,7 @@ commands on Linux gains `"applicable": true`; nothing else in them changed. The 
 
 **One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
 `--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
-`agent connect` follows it too, and no longer guesses from your locale. JSON does not change with it: the same keys and values in both languages.
+`agent connect` follows it too, and no longer guesses from your locale. JSON does not change with it: the same keys and values in both languages. Still English for now (planned in the next step): the help of `agent`, `update` and `login`, the `setup`/`revoke` screens, `doctor --health`, and parser error messages.
 
 | Check | Fails when |
 |---|---|

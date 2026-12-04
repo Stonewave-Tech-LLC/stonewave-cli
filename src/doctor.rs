@@ -503,7 +503,7 @@ fn outbound(p: &dyn Probe) -> Finding {
                         r.as_millis()
                     ),
                     format!(
-                        "Konto {} ms · Relay {} ms (Port {port})",
+                        "Stonewave-Konto {} ms · Relay {} ms (Port {port})",
                         d.as_millis(),
                         r.as_millis()
                     ),
@@ -629,8 +629,8 @@ pub const CHECKS: [(&str, &str, &str, CheckFn); 10] = [
     ("systemd", "systemd", "systemd", systemd),
     ("openssh", "OpenSSH", "OpenSSH", openssh),
     ("clock", "Clock", "Uhr", clock),
-    ("outbound", "Outbound", "Internet", outbound),
-    ("disk", "Disk", "Speicher", disk),
+    ("outbound", "Outbound", "Verbindung zu Stonewave", outbound),
+    ("disk", "Disk", "Festplatte", disk),
     ("firewall", "Firewall", "Firewall", firewall),
     ("existing", "Stonewave", "Stonewave", existing),
 ];

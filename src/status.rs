@@ -201,7 +201,9 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
             let mut parts = Vec::new();
             if let (Some(f), Some(t)) = (n("disk_free_mb"), n("disk_total_mb")) {
                 parts.push(match lang {
-                    Lang::De => format!("Platte {:.0} von {:.0} GB frei", f / 1024.0, t / 1024.0),
+                    Lang::De => {
+                        format!("Festplatte {:.0} von {:.0} GB frei", f / 1024.0, t / 1024.0)
+                    }
                     Lang::En => format!("disk {:.0} of {:.0} GB free", f / 1024.0, t / 1024.0),
                 });
             }

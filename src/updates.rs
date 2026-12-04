@@ -626,6 +626,43 @@ mod tests {
         assert_eq!(reason_de("something new"), None);
     }
 
+    /// Every gap reason of the two checks this report is made of has a German sentence. The first half runs each way a gap can arise; the
+    /// second counts the `gap(` calls in the source of `updates` and `reboot`, so a new reason fails this test until it is mapped here.
+    #[test]
+    fn every_gap_reason_of_updates_and_reboot_is_mapped() {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in text_servers() {
+            let (_, areas) = collect(&f, NOW);
+            for a in areas.iter().filter(|a| AREA_IDS.contains(&a.id)) {
+                for g in &a.gaps {
+                    assert!(
+                        reason_de(&g.reason).is_some(),
+                        "no German for: {}",
+                        g.reason
+                    );
+                    seen.insert(g.reason.clone());
+                }
+            }
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let src = include_str!("health_checks.rs");
+        let body = |from: &str| {
+            let rest = &src[src.find(from).expect(from)..];
+            let end = rest[3..]
+                .find(
+                    "
+fn ",
+                )
+                .map_or(rest.len(), |e| e + 3);
+            rest[..end].matches("a.gap(").count()
+        };
+        assert_eq!(
+            body("fn reboot(") + body("fn updates("),
+            4,
+            "health_checks gained or lost a gap in updates/reboot: map it in `reason_de` and update this count"
+        );
+    }
+
     #[test]
     fn the_json_does_not_know_the_language() {
         // `to_json` has no language argument; the German `why_de` stays in it

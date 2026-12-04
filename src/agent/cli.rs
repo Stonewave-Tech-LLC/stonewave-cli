@@ -23,7 +23,7 @@ Options:
   --name <name>         connect: suggest a name for the agent on the confirmation page
   --no-station          connect: do not offer the wake service
   --no-browser          connect: do not open the browser, only show the link and the code
-  --lang <de|en>        the language of all text, for every command, before or after it (default: de, German; the locale is not asked)
+  --lang <de|en>        the language of all text, for every command, before or after it (default: de = German; the locale is not used)
   --yes                 connect: set up the wake service without asking; disconnect: do not ask
   --keep-remote         disconnect: only clean up here; the key keeps working in Wave until someone revokes it
   --json                status: machine-readable output

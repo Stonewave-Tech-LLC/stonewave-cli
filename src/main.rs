@@ -106,7 +106,7 @@ Aufruf: stonewave [Befehl] [Optionen]
 
 Befehle:
   doctor         Prüft, ob sich dieser Server verbinden lässt (echt, nur lesen)
-                 doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Platte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
+                 doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Festplatte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
   agents         Die Coding-Agenten auf diesem Computer (das Menü öffnet sich auf dieser Seite); `stonewave` allein im Terminal öffnet die Startseite mit allen Bereichen
   server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
                  server updates: Welche Updates warten und ob ein Neustart nötig ist (nur lesen; installiert nichts, zeigt den Befehl, den ein Administrator tippen würde)
