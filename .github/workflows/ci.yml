@@ -424,8 +424,7 @@ jobs:
             if [ $i -ne 2 ]; then sudo systemd-run --quiet --machine=stonewave-agent@.host --user --collect sleep 600 || echo "systemd-run exit status: $?"; fi
             if [ $i -ne 1 ]; then sudo loginctl enable-linger stonewave-agent; fi
             sleep 1
-            echo "before revoke: user manager $(systemctl is-active user@$(id -u stonewave-agent).service || true), linger files: $(ls /var/lib/systemd/linger | tr '
-' ' ')"
+            echo "before revoke: user manager $(systemctl is-active user@$(id -u stonewave-agent).service || true), linger files: $(ls /var/lib/systemd/linger | tr '\n' ' ')"
             ps -o pid,ppid,stat,cmd -u stonewave-agent || true
             loginctl list-sessions --no-legend || true
             rc=0; sudo stonewave revoke --yes > revoke-$i.txt 2>&1 || rc=$?
