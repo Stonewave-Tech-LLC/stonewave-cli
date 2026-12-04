@@ -48,9 +48,10 @@ This tool will give software agents scoped access to servers, so we take reports
   no process, no login session, no running user manager. Every command is run without a shell (arguments, not a command line),
   and each step is one line in the audit log (`revoke: …`; a failed command is logged as `FAILED`, the last line says
   `agent sessions ended, nothing left` or `left after all steps: …`). **If anything survives** (a process, a session, the user
-  manager), `revoke` does not say "revoked": the step "Agent sessions" says what is left (`still left of stonewave-agent: …;
+  manager), or cannot be looked at (`pgrep`, `loginctl` or `systemctl` fails, or the user id is not found; that never counts
+  as "nothing there"), `revoke` does not say "revoked": the step "Agent sessions" says what is left (`still left of stonewave-agent: …;
   end them by hand`), the exit status is not 0, and the rest of the kill switch (trust list, locked user) has still run.
-  CI checks this on a real Linux runner after a real agent login, three times in a row, and fails when anything is left.
+  CI checks this on a real Linux runner after a real agent login, four times in a row, and fails when anything is left.
 - `agent connect` signs in with a device code (`purpose: "agent"`), then asks Wave once for the agent's key
   (`POST /v1/agent-connect/mint`, with the sign-in token as Bearer). The key comes back in that answer only. It is written to
   `<config>/wave/<agent>.key` (on Windows `%LOCALAPPDATA%\wave`, never the roaming `%APPDATA%`, so nothing secret roams to other machines; folder 0700, file 0600, atomically through a temporary file created exclusively and without

@@ -1280,33 +1280,73 @@ fn soft_step(
     let _ = audit(sys, false, &line);
 }
 
-fn agent_pids(sys: &dyn Sys) -> Vec<String> {
-    let r = sys.run("pgrep", &["-u", AGENT_USER]);
-    if !r.ok {
-        return Vec::new();
+/// Why a look at the machine failed, in one line.
+fn could_not(cmd: &str, r: &Run) -> String {
+    let line = first_line(&r.out);
+    if line.trim().is_empty() {
+        format!("{cmd} failed")
+    } else {
+        line
     }
-    r.out.split_whitespace().map(str::to_owned).collect()
 }
 
-fn agent_has_session(sys: &dyn Sys) -> bool {
+/// The agent's processes. pgrep answers "none" with a failure and no output at all; any other failure (an error, no pgrep,
+/// a timeout) leaves a message and is `Err`: not being able to look never counts as "no processes".
+fn agent_pids(sys: &dyn Sys) -> Result<Vec<String>, String> {
+    let r = sys.run("pgrep", &["-u", AGENT_USER]);
+    if r.ok {
+        Ok(r.out.split_whitespace().map(str::to_owned).collect())
+    } else if r.out.trim().is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(could_not("pgrep", &r))
+    }
+}
+
+/// Whether the agent has a login session. `Err` when loginctl could not tell: that never counts as "no session".
+fn agent_has_session(sys: &dyn Sys) -> Result<bool, String> {
     let r = sys.run("loginctl", &["list-sessions", "--no-legend"]);
-    r.ok && r.out.contains(AGENT_USER)
+    if r.ok {
+        Ok(r.out.contains(AGENT_USER))
+    } else {
+        Err(could_not("loginctl", &r))
+    }
 }
 
-/// What of the agent user is still there: processes, a login session, its systemd user manager.
+/// Whether the agent's user manager runs. `systemctl is-active --quiet` says "not running" with a failure and no output;
+/// a failure with a message (no systemd bus, a timeout) is `Err`.
+fn user_manager_state(sys: &dyn Sys, unit: &str) -> Result<bool, String> {
+    let r = sys.run("systemctl", &["is-active", "--quiet", unit]);
+    if r.ok {
+        Ok(true)
+    } else if r.out.trim().is_empty() {
+        Ok(false)
+    } else {
+        Err(could_not("systemctl", &r))
+    }
+}
+
+/// What of the agent user is still there: processes, a login session, its systemd user manager. Whatever could not be
+/// looked at is named too, so `revoke` never says "nothing left" without having seen it.
 fn agent_leftovers(sys: &dyn Sys, manager: Option<&str>) -> Vec<String> {
     let mut left = Vec::new();
-    let pids = agent_pids(sys);
-    if !pids.is_empty() {
-        left.push(format!("processes still running (pid {})", pids.join(", ")));
+    match agent_pids(sys) {
+        Ok(pids) if pids.is_empty() => {}
+        Ok(pids) => left.push(format!("processes still running (pid {})", pids.join(", "))),
+        Err(e) => left.push(format!("could not check for processes ({e})")),
     }
-    if agent_has_session(sys) {
-        left.push("a login session is still open".to_owned());
+    match agent_has_session(sys) {
+        Ok(false) => {}
+        Ok(true) => left.push("a login session is still open".to_owned()),
+        Err(e) => left.push(format!("could not check for login sessions ({e})")),
     }
-    if let Some(unit) = manager
-        && is_active(sys, unit)
-    {
-        left.push(format!("the user manager {unit} is still running"));
+    match manager.map(|unit| (unit, user_manager_state(sys, unit))) {
+        Some((_, Ok(false))) => {}
+        Some((unit, Ok(true))) => left.push(format!("the user manager {unit} is still running")),
+        Some((unit, Err(e))) => left.push(format!("could not check the user manager {unit} ({e})")),
+        None => left.push(format!(
+            "could not find the user id of {AGENT_USER}, so its user manager was not checked"
+        )),
     }
     left
 }
@@ -1324,11 +1364,14 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
         };
     }
     let manager = passwd_field(sys, AGENT_USER, 2).map(|uid| format!("user@{uid}.service"));
-    let manager_running = manager.as_deref().is_some_and(|u| is_active(sys, u));
+    // Whatever cannot be looked at counts as "there": the steps run, and the last look names it.
+    let manager_running = manager
+        .as_deref()
+        .is_none_or(|u| user_manager_state(sys, u).unwrap_or(true));
     let linger_file = format!("/var/lib/systemd/linger/{AGENT_USER}");
     let lingering = sys.exists(&linger_file);
-    let has_session = agent_has_session(sys);
-    let had_procs = !agent_pids(sys).is_empty();
+    let has_session = agent_has_session(sys).unwrap_or(true);
+    let had_procs = agent_pids(sys).map_or(true, |p| !p.is_empty());
     if !(manager_running || lingering || has_session || had_procs) {
         return StepReport {
             name,
@@ -1356,7 +1399,7 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
             &["stop", unit],
         );
     }
-    if has_session || (!dry && agent_has_session(sys)) {
+    if has_session || (!dry && agent_has_session(sys).unwrap_or(true)) {
         soft_step(
             sys,
             &mut ctx,
@@ -1372,7 +1415,7 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
         if had_procs {
             ctx.note(format!("end the processes of {AGENT_USER}"));
         }
-    } else if !agent_pids(sys).is_empty() {
+    } else if agent_pids(sys).map_or(true, |p| !p.is_empty()) {
         ctx.note(format!("end the processes of {AGENT_USER}"));
         let killed = sys.run("pkill", &["-KILL", "-u", AGENT_USER]);
         let _ = audit(
@@ -1384,7 +1427,7 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
             ),
         );
         for _ in 0..WAIT_LOOKS {
-            if agent_pids(sys).is_empty() {
+            if agent_pids(sys).is_ok_and(|p| p.is_empty()) {
                 break;
             }
             sys.run("sleep", &[WAIT_STEP]);
@@ -1490,6 +1533,12 @@ pub mod fake {
         pub fail_pkill: bool,
         /// The user manager cannot be stopped.
         pub fail_stop_manager: bool,
+        /// pgrep cannot look (an error with a message, not "none").
+        pub fail_pgrep: bool,
+        /// `loginctl list-sessions` fails.
+        pub fail_list_sessions: bool,
+        /// `getent passwd` fails although the user exists.
+        pub fail_getent: bool,
         /// After pkill the processes need this many more looks (pgrep calls) to be gone.
         pub dying: RefCell<u32>,
         pub killed: RefCell<bool>,
@@ -1641,6 +1690,7 @@ pub mod fake {
                     .borrow()
                     .get(*name)
                     .map_or(*name, |s| s.as_str())),
+                ("getent", ["passwd", _]) if self.fail_getent => no(""),
                 ("getent", ["passwd", name]) => match self.users.borrow().get(*name) {
                     Some(shell) => ok(&format!("{name}:x:999:999::/home/{name}:{shell}")),
                     None => no(""),
@@ -1747,6 +1797,9 @@ pub mod fake {
                         .remove(&format!("/var/lib/systemd/linger/{user}"));
                     ok("")
                 }
+                ("loginctl", ["list-sessions", ..]) if self.fail_list_sessions => {
+                    no("Failed to connect to bus")
+                }
                 ("loginctl", ["list-sessions", ..]) => {
                     if *self.sessions.borrow() {
                         ok("3 1000 stonewave-agent seat0")
@@ -1759,6 +1812,7 @@ pub mod fake {
                     *self.procs.borrow_mut() = false;
                     ok("")
                 }
+                ("pgrep", _) if self.fail_pgrep => no("pgrep: cannot read /proc"),
                 ("pgrep", _) => {
                     if *self.procs.borrow() && *self.killed.borrow() {
                         let mut d = self.dying.borrow_mut();
@@ -2481,6 +2535,63 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         }
         // the rest of the kill switch still ran
         assert_eq!(fake.users.borrow()[AGENT_USER], "/usr/sbin/nologin");
+    }
+
+    fn sessions_attention(r: &[StepReport]) -> String {
+        let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
+        match &s.outcome {
+            Outcome::Attention(t) => t.clone(),
+            other => panic!("a state it could not see was reported as fine: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn revoke_never_reads_a_failing_pgrep_as_no_processes() {
+        let mut fake = Fake::new();
+        fake.fail_pgrep = true;
+        run(&fake, false, vec![]);
+        let r = revoke(&fake, false, None).unwrap();
+        assert!(needs_a_look(&r), "{r:#?}");
+        let t = sessions_attention(&r);
+        assert!(
+            t.contains("could not check for processes (pgrep: cannot read /proc)"),
+            "{t}"
+        );
+        // it could not see, so it killed anyway
+        assert!(
+            fake.commands()
+                .contains(&"pkill -KILL -u stonewave-agent".to_owned())
+        );
+        let log = fake.file(AUDIT).unwrap();
+        assert!(!log.contains("nothing left"), "{log}");
+    }
+
+    #[test]
+    fn revoke_never_reads_a_failing_loginctl_as_no_session() {
+        let mut fake = Fake::new();
+        fake.fail_list_sessions = true;
+        run(&fake, false, vec![]);
+        let r = revoke(&fake, false, None).unwrap();
+        let t = sessions_attention(&r);
+        assert!(
+            t.contains("could not check for login sessions (Failed to connect to bus)"),
+            "{t}"
+        );
+        // it could not see, so it ended the sessions anyway
+        assert!(
+            fake.commands()
+                .contains(&"loginctl terminate-user stonewave-agent".to_owned())
+        );
+    }
+
+    #[test]
+    fn revoke_says_so_when_it_cannot_find_the_user_manager() {
+        let mut fake = Fake::new();
+        run(&fake, false, vec![]);
+        fake.fail_getent = true;
+        let r = revoke(&fake, false, None).unwrap();
+        let t = sessions_attention(&r);
+        assert!(t.contains("its user manager was not checked"), "{t}");
     }
 
     #[test]
