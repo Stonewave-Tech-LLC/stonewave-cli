@@ -52,6 +52,10 @@ has one: `stonewave.health/1`, `stonewave.updates/1`, `stonewave.logs/1`; `docto
 `"reason": "not_linux"`, `"os"` (`windows`, `macos`, or the name of the other system) and `"message"` (the sentence). Every JSON output of these
 commands on Linux gains `"applicable": true`; nothing else in them changed. The demos (`status --demo`) and everything about agents work everywhere.
 
+**One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
+`--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
+`agent connect` follows it too, and no longer guesses from your locale. JSON does not change with it: the same keys and values in both languages. Still English for now (planned in the next step): the help of `agent`, `update` and `login`, the `setup`/`revoke` screens, `doctor --health`, and parser error messages.
+
 | Check | Fails when |
 |---|---|
 | System | no `/etc/os-release` (warns on systems not tested yet) |
@@ -297,7 +301,7 @@ It is separate from `connect` above, which connects a *server*. Everything lives
 sudo, and root is refused (a key made by root would belong to nobody).
 
 `connect` shows a code and four words, like the server sign-in, and **opens your browser** on the account's page (not on a machine without a
-display, not with `--no-browser`: then it only shows the link; `--lang de|en` sets the language of these screens, the default follows your locale). The
+display, not with `--no-browser`: then it only shows the link; `--lang en` switches these screens to English, the default is German like everywhere else). The
 code is typed on that page; the four words are your check that the page is the one you started. While it waits, it says what for and for how long, and
 after a long "not ready" it says plainly that Wave is waiting for an admin to apply the plan. You confirm on the account's "connect an agent" page
 (company, team, name, engine), and Wave hands the agent's key **to this machine only**: it never passes the account, a chat or any other

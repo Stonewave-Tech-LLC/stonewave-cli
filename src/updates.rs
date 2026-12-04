@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::health_checks::{Area, Collection, Severity, finding_json};
+use crate::lang::Lang;
 
 /// The schema name of the JSON. Changes that break readers get a new number.
 pub const SCHEMA: &str = "stonewave.updates/1";
@@ -26,20 +27,23 @@ fn gaps(a: &Area) -> Vec<Value> {
         .collect()
 }
 
-/// What an administrator would type for a finding. Shown, never run.
-fn admin_command(key: &str) -> Option<(&'static str, &'static str)> {
+/// What an administrator would type for a finding, and why (German for the JSON, then English for `--lang en`). Shown, never run.
+fn admin_command(key: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match key {
         "updates:security" => Some((
             "sudo apt-get upgrade",
             "Spielt die ausstehenden Updates ein. Danach prüfen, ob ein Neustart nötig ist.",
+            "Installs the pending updates. Afterwards check whether a reboot is needed.",
         )),
         "updates:lists-stale" => Some((
             "sudo apt-get update",
             "Holt die Paketlisten neu, damit die Zahlen stimmen.",
+            "Fetches the package lists again so the numbers are right.",
         )),
         "reboot:required" => Some((
             "sudo reboot",
             "Startet den Server neu. Besser in einem Wartungsfenster.",
+            "Restarts the server. Better in a maintenance window.",
         )),
         _ => None,
     }
@@ -77,7 +81,7 @@ pub fn to_json(host: &str, root: bool, now: u64, areas: &[Area]) -> Value {
     let commands: Vec<Value> = all
         .iter()
         .filter_map(|f| {
-            admin_command(&f.key).map(|(c, why)| {
+            admin_command(&f.key).map(|(c, why, _)| {
                 json!({ "for": f.key, "command": c, "why_de": why, "needs_root": true, "run_by_stonewave": false })
             })
         })
@@ -99,11 +103,14 @@ pub fn to_json(host: &str, root: bool, now: u64, areas: &[Area]) -> Value {
     })
 }
 
-fn days_ago(days: u64) -> String {
-    match days {
-        0 => "heute".to_owned(),
-        1 => "gestern".to_owned(),
-        d => format!("vor {d} Tagen"),
+fn days_ago(days: u64, lang: Lang) -> String {
+    match (days, lang) {
+        (0, Lang::De) => "heute".to_owned(),
+        (1, Lang::De) => "gestern".to_owned(),
+        (d, Lang::De) => format!("vor {d} Tagen"),
+        (0, Lang::En) => "today".to_owned(),
+        (1, Lang::En) => "yesterday".to_owned(),
+        (d, Lang::En) => format!("{d} days ago"),
     }
 }
 
@@ -115,12 +122,16 @@ fn count(n: u64, one: &str, many: &str) -> String {
     }
 }
 
-/// Plain German text for people.
-pub fn to_text(host: &str, areas: &[Area]) -> String {
+/// Plain text for people, in German or English. The numbers and names are the same in both; so is the JSON.
+pub fn to_text(host: &str, areas: &[Area], lang: Lang) -> String {
     let v = to_json(host, false, 0, areas);
     let mut out = format!(
-        "Updates · {}\nEs wird nichts eingespielt: Dieser Befehl zeigt nur an.\n\n",
-        crate::health_checks::clean(host)
+        "Updates · {}\n{}\n\n",
+        crate::health_checks::clean(host),
+        lang.pick(
+            "Es wird nichts eingespielt: Dieser Befehl zeigt nur an.",
+            "Nothing is installed: this command only shows."
+        )
     );
     let u = &v["updates"]["data"];
     let line = |label: &str, text: &str| format!("{label:<22}{text}\n");
@@ -131,29 +142,49 @@ pub fn to_text(host: &str, areas: &[Area]) -> String {
                 .map(|a| a.iter().filter_map(Value::as_str).take(6).collect())
                 .unwrap_or_default();
             out.push_str(&line(
-                "Sicherheits-Updates",
+                lang.pick("Sicherheits-Updates", "Security updates"),
                 &if sec == 0 {
-                    "keine offen".to_owned()
+                    lang.pick("keine offen", "none pending").to_owned()
                 } else {
-                    format!("{} offen ({})", sec, names.join(", "))
+                    format!(
+                        "{} {} ({})",
+                        sec,
+                        lang.pick("offen", "pending"),
+                        names.join(", ")
+                    )
                 },
             ));
             out.push_str(&line(
-                "Weitere Updates",
+                lang.pick("Weitere Updates", "Other updates"),
                 &if total > sec {
-                    count(total - sec, "Update", "Updates")
+                    match lang {
+                        Lang::De => count(total - sec, "Update", "Updates"),
+                        Lang::En => count(total - sec, "update", "updates"),
+                    }
                 } else {
-                    "keine".to_owned()
+                    lang.pick("keine", "none").to_owned()
                 },
             ));
         }
-        _ => out.push_str(&line("Updates", &not_checked(&v["updates"]))),
+        _ => out.push_str(&line("Updates", &not_checked(&v["updates"], lang))),
     }
+    let lists = lang.pick("Paketlisten", "Package lists");
     match u["lists_age_days"].as_u64() {
-        Some(d) => out.push_str(&line("Paketlisten", &format!("zuletzt {}", days_ago(d)))),
-        None => out.push_str(&line("Paketlisten", "Alter nicht geprüft")),
+        Some(d) => out.push_str(&line(
+            lists,
+            &format!(
+                "{} {}",
+                lang.pick("zuletzt", "last updated"),
+                days_ago(d, lang)
+            ),
+        )),
+        None => out.push_str(&line(
+            lists,
+            lang.pick("Alter nicht geprüft", "age not checked"),
+        )),
     }
     let r = &v["reboot"]["data"];
+    let reboot = lang.pick("Neustart", "Reboot");
     match r["required"].as_bool() {
         Some(true) => {
             let pk: Vec<&str> = r["packages"]
@@ -165,31 +196,58 @@ pub fn to_text(host: &str, areas: &[Area]) -> String {
             } else {
                 format!(" ({})", pk.join(", "))
             };
-            out.push_str(&line("Neustart", &format!("nötig{more}")));
-        }
-        Some(false) => out.push_str(&line("Neustart", "nicht nötig")),
-        None => out.push_str(&line("Neustart", &not_checked(&v["reboot"]))),
-    }
-    let cmds = v["commands"].as_array().map_or(&[][..], Vec::as_slice);
-    if !cmds.is_empty() {
-        out.push_str("\nWas ein Administrator tun würde (dieses Programm tut es nicht):\n");
-        for c in cmds {
-            out.push_str(&format!(
-                "  {:<24}# {}\n",
-                c["command"].as_str().unwrap_or(""),
-                c["why_de"].as_str().unwrap_or("")
+            out.push_str(&line(
+                reboot,
+                &format!("{}{more}", lang.pick("nötig", "needed")),
             ));
+        }
+        Some(false) => out.push_str(&line(reboot, lang.pick("nicht nötig", "not needed"))),
+        None => out.push_str(&line(reboot, &not_checked(&v["reboot"], lang))),
+    }
+    let found = findings(areas);
+    let cmds: Vec<(&str, &str)> = found
+        .iter()
+        .filter_map(|f| admin_command(&f.key))
+        .map(|(c, de, en)| (c, lang.pick(de, en)))
+        .collect();
+    if !cmds.is_empty() {
+        out.push_str(lang.pick(
+            "\nWas ein Administrator tun würde (dieses Programm tut es nicht):\n",
+            "\nWhat an administrator would do (this program does not do it):\n",
+        ));
+        for (c, why) in cmds {
+            out.push_str(&format!("  {c:<24}# {why}\n"));
         }
     }
     out
 }
 
-fn not_checked(part: &Value) -> String {
-    let reason = part["not_collected"][0]["reason"].as_str().unwrap_or("");
-    if reason.is_empty() {
-        "nicht geprüft".to_owned()
+/// The reason a check could not run, in German. These are the reasons of the two checks as `health_checks` words them (English, they are
+/// in the JSON); one that is not known here is left out of the German sentence instead of appearing in English in the middle of it.
+fn reason_de(reason: &str) -> Option<&'static str> {
+    if reason.starts_with("apt did not run") {
+        Some("apt hat nicht geantwortet, vielleicht ist es kein Debian oder Ubuntu")
+    } else if reason == "unexpected output from apt" {
+        Some("unerwartete Ausgabe von apt")
+    } else if reason.contains("knows Debian and Ubuntu") {
+        Some("diese Prüfung kennt nur Debian und Ubuntu, /var/lib/dpkg/status fehlt")
+    } else if reason == "no update stamp or list file could be read" {
+        Some("kein Zeitstempel und keine Paketliste lesbar")
     } else {
-        format!("nicht geprüft ({reason})")
+        None
+    }
+}
+
+fn not_checked(part: &Value, lang: Lang) -> String {
+    let reason = part["not_collected"][0]["reason"].as_str().unwrap_or("");
+    let said = match lang {
+        Lang::En => (!reason.is_empty()).then_some(reason),
+        Lang::De => reason_de(reason),
+    };
+    let word = lang.pick("nicht geprüft", "not checked");
+    match said {
+        Some(r) => format!("{word} ({r})"),
+        None => word.to_owned(),
     }
 }
 
@@ -341,7 +399,7 @@ mod tests {
         );
         assert_eq!(r["highest"], "high");
         assert_eq!(exit_code(&areas), 1);
-        let t = to_text("web-01", &areas);
+        let t = to_text("web-01", &areas, Lang::De);
         for want in [
             "Es wird nichts eingespielt",
             "Sicherheits-Updates   2 offen (openssl, curl)",
@@ -363,7 +421,7 @@ mod tests {
         assert!(r["commands"].as_array().unwrap().is_empty());
         assert_eq!(r["highest"], "none");
         assert_eq!(exit_code(&areas), 0);
-        let t = to_text("h", &areas);
+        let t = to_text("h", &areas, Lang::De);
         assert!(
             t.contains("keine offen") && t.contains("nicht nötig") && !t.contains("Administrator"),
             "{t}"
@@ -382,7 +440,7 @@ mod tests {
         assert!(r["updates"]["data"]["security"].is_null());
         assert_eq!(r["reboot"]["data"]["required"], Value::Null);
         assert!(!r["updates"]["not_collected"].as_array().unwrap().is_empty());
-        let t = to_text("h", &areas);
+        let t = to_text("h", &areas, Lang::De);
         assert!(
             t.contains("nicht geprüft") && !t.contains("keine offen"),
             "{t}"
@@ -403,5 +461,224 @@ mod tests {
         ] {
             assert!(!production.contains(word), "{word}");
         }
+    }
+
+    /// Words of the other language; the text of one language has none of them.
+    const ENGLISH: [&str; 9] = [
+        "pending",
+        "not checked",
+        "needed",
+        "installed",
+        "apt did not",
+        "unexpected",
+        "Debian and Ubuntu",
+        "administrator would",
+        "last updated",
+    ];
+    const GERMAN: [&str; 8] = [
+        "offen",
+        "nicht geprüft",
+        "nötig",
+        "eingespielt",
+        "Administrator tun",
+        "zuletzt",
+        "Neustart",
+        "Paketlisten",
+    ];
+
+    /// The servers the texts are compared on: security updates with a reboot and old lists, a healthy one, and three that cannot be read.
+    fn text_servers() -> Vec<Fake> {
+        let root = |f: Fake| {
+            f.file(
+                "/proc/self/status",
+                "Uid:	1000	1000	1000	1000
+",
+            )
+        };
+        vec![
+            server(
+                SEC,
+                10,
+                Some(
+                    "linux-image-6.8.0-45-generic
+",
+                ),
+            ),
+            server(
+                "Listing...
+",
+                1,
+                None,
+            ),
+            // no apt at all, and not a Debian system
+            root(Fake::default()),
+            // apt answers with something unexpected
+            root(Fake::default())
+                .file("/var/lib/dpkg/status", "")
+                .cmd("apt list --upgradable", "boom"),
+            // apt works, but the age of the lists cannot be read
+            root(Fake::default()).file("/var/lib/dpkg/status", "").cmd(
+                "apt list --upgradable",
+                "Listing...
+",
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_text_is_german_by_default_and_english_on_request_with_no_mixed_sentence() {
+        for (n, f) in text_servers().iter().enumerate() {
+            let (_, areas) = collect(f, NOW);
+            let de = to_text("web-01", &areas, Lang::De);
+            let en = to_text("web-01", &areas, Lang::En);
+            for w in ENGLISH {
+                assert!(
+                    !de.contains(w),
+                    "server {n}: `{w}` in the German text
+{de}"
+                );
+            }
+            for w in GERMAN {
+                assert!(
+                    !en.contains(w),
+                    "server {n}: `{w}` in the English text
+{en}"
+                );
+            }
+            assert_eq!(
+                de.lines().count(),
+                en.lines().count(),
+                "{de}
+{en}"
+            );
+            if n == 0 || n == 2 {
+                println!(
+                    "--- updates {n}, de
+{de}--- updates {n}, en
+{en}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_english_text_says_what_the_german_one_says() {
+        let (_, areas) = collect(
+            &server(
+                SEC,
+                10,
+                Some(
+                    "linux-image-6.8.0-45-generic
+",
+                ),
+            ),
+            NOW,
+        );
+        let t = to_text("web-01", &areas, Lang::En);
+        for want in [
+            "Updates · web-01",
+            "Nothing is installed: this command only shows.",
+            "Security updates      2 pending (openssl, curl)",
+            "Other updates         1 update",
+            "Package lists         last updated 10 days ago",
+            "Reboot                needed (linux-image-6.8.0-45-generic)",
+            "sudo apt-get upgrade",
+            "this program does not do it",
+            "Installs the pending updates.",
+        ] {
+            assert!(
+                t.contains(want),
+                "{want} in
+{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_is_said_in_german_or_left_out() {
+        let (_, areas) = collect(&text_servers().remove(2), NOW);
+        let r = to_json("h", false, NOW, &areas);
+        assert_eq!(
+            not_checked(&r["updates"], Lang::De),
+            "nicht geprüft (apt hat nicht geantwortet, vielleicht ist es kein Debian oder Ubuntu)"
+        );
+        assert_eq!(
+            not_checked(&r["reboot"], Lang::De),
+            "nicht geprüft (diese Prüfung kennt nur Debian und Ubuntu, /var/lib/dpkg/status fehlt)"
+        );
+        assert!(
+            not_checked(&r["reboot"], Lang::En).starts_with("not checked (this check knows Debian")
+        );
+        let (_, areas) = collect(&text_servers().remove(3), NOW);
+        let r = to_json("h", false, NOW, &areas);
+        assert_eq!(
+            not_checked(&r["updates"], Lang::De),
+            "nicht geprüft (unerwartete Ausgabe von apt)"
+        );
+        // the age gap of the lists
+        let (_, areas) = collect(&text_servers().remove(4), NOW);
+        let r = to_json("h", false, NOW, &areas);
+        assert_eq!(
+            reason_de(r["updates"]["not_collected"][0]["reason"].as_str().unwrap()),
+            Some("kein Zeitstempel und keine Paketliste lesbar")
+        );
+        // an unknown reason is not repeated in English inside the German sentence
+        assert_eq!(reason_de("something new"), None);
+    }
+
+    /// Every gap reason of the two checks this report is made of has a German sentence. The first half runs each way a gap can arise; the
+    /// second counts the `gap(` calls in the source of `updates` and `reboot`, so a new reason fails this test until it is mapped here.
+    #[test]
+    fn every_gap_reason_of_updates_and_reboot_is_mapped() {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in text_servers() {
+            let (_, areas) = collect(&f, NOW);
+            for a in areas.iter().filter(|a| AREA_IDS.contains(&a.id)) {
+                for g in &a.gaps {
+                    assert!(
+                        reason_de(&g.reason).is_some(),
+                        "no German for: {}",
+                        g.reason
+                    );
+                    seen.insert(g.reason.clone());
+                }
+            }
+        }
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        let src = include_str!("health_checks.rs");
+        let body = |from: &str| {
+            let rest = &src[src.find(from).expect(from)..];
+            let end = rest[3..]
+                .find(
+                    "
+fn ",
+                )
+                .map_or(rest.len(), |e| e + 3);
+            rest[..end].matches("a.gap(").count()
+        };
+        assert_eq!(
+            body("fn reboot(") + body("fn updates("),
+            4,
+            "health_checks gained or lost a gap in updates/reboot: map it in `reason_de` and update this count"
+        );
+    }
+
+    #[test]
+    fn the_json_does_not_know_the_language() {
+        // `to_json` has no language argument; the German `why_de` stays in it
+        let (root, areas) = collect(
+            &server(
+                SEC,
+                10,
+                Some(
+                    "linux-image-6.8.0-45-generic
+",
+                ),
+            ),
+            NOW,
+        );
+        let r = to_json("web-01", root, NOW, &areas);
+        let why = r["commands"][0]["why_de"].as_str().unwrap();
+        assert!(why.starts_with("Startet den Server neu"), "{why}");
     }
 }

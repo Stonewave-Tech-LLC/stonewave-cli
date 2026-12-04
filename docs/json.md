@@ -25,6 +25,10 @@ release. This page is the rule for **every new** `--json` output, and says hones
    was not collected with the reason), instead of looking like "fine".
 8. **A test per output** that runs the real binary, parses stdout as one JSON object, checks the schema and the field names, checks that the output has
    no escape codes, and checks the exit code.
+9. **The language does not matter.** The text for people is German by default and English with the global `--lang en`; the JSON is the same
+   in both: no key and no value changes with `--lang`. German sentences that are already in a JSON object (`*_de` fields, the `message` of
+   `"applicable": false`, the `reason` of a log source) stay German. `tests/lang.rs` checks this for `doctor`, `status`, `server updates` and
+   `server logs`.
 
 ## The pattern: `stonewave.health/1`
 
@@ -42,8 +46,8 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `doctor --health --json` | `stonewave.health/1` | yes | `1` for `high`/`critical`, else `0` | yes, this is the pattern |
 | `server updates --json` | `stonewave.updates/1` | yes | `1` when a finding is `high` (security updates), else `0` | yes |
 | `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` blacks out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`); `2` is a wrong command line | yes |
-| `status --json` | no | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed | partly: **no `schema` field yet** |
-| `doctor --json` | no | yes | `0` when no check failed, `1` otherwise | partly: **no `schema` field yet** |
+| `status --json` | no | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed; `4` on a machine that is not a Linux server (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | partly: **no `schema` field yet** |
+| `doctor --json` | no | yes | `0` when no check failed, `1` otherwise; `4` on a machine that is not a Linux server (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | partly: **no `schema` field yet** |
 | `agent status --json` | no | yes | always `0`; "not connected" is `"connected": false` with a `reason` | partly: **no `schema` field yet** |
 | `update --check --json` | `stonewave.update/1` | yes | `0` up to date (also when this program is newer), `1` a newer release exists, `3` it could not be checked (the object says why: `checked: false`, `error`); `2` is a wrong command line | yes |
 | `whoami --json` | `stonewave.whoami/1` | yes: `person` {id, name, role}, `company` {id, name, slug}, `expires_at`; no email, no token | `0` when Wave answered; `1` with nothing on stdout and one German sentence on stderr when nobody is signed in or Wave refused | yes |

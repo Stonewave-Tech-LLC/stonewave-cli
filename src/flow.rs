@@ -1038,12 +1038,12 @@ pub fn status(term: &mut Term, host: &Host) -> Result<Outcome> {
 // ---------------------------------------------------------------- doctor
 
 /// `stonewave doctor`: the real, read-only checks, with the compact header.
-pub fn doctor(term: &mut Term, host: &Host) -> Result<Outcome> {
+pub fn doctor(term: &mut Term, host: &Host, lang: crate::lang::Lang) -> Result<Outcome> {
     let m = term.mode();
     term.blank();
     term.line(&banner::compact(m, &host.name));
-    let checks = crate::doctor::show(term, &host.name, &crate::doctor::SYSTEM)?;
-    crate::doctor::verdict(term, &checks)?;
+    let checks = crate::doctor::show(term, &host.name, &crate::doctor::SYSTEM, lang)?;
+    crate::doctor::verdict(term, &checks, lang)?;
     Ok(if crate::doctor::passed(&checks) {
         Outcome::Done
     } else {

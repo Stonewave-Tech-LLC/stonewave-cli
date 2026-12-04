@@ -76,38 +76,7 @@ pub fn agents(dirs: &Dirs) -> Vec<AgentRow> {
         .collect()
 }
 
-/// The language of the plain screen: German like the full-screen menu unless `--lang en` says otherwise.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum Lang {
-    #[default]
-    De,
-    En,
-}
-
-impl Lang {
-    pub fn parse(s: &str) -> Option<Lang> {
-        match s {
-            "de" => Some(Lang::De),
-            "en" => Some(Lang::En),
-            _ => None,
-        }
-    }
-
-    /// The value `agent connect --lang` takes.
-    pub fn code(self) -> &'static str {
-        match self {
-            Lang::De => "de",
-            Lang::En => "en",
-        }
-    }
-
-    fn pick(self, de: &'static str, en: &'static str) -> &'static str {
-        match self {
-            Lang::De => de,
-            Lang::En => en,
-        }
-    }
-}
+pub use crate::lang::Lang;
 
 /// The screen as text: pure, so a test can read it. German words come from [`super::words`], the same the full-screen menu shows.
 pub fn render(
@@ -306,7 +275,10 @@ pub struct Real;
 
 impl Actions for Real {
     fn run(&mut self, args: &[String]) -> u8 {
-        match super::main(args) {
+        // the menu names the language it speaks (`--lang <code>`); `main` takes the global flag out like for the command line
+        let (rest, lang) =
+            crate::lang::take(args.to_vec()).unwrap_or_else(|_| (args.to_vec(), None));
+        match super::main(&rest, lang.unwrap_or_default()) {
             c if c == ExitCode::SUCCESS => 0,
             _ => 1,
         }

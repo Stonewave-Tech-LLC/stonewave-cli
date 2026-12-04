@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::lang::Lang;
 use crate::style::{ColorMode, pal};
 use crate::term::{Result, Term, json_escape};
 use crate::ui::{DETAIL, INDENT, pulse_dot};
@@ -51,12 +52,26 @@ impl Level {
     }
 }
 
+/// One check and what it found. `label` and `detail` are the English words (they are what `--json` and the setup show, in every
+/// language); `label_de` and `detail_de` say the same for the German text of `stonewave doctor`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub id: &'static str,
     pub label: &'static str,
+    pub label_de: &'static str,
     pub level: Level,
     pub detail: String,
+    pub detail_de: String,
+}
+
+impl Check {
+    fn label_in(&self, lang: Lang) -> &str {
+        lang.pick(self.label_de, self.label)
+    }
+
+    fn detail_in(&self, lang: Lang) -> &str {
+        lang.pick(&self.detail_de, &self.detail)
+    }
 }
 
 /// What a command printed, kept apart, with how it ended (`None`: killed or not a normal exit).
@@ -284,11 +299,11 @@ pub fn parse_df_free_mb(text: &str) -> Option<u64> {
 
 // ---------------------------------------------------------------- checks
 
-/// What one check found: its level and a short detail.
-type Finding = (Level, String);
+/// What one check found: its level and a short detail, in English and in German.
+type Finding = (Level, String, String);
 
-fn found(level: Level, detail: impl Into<String>) -> Finding {
-    (level, detail.into())
+fn found(level: Level, en: impl Into<String>, de: impl Into<String>) -> Finding {
+    (level, en.into(), de.into())
 }
 
 const SUPPORTED: [(&str, &str); 5] = [
@@ -301,17 +316,22 @@ const SUPPORTED: [(&str, &str); 5] = [
 
 fn os(p: &dyn Probe) -> Finding {
     let Some(text) = p.read("/etc/os-release") else {
-        return found(Level::Fail, "no /etc/os-release: not a Linux server");
+        return found(
+            Level::Fail,
+            "no /etc/os-release: not a Linux server",
+            "/etc/os-release fehlt: kein Linux-Server",
+        );
     };
     let id = os_release_field(&text, "ID").unwrap_or_default();
     let version = os_release_field(&text, "VERSION_ID").unwrap_or_default();
     let name = os_release_field(&text, "PRETTY_NAME").unwrap_or_else(|| format!("{id} {version}"));
     if SUPPORTED.iter().any(|&(i, v)| i == id && v == version) {
-        found(Level::Ok, name)
+        found(Level::Ok, name.clone(), name)
     } else {
         found(
             Level::Warn,
             format!("{name} · not tested yet (Ubuntu 22.04–26.04, Debian 12–13)"),
+            format!("{name} · noch nicht getestet (Ubuntu 22.04–26.04, Debian 12–13)"),
         )
     }
 }
@@ -325,36 +345,83 @@ fn with_dns_hint(why: &str) -> String {
     }
 }
 
+/// [`with_dns_hint`] in German. `why` comes from the connection attempt in English; a reason that is not known here is not repeated in
+/// English (that would be a mixed sentence), it is just "failed".
+fn with_dns_hint_de(why: &str) -> String {
+    match why {
+        "name not resolved" => {
+            "Name nicht gefunden; vielleicht ein alter DNS-Eintrag im Zwischenspeicher? In ein paar Minuten noch einmal versuchen".to_owned()
+        }
+        "name lookup timed out" => "Namenssuche zu langsam".to_owned(),
+        "timed out" => "keine Antwort in der Zeit".to_owned(),
+        "connection refused" => "Verbindung abgelehnt".to_owned(),
+        "network unreachable" => "Netz nicht erreichbar".to_owned(),
+        "host unreachable" => "Rechner nicht erreichbar".to_owned(),
+        "connection reset" => "Verbindung zurückgesetzt".to_owned(),
+        "permission denied" => "nicht erlaubt".to_owned(),
+        "no address" => "keine Adresse".to_owned(),
+        _ => "fehlgeschlagen".to_owned(),
+    }
+}
+
 fn arch(p: &dyn Probe) -> Finding {
     match p.run("uname", &["-m"]).as_deref() {
-        Some(a @ ("x86_64" | "aarch64")) => found(Level::Ok, a),
+        Some(a @ ("x86_64" | "aarch64")) => found(Level::Ok, a, a),
         // macOS (and some BSDs) call the same architecture arm64
-        Some("arm64") => found(Level::Ok, "aarch64 (reported as arm64)"),
-        Some(other) => found(Level::Fail, format!("{other} · only x86_64 and aarch64")),
-        None => found(Level::Warn, "unknown (uname failed)"),
+        Some("arm64") => found(
+            Level::Ok,
+            "aarch64 (reported as arm64)",
+            "aarch64 (als arm64 gemeldet)",
+        ),
+        Some(other) => found(
+            Level::Fail,
+            format!("{other} · only x86_64 and aarch64"),
+            format!("{other} · nur x86_64 und aarch64"),
+        ),
+        None => found(
+            Level::Warn,
+            "unknown (uname failed)",
+            "unbekannt (uname ist fehlgeschlagen)",
+        ),
     }
 }
 
 fn root(p: &dyn Probe) -> Finding {
     match p.read("/proc/self/status").as_deref().and_then(parse_euid) {
-        Some(0) => found(Level::Ok, "yes · needed once, for setup"),
-        Some(_) => found(Level::Info, "no · doctor works, setup needs sudo once"),
-        None => found(Level::Info, "unknown"),
+        Some(0) => found(
+            Level::Ok,
+            "yes · needed once, for setup",
+            "ja · wird einmal für die Einrichtung gebraucht",
+        ),
+        Some(_) => found(
+            Level::Info,
+            "no · doctor works, setup needs sudo once",
+            "nein · doctor geht auch so, die Einrichtung braucht einmal sudo",
+        ),
+        None => found(Level::Info, "unknown", "unbekannt"),
     }
 }
 
 fn systemd(p: &dyn Probe) -> Finding {
     if p.exists("/run/systemd/system") {
-        found(Level::Ok, "running")
+        found(Level::Ok, "running", "läuft")
     } else {
-        found(Level::Fail, "not running · the daemon needs systemd")
+        found(
+            Level::Fail,
+            "not running · the daemon needs systemd",
+            "läuft nicht · der Stonewave-Dienst braucht systemd",
+        )
     }
 }
 
 /// The server's sshd is what checks certificates, so its version counts, not the client's.
 fn openssh(p: &dyn Probe) -> Finding {
     if !p.exists(SSHD) {
-        return found(Level::Warn, "no sshd · setup would install openssh-server");
+        return found(
+            Level::Warn,
+            "no sshd · setup would install openssh-server",
+            "kein sshd · die Einrichtung würde openssh-server installieren",
+        );
     }
     match p.run(SSHD, &["-V"]).as_deref().and_then(parse_openssh) {
         Some(v) if v < MIN_OPENSSH => found(
@@ -363,12 +430,21 @@ fn openssh(p: &dyn Probe) -> Finding {
                 "sshd {}.{} · needs {}.{} or newer",
                 v.0, v.1, MIN_OPENSSH.0, MIN_OPENSSH.1
             ),
+            format!(
+                "sshd {}.{} · braucht {}.{} oder neuer",
+                v.0, v.1, MIN_OPENSSH.0, MIN_OPENSSH.1
+            ),
         ),
         Some(v) => found(
             Level::Ok,
             format!("sshd {}.{} · certificates supported", v.0, v.1),
+            format!("sshd {}.{} · Zertifikate werden unterstützt", v.0, v.1),
         ),
-        None => found(Level::Warn, "sshd found, version unknown"),
+        None => found(
+            Level::Warn,
+            "sshd found, version unknown",
+            "sshd gefunden, Version unbekannt",
+        ),
     }
 }
 
@@ -377,12 +453,17 @@ fn clock(p: &dyn Probe) -> Finding {
         .run("timedatectl", &["show", "-p", "NTPSynchronized", "--value"])
         .as_deref()
     {
-        Some("yes") => found(Level::Ok, "synchronized"),
+        Some("yes") => found(Level::Ok, "synchronized", "synchron"),
         Some("no") => found(
             Level::Warn,
             "not synchronized · certificates depend on the time",
+            "nicht synchron · Zertifikate hängen von der Uhrzeit ab",
         ),
-        _ => found(Level::Warn, "unknown (timedatectl not available)"),
+        _ => found(
+            Level::Warn,
+            "unknown (timedatectl not available)",
+            "unbekannt (timedatectl nicht verfügbar)",
+        ),
     }
 }
 
@@ -421,6 +502,11 @@ fn outbound(p: &dyn Probe) -> Finding {
                         d.as_millis(),
                         r.as_millis()
                     ),
+                    format!(
+                        "Stonewave-Konto {} ms · Relay {} ms (Port {port})",
+                        d.as_millis(),
+                        r.as_millis()
+                    ),
                 ),
                 Err(why) => found(
                     Level::Warn,
@@ -428,6 +514,11 @@ fn outbound(p: &dyn Probe) -> Finding {
                         "account reachable ({} ms) · relay {host}:{port} not reachable ({}): the daemon needs it",
                         d.as_millis(),
                         with_dns_hint(&why)
+                    ),
+                    format!(
+                        "Konto erreichbar ({} ms) · Relay {host}:{port} nicht erreichbar ({}): der Stonewave-Dienst braucht es",
+                        d.as_millis(),
+                        with_dns_hint_de(&why)
                     ),
                 ),
             }
@@ -444,6 +535,10 @@ fn outbound(p: &dyn Probe) -> Finding {
                     format!(
                         "no direct connection ({why}) · a proxy is set; the daemon must use it"
                     ),
+                    format!(
+                        "keine direkte Verbindung ({}) · ein Proxy ist gesetzt; der Stonewave-Dienst muss ihn nutzen",
+                        with_dns_hint_de(&why)
+                    ),
                 )
             } else {
                 found(
@@ -451,6 +546,10 @@ fn outbound(p: &dyn Probe) -> Finding {
                     format!(
                         "{OUTBOUND_HOST}:443 not reachable ({}) · the daemon only connects outbound",
                         with_dns_hint(&why)
+                    ),
+                    format!(
+                        "{OUTBOUND_HOST}:443 nicht erreichbar ({}) · der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+                        with_dns_hint_de(&why)
                     ),
                 )
             }
@@ -464,9 +563,21 @@ fn disk(p: &dyn Probe) -> Finding {
         .as_deref()
         .and_then(parse_df_free_mb)
     {
-        Some(mb) if mb >= MIN_FREE_MB => found(Level::Ok, format!("{mb} MB free on /var")),
-        Some(mb) => found(Level::Warn, format!("only {mb} MB free on /var")),
-        None => found(Level::Warn, "unknown (df failed)"),
+        Some(mb) if mb >= MIN_FREE_MB => found(
+            Level::Ok,
+            format!("{mb} MB free on /var"),
+            format!("{mb} MB frei auf /var"),
+        ),
+        Some(mb) => found(
+            Level::Warn,
+            format!("only {mb} MB free on /var"),
+            format!("nur {mb} MB frei auf /var"),
+        ),
+        None => found(
+            Level::Warn,
+            "unknown (df failed)",
+            "unbekannt (df ist fehlgeschlagen)",
+        ),
     }
 }
 
@@ -478,57 +589,72 @@ fn firewall(p: &dyn Probe) -> Finding {
         .as_deref()
         .and_then(|t| os_release_field(t, "ENABLED"))
     {
-        Some(v) if v.eq_ignore_ascii_case("yes") => {
-            found(Level::Info, "ufw on · setup keeps it as it is")
-        }
+        Some(v) if v.eq_ignore_ascii_case("yes") => found(
+            Level::Info,
+            "ufw on · setup keeps it as it is",
+            "ufw ist an · die Einrichtung lässt es, wie es ist",
+        ),
         Some(_) => found(
             Level::Info,
             "ufw installed but off · setup would propose basics, you confirm",
+            "ufw ist installiert, aber aus · die Einrichtung schlägt Grundregeln vor, du bestätigst",
         ),
         None => found(
             Level::Info,
             "no ufw · setup would propose basics, you confirm",
+            "kein ufw · die Einrichtung schlägt Grundregeln vor, du bestätigst",
         ),
     }
 }
 
 fn existing(p: &dyn Probe) -> Finding {
     if p.exists("/etc/stonewave") {
-        found(Level::Info, "already set up · setup checks and keeps it")
+        found(
+            Level::Info,
+            "already set up · setup checks and keeps it",
+            "schon eingerichtet · die Einrichtung prüft es und lässt es, wie es ist",
+        )
     } else {
-        found(Level::Info, "not set up yet")
+        found(Level::Info, "not set up yet", "noch nicht eingerichtet")
     }
 }
 
 type CheckFn = fn(&dyn Probe) -> Finding;
 
-/// All checks, in the order they are shown: id, label, check.
-pub const CHECKS: [(&str, &str, CheckFn); 10] = [
-    ("os", "System", os),
-    ("arch", "CPU", arch),
-    ("root", "Root", root),
-    ("systemd", "systemd", systemd),
-    ("openssh", "OpenSSH", openssh),
-    ("clock", "Clock", clock),
-    ("outbound", "Outbound", outbound),
-    ("disk", "Disk", disk),
-    ("firewall", "Firewall", firewall),
-    ("existing", "Stonewave", existing),
+/// All checks, in the order they are shown: id, English label, German label, check.
+pub const CHECKS: [(&str, &str, &str, CheckFn); 10] = [
+    ("os", "System", "System", os),
+    ("arch", "CPU", "CPU", arch),
+    ("root", "Root", "Root-Rechte", root),
+    ("systemd", "systemd", "systemd", systemd),
+    ("openssh", "OpenSSH", "OpenSSH", openssh),
+    ("clock", "Clock", "Uhr", clock),
+    ("outbound", "Outbound", "Verbindung zu Stonewave", outbound),
+    ("disk", "Disk", "Festplatte", disk),
+    ("firewall", "Firewall", "Firewall", firewall),
+    ("existing", "Stonewave", "Stonewave", existing),
 ];
 
-fn to_check(id: &'static str, label: &'static str, (level, detail): Finding) -> Check {
+fn to_check(
+    id: &'static str,
+    label: &'static str,
+    label_de: &'static str,
+    (level, detail, detail_de): Finding,
+) -> Check {
     Check {
         id,
         label,
+        label_de,
         level,
         detail,
+        detail_de,
     }
 }
 
 pub fn run_all(p: &dyn Probe) -> Vec<Check> {
     CHECKS
         .iter()
-        .map(|&(id, label, f)| to_check(id, label, f(p)))
+        .map(|&(id, label, label_de, f)| to_check(id, label, label_de, f(p)))
         .collect()
 }
 
@@ -552,27 +678,28 @@ fn pad(label: &str, label_w: usize) -> String {
     " ".repeat(label_w.saturating_sub(label.chars().count()) + 2)
 }
 
-fn row(m: ColorMode, c: &Check, label_w: usize) -> String {
+fn row(m: ColorMode, c: &Check, label_w: usize, lang: Lang) -> String {
+    let text = c.detail_in(lang);
     let detail = match c.level {
-        Level::Fail => m.fg(pal::RED, &c.detail),
-        Level::Warn => m.fg(pal::AMBER, &c.detail),
-        _ => m.fg(pal::GREY, &c.detail),
+        Level::Fail => m.fg(pal::RED, text),
+        Level::Warn => m.fg(pal::AMBER, text),
+        _ => m.fg(pal::GREY, text),
     };
+    let label = c.label_in(lang);
     format!(
-        "{DETAIL}{} {}{}{detail}",
+        "{DETAIL}{} {label}{}{detail}",
         icon(m, c.level),
-        c.label,
-        pad(c.label, label_w)
+        pad(label, label_w)
     )
 }
 
-fn running_row(m: ColorMode, label: &str, label_w: usize, t: f32) -> String {
+fn running_row(m: ColorMode, label: &str, label_w: usize, t: f32, lang: Lang) -> String {
     format!(
         "{DETAIL}{} {}{}{}",
         pulse_dot(m, t),
         m.bold(label),
         pad(label, label_w),
-        m.fg(pal::CYAN, "checking")
+        m.fg(pal::CYAN, lang.pick("prüft", "checking"))
     )
 }
 
@@ -606,29 +733,19 @@ pub fn to_json(host: &str, checks: &[Check]) -> String {
 /// Each check runs on its own detached thread, so the screen keeps moving
 /// while one waits and Ctrl-C stops at once (a check still running is simply
 /// left behind when the program ends).
-pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe) -> Result<Vec<Check>> {
+pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe, lang: Lang) -> Result<Vec<Check>> {
     let m = term.mode();
-    let label_w = CHECKS
-        .iter()
-        .map(|(_, l, _)| l.chars().count())
-        .max()
-        .unwrap_or(0);
+    let label_w = label_width(lang);
     term.blank();
-    term.line(&format!(
-        "{INDENT}{} {}",
-        m.fg(pal::CYAN, "●"),
-        m.bold(&format!("Checking {host}"))
-    ));
-    term.line(&format!(
-        "{DETAIL}{}",
-        m.fg(pal::GREY, "Read only: nothing on this machine is changed.")
-    ));
+    for l in head_lines(m, host, lang) {
+        term.line(&l);
+    }
     term.blank();
 
     let mut done: Vec<Check> = Vec::with_capacity(CHECKS.len());
     if !term.caps.live {
         for c in run_all(p) {
-            term.line(&row(m, &c, label_w));
+            term.line(&row(m, &c, label_w, lang));
             done.push(c);
         }
         term.flush()?;
@@ -638,7 +755,7 @@ pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe) -> Result<Vec<Ch
     term.hide_cursor();
     let mark = term.mark();
     let t0 = Instant::now();
-    for (i, &(id, label, f)) in CHECKS.iter().enumerate() {
+    for (i, &(id, label, label_de, f)) in CHECKS.iter().enumerate() {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f(p));
@@ -649,56 +766,121 @@ pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe) -> Result<Vec<Ch
             } else {
                 0.0
             };
-            let mut lines: Vec<String> = done.iter().map(|c| row(m, c, label_w)).collect();
-            lines.push(running_row(m, label, label_w, t));
-            lines.extend(CHECKS[i + 1..].iter().map(|(_, l, _)| waiting_row(m, l)));
+            let mut lines: Vec<String> = done.iter().map(|c| row(m, c, label_w, lang)).collect();
+            lines.push(running_row(m, lang.pick(label_de, label), label_w, t, lang));
+            lines.extend(
+                CHECKS[i + 1..]
+                    .iter()
+                    .map(|&(_, l, l_de, _)| waiting_row(m, lang.pick(l_de, l))),
+            );
             term.repaint(mark, &lines);
             match rx.try_recv() {
                 Ok(finding) => break finding,
                 // A check that panicked counts as unknown instead of taking the screen down.
-                Err(mpsc::TryRecvError::Disconnected) => break found(Level::Warn, "check crashed"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break found(Level::Warn, "check crashed", "Prüfung abgestürzt");
+                }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             term.wait(Duration::from_millis(40))?;
         };
-        done.push(to_check(id, label, finding));
+        done.push(to_check(id, label, label_de, finding));
     }
-    let lines: Vec<String> = done.iter().map(|c| row(m, c, label_w)).collect();
+    let lines: Vec<String> = done.iter().map(|c| row(m, c, label_w, lang)).collect();
     term.repaint(mark, &lines);
     term.flush()?;
     Ok(done)
 }
 
-/// The closing lines: what the result means.
-pub fn verdict(term: &mut Term, checks: &[Check]) -> Result<()> {
-    let m = term.mode();
+/// The widest label, so the details line up.
+fn label_width(lang: Lang) -> usize {
+    CHECKS
+        .iter()
+        .map(|&(_, l, l_de, _)| lang.pick(l_de, l).chars().count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The heading of the screen and its promise.
+fn head_lines(m: ColorMode, host: &str, lang: Lang) -> [String; 2] {
+    [
+        format!(
+            "{INDENT}{} {}",
+            m.fg(pal::CYAN, "●"),
+            m.bold(&match lang {
+                Lang::De => format!("Prüfe {host}"),
+                Lang::En => format!("Checking {host}"),
+            })
+        ),
+        format!(
+            "{DETAIL}{}",
+            m.fg(
+                pal::GREY,
+                lang.pick(
+                    "Nur lesen: Auf diesem Computer wird nichts geändert.",
+                    "Read only: nothing on this machine is changed."
+                )
+            )
+        ),
+    ]
+}
+
+/// The closing line: what the result means.
+fn verdict_line(m: ColorMode, checks: &[Check], lang: Lang) -> String {
     let fails = checks.iter().filter(|c| c.level == Level::Fail).count();
     let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
-    term.blank();
     if fails == 0 {
-        let extra = if warns > 0 {
-            format!(" · {warns} to look at")
-        } else {
-            String::new()
+        let extra = match (warns, lang) {
+            (0, _) => String::new(),
+            (n, Lang::De) => format!(" · {n} zum Ansehen"),
+            (n, Lang::En) => format!(" · {n} to look at"),
         };
-        term.line(&format!(
+        format!(
             "{INDENT}{} {}{}",
             m.fg_bold(pal::GREEN, "✓"),
-            m.bold("Ready to connect"),
+            m.bold(lang.pick("Bereit zum Verbinden", "Ready to connect")),
             m.fg(pal::GREY, &extra)
-        ));
+        )
     } else {
-        term.line(&format!(
-            "{INDENT}{} {}",
-            m.fg_bold(pal::RED, "✗"),
-            m.bold(&format!(
-                "Not ready · {fails} check{} failed",
-                if fails == 1 { "" } else { "s" }
-            ))
-        ));
+        let text = match (fails, lang) {
+            (1, Lang::De) => "Nicht bereit · 1 Prüfung fehlgeschlagen".to_owned(),
+            (n, Lang::De) => format!("Nicht bereit · {n} Prüfungen fehlgeschlagen"),
+            (1, Lang::En) => "Not ready · 1 check failed".to_owned(),
+            (n, Lang::En) => format!("Not ready · {n} checks failed"),
+        };
+        format!("{INDENT}{} {}", m.fg_bold(pal::RED, "✗"), m.bold(&text))
     }
+}
+
+/// The closing lines: what the result means.
+pub fn verdict(term: &mut Term, checks: &[Check], lang: Lang) -> Result<()> {
+    let m = term.mode();
+    term.blank();
+    term.line(&verdict_line(m, checks, lang));
     term.flush()?;
     Ok(())
+}
+
+/// The whole text of `stonewave doctor` for finished checks, without colour: what the screen shows at the end (not the banner above it).
+#[cfg(test)]
+fn plain_screen(host: &str, checks: &[Check], lang: Lang) -> String {
+    let m = ColorMode::None;
+    let label_w = label_width(lang);
+    let mut out = String::new();
+    out.push('\n');
+    for l in head_lines(m, host, lang) {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out.push('\n');
+    for c in checks {
+        out.push_str(&row(m, c, label_w, lang));
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(&verdict_line(m, checks, lang));
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]
@@ -961,5 +1143,166 @@ mod tests {
             host_port("https://relay.example:8443"),
             ("relay.example".to_owned(), 8443)
         );
+    }
+
+    /// Words that mark an English sentence; none of them may appear in the German screen.
+    const ENGLISH: [&str; 14] = [
+        "not ",
+        " free",
+        "unknown",
+        "needs",
+        "synchronized",
+        "running",
+        "reachable",
+        "checks failed",
+        "Read only",
+        "Checking",
+        "setup would",
+        "certificates",
+        "proxy is set",
+        "daemon",
+    ];
+
+    /// The servers whose screens are compared: a good one, a failing one, one with soft problems, and one behind a proxy.
+    fn servers() -> Vec<Fake> {
+        let mut failing = good_server();
+        failing.files.remove("/run/systemd/system");
+        failing.reachable = false;
+        failing.cmds.insert("uname -m", "riscv64");
+        failing.cmds.insert(
+            "/usr/sbin/sshd -V",
+            "OpenSSH_7.4p1, OpenSSL 1.0.2k-fips
+usage: sshd",
+        );
+        let mut soft = good_server();
+        soft.files.insert(
+            "/etc/os-release",
+            "ID=fedora
+VERSION_ID=41
+PRETTY_NAME=\"Fedora 41\"
+",
+        );
+        soft.files.insert(
+            "/proc/self/status",
+            "Uid:	1000	1000	1000	1000
+",
+        );
+        soft.files.remove("/usr/sbin/sshd");
+        soft.files.remove("/etc/ufw/ufw.conf");
+        soft.cmds
+            .insert("timedatectl show -p NTPSynchronized --value", "no");
+        soft.cmds.remove("df -Pk /var");
+        let mut proxy = good_server();
+        proxy.reachable = false;
+        proxy.env.insert("https_proxy", "http://proxy.example:3128");
+        let mut tiny = good_server();
+        tiny.cmds.insert(
+            "df -Pk /var",
+            "h
+/dev/sda1 4000 1000 300000 25% /
+",
+        );
+        vec![good_server(), failing, soft, proxy, tiny, Fake::default()]
+    }
+
+    #[test]
+    fn the_screen_is_german_by_default_and_english_on_request() {
+        for (n, s) in servers().iter().enumerate() {
+            let checks = run_all(s);
+            let de = plain_screen("web-01", &checks, Lang::De);
+            let en = plain_screen("web-01", &checks, Lang::En);
+            for bad in ENGLISH {
+                assert!(
+                    !de.contains(bad),
+                    "server {n}: `{bad}` in the German screen
+{de}"
+                );
+            }
+            assert!(
+                de.contains("Prüfe web-01") && de.contains("Nur lesen: Auf diesem Computer"),
+                "{de}"
+            );
+            assert!(
+                en.contains("Checking web-01") && en.contains("Read only: nothing on this machine"),
+                "{en}"
+            );
+            // one line per check in both, and the German one is not the English one
+            assert_eq!(de.lines().count(), en.lines().count());
+            assert_ne!(de, en);
+            if n == 0 {
+                println!(
+                    "--- doctor, de
+{de}--- doctor, en
+{en}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_verdict_names_what_it_means_in_both_languages() {
+        let m = ColorMode::None;
+        let good = run_all(&good_server());
+        assert_eq!(
+            verdict_line(m, &good, Lang::De).trim(),
+            "✓ Bereit zum Verbinden"
+        );
+        assert_eq!(
+            verdict_line(m, &good, Lang::En).trim(),
+            "✓ Ready to connect"
+        );
+        let soft = run_all(&servers()[2]);
+        assert_eq!(
+            verdict_line(m, &soft, Lang::De).trim(),
+            "✓ Bereit zum Verbinden · 4 zum Ansehen"
+        );
+        assert_eq!(
+            verdict_line(m, &soft, Lang::En).trim(),
+            "✓ Ready to connect · 4 to look at"
+        );
+        let failing = run_all(&servers()[1]);
+        assert_eq!(
+            verdict_line(m, &failing, Lang::De).trim(),
+            "✗ Nicht bereit · 4 Prüfungen fehlgeschlagen"
+        );
+        assert_eq!(
+            verdict_line(m, &failing, Lang::En).trim(),
+            "✗ Not ready · 4 checks failed"
+        );
+        let mut one = good_server();
+        one.files.remove("/run/systemd/system");
+        let one = run_all(&one);
+        assert_eq!(
+            verdict_line(m, &one, Lang::De).trim(),
+            "✗ Nicht bereit · 1 Prüfung fehlgeschlagen"
+        );
+        assert_eq!(
+            verdict_line(m, &one, Lang::En).trim(),
+            "✗ Not ready · 1 check failed"
+        );
+    }
+
+    #[test]
+    fn the_json_is_the_same_whatever_the_screen_says() {
+        // the English `detail` stays what it was; the German words are other fields that the JSON does not carry
+        for s in servers() {
+            let checks = run_all(&s);
+            let j = to_json("h", &checks);
+            assert!(
+                !j.contains("Prüf") && !j.contains("läuft") && !j.contains("frei"),
+                "{j}"
+            );
+            for c in &checks {
+                assert!(j.contains(&json_escape(&c.detail)));
+                assert_ne!(c.detail_de, "", "{}", c.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_error_is_said_in_german_or_left_out_never_half_english() {
+        assert!(with_dns_hint_de("name not resolved").starts_with("Name nicht gefunden"));
+        assert_eq!(with_dns_hint_de("timed out"), "keine Antwort in der Zeit");
+        assert_eq!(with_dns_hint_de("some other kind"), "fehlgeschlagen");
     }
 }

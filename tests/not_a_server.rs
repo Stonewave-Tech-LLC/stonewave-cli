@@ -168,10 +168,84 @@ fn on_linux_the_json_is_applicable() {
 
 #[test]
 fn the_help_and_the_exit_code_four_are_documented() {
+    // German is the default, `--lang en` gives English: both say it, and both say that `status --demo` is not under the rule
     let t = String::from_utf8(run(&["--help"]).stdout).unwrap();
-    assert!(t.contains("4 not for this machine"), "{t}");
+    assert!(t.contains("4 nicht für diese Maschine"), "{t}");
     assert!(t.contains("not_linux"), "{t}");
+    assert!(
+        t.contains("`status --demo` ist davon nicht betroffen"),
+        "{t}"
+    );
+    for args in [["--lang", "en", "--help"], ["--help", "--lang", "en"]] {
+        let t = String::from_utf8(run(&args).stdout).unwrap();
+        assert!(t.contains("4 not for this machine"), "{t}");
+        assert!(t.contains("not_linux"), "{t}");
+        assert!(t.contains("`status --demo` is not affected"), "{t}");
+    }
     let readme =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
     assert!(readme.contains("exit code 4"), "README names exit code 4");
+}
+
+/// `status --demo` plays made-up screens and runs on any machine: it is never exit 4.
+#[test]
+fn status_demo_is_not_a_server_command() {
+    let o = run(&["status", "--demo", "--no-anim", "--seed", "1"]);
+    assert_ne!(o.status.code(), Some(4));
+    assert!(o.status.success());
+}
+
+/// The calm line in the language asked for: German by default, English with `--lang en`, before or after the command. The exit code is 4
+/// either way, and the JSON is the same.
+#[test]
+fn the_calm_line_follows_lang_and_the_json_does_not() {
+    let Some(de) = sentence() else { return };
+    let en = if cfg!(windows) {
+        "This is a Windows PC. Server commands are for Linux servers; here you connect agents (`stonewave agents`)."
+    } else if cfg!(target_os = "macos") {
+        "This is a Mac. Server commands are for Linux servers; here you connect agents (`stonewave agents`)."
+    } else {
+        "This is not a Linux server. Server commands are for Linux servers; here you connect agents (`stonewave agents`)."
+    };
+    for args in COMMANDS {
+        let cmd = |extra: &[&str], front: bool| -> Output {
+            let mut a: Vec<&str> = Vec::new();
+            if front {
+                a.extend(extra);
+            }
+            a.extend(args.iter());
+            if !front {
+                a.extend(extra);
+            }
+            run(&a)
+        };
+        for (extra, front, want) in [
+            (&["--lang", "de"][..], false, de),
+            (&["--lang", "en"][..], false, en),
+            (&["--lang", "en"][..], true, en),
+            (&["--lang=en"][..], false, en),
+        ] {
+            let o = cmd(extra, front);
+            assert_eq!(o.status.code(), Some(4), "{args:?} {extra:?}");
+            assert_eq!(
+                String::from_utf8(o.stdout).unwrap(),
+                format!(
+                    "{want}
+"
+                ),
+                "{args:?} {extra:?}"
+            );
+        }
+    }
+    // the JSON says the same in both languages
+    for args in [
+        &["doctor", "--json"][..],
+        &["server", "updates", "--json"][..],
+    ] {
+        let plain = run(args);
+        let mut with = args.to_vec();
+        with.extend(["--lang", "en"]);
+        let en_json = run(&with);
+        assert_eq!(plain.stdout, en_json.stdout, "{args:?}");
+    }
 }

@@ -1865,26 +1865,34 @@ mod tests {
             Check {
                 id: "os",
                 label: "System",
+                label_de: "System",
                 level,
                 detail: "x".into(),
+                detail_de: "x".into(),
             },
             Check {
                 id: "outbound",
                 label: "Outbound",
+                label_de: "Outbound",
                 level: Level::Fail,
                 detail: "no".into(),
+                detail_de: "no".into(),
             },
             Check {
                 id: "disk",
                 label: "Disk",
+                label_de: "Disk",
                 level: Level::Ok,
                 detail: "ok".into(),
+                detail_de: "ok".into(),
             },
             Check {
                 id: "clock",
                 label: "Clock",
+                label_de: "Clock",
                 level: Level::Ok,
                 detail: "ok".into(),
+                detail_de: "ok".into(),
             },
         ]
     }

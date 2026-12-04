@@ -10,6 +10,7 @@ mod doctor;
 mod flow;
 mod health;
 mod health_checks;
+mod lang;
 mod logs;
 mod platform;
 mod realsys;
@@ -28,6 +29,7 @@ mod updates;
 use std::process::ExitCode;
 
 use flow::Outcome;
+use lang::Lang;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The commit this program was built from (`-dirty` when the tree had changes, see `build.rs`).
@@ -90,11 +92,76 @@ struct Args {
 }
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
-const HELP_STATUS: &str = "\
+const HELP_STATUS_EN: &str = "\
 Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
-const HELP: &str = "\
+const HELP_STATUS_DE: &str = "\
+Echt (funktioniert auf diesem Computer oder spricht mit Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet
+Nur Demo (erfundene Bilder, niemand wird kontaktiert, nichts ändert sich): connect --demo, status --demo, banner";
+
+/// The help in German, the language of the program unless `--lang en` is given. Same commands, same options, same order as [`HELP_EN`].
+const HELP_DE: &str = "\
+Aufruf: stonewave [Befehl] [Optionen]
+
+Befehle:
+  doctor         Prüft, ob sich dieser Server verbinden lässt (echt, nur lesen)
+                 doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Festplatte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
+  agents         Die Coding-Agenten auf diesem Computer (das Menü öffnet sich auf dieser Seite); `stonewave` allein im Terminal öffnet die Startseite mit allen Bereichen
+  server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
+                 server updates: Welche Updates warten und ob ein Neustart nötig ist (nur lesen; installiert nichts, zeigt den Befehl, den ein Administrator tippen würde)
+                 server logs [<Dienst>] [--since 1h] [--errors]: Die letzten Log-Zeilen über journalctl (nur lesen, ohne sudo; bis zu 7d und 200 Zeilen)
+  connect        Mit deinem Stonewave-Konto anmelden, diesen Server bei Wave eintragen und einrichten (braucht sudo)
+  setup          Diesen Server einrichten: Agenten-Benutzer, Agenten-SSH, Daemon, Audit-Log (braucht sudo; --dry-run schaut nur)
+  revoke         Allen Agenten den Zugang zu diesem Server nehmen, auch ohne Internet (braucht sudo)
+  status         Die Leitung zu Wave, der Agenten-SSH und der letzte Gesundheitsbericht (--demo: erfundene Bilder)
+  daemon         Der Daemon auf einem verbundenen Server (der Dienst startet ihn; du tippst ihn selten)
+  banner         Spielt das Banner ab (eine Demo: niemand wird kontaktiert, nichts ändert sich)
+  agent          Einen Coding-Agenten auf diesem Computer mit Wave verbinden: `stonewave agent --help` (connect, status, rotate, disconnect, run, station)
+  update         Dieses Programm auf die neueste Version bringen, mit den Prüfungen der Installer: `stonewave update --check` schaut nur, `stonewave update --help` zeigt den Rest
+  login          Einmal mit deinem Stonewave-Konto anmelden (der Browser öffnet sich, die vier Wörter bleiben auf dem Bildschirm); die Anmeldung liegt nur im Schlüsselbund dieses Computers
+  logout         Die Anmeldung von diesem Computer löschen und im Konto beenden
+  whoami         Wer du bist und in welcher Firma (--json: stonewave.whoami/1); `stonewave login --help` hat die Einzelheiten
+  company show   Name, Mitglieder, Module und Einheiten deiner Firma (--json: stonewave.company/1)
+  fleet          Deine Agenten (Art, wie es ihnen geht, woran sie arbeiten) und die offenen Freigaben, nur lesen (--json: stonewave.fleet/1)
+
+Optionen:
+  --lang <de|en> Die Sprache aller Texte für Menschen (Standard: de); vor oder nach dem Befehl. JSON ändert sich nicht.
+  --health       doctor: die Gesundheitsprüfung statt der Verbindungsprüfung (Text, oder JSON mit --json)
+  --since <Zeit> server logs: wie weit zurück: 30m, 1h oder 2d, bis zu 7d (Standard 1h)
+  --errors       server logs: nur Fehler
+  --json         doctor, status, server updates, server logs: ein JSON-Objekt statt des Bildschirms (für Agenten und Skripte)
+  --account <url>  connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); nur https
+  --demo         connect, status: die erfundenen Bilder abspielen, niemanden kontaktieren
+  --relay <url>  connect: Adresse des Wave-Relays (oder STONEWAVE_RELAY_URL); nur https
+  --sign-in-only connect: nur anmelden; nichts eintragen, nichts ändern
+  --dry-run      setup, revoke: zeigen, was sich ändern würde, nichts ändern
+  --yes          connect, setup, revoke: ohne Nachfrage ausführen
+  --trust-file <Datei>  connect, setup: öffentliche Schlüssel der Admin-Geräte, denen vertraut wird (einer pro Zeile)
+  --own-logs     setup: dem Agenten erlauben, die Logs unseres eigenen Dienstes zu lesen (der Daemon und der Agenten-sshd schreiben nach /var/log/stonewave/); ohne das fragt setup, und die Antwort ist nein
+  --device <Name>      revoke: nur dieses Admin-Gerät entfernen
+  --no-anim      Nur die Endzustände (auch NO_COLOR, STONEWAVE_NO_ANIM=1, TERM=dumb, Pipes)
+  --host <Name>  Demo: der angezeigte Host-Name
+  --os <Name>    Demo: das angezeigte Betriebssystem
+  --user <Name>  Demo: der angezeigte Benutzer
+  --plain        Die Startseite als Text (mit `agents`: die Agentenliste), nichts wird gefragt (für Skripte und Agenten)
+  -h, --help     Diese Hilfe
+  -V, --version  Version
+
+Exit-Codes von doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
+  4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
+  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `status --demo` ist davon nicht betroffen: Es zeigt nur erfundene Bilder und läuft überall.
+  `stonewave update` nutzt 3 für \"abgelehnt\".
+
+Aufnahme (Screenshots und GIFs):
+  --autoplay       Fragen selbst beantworten
+  --record <Datei> Zusätzlich eine asciicast-v2-Datei schreiben
+  --live           An Ort und Stelle zeichnen, auch wenn die Ausgabe kein Terminal ist
+  --width <Spalten> Breite, wenn die Ausgabe kein Terminal ist (Standard 80)
+  --seed <n>       Immer dieselben Demo-Codes und -Wörter
+";
+
+const HELP_EN: &str = "\
 Usage: stonewave [command] [options]
 
 Commands:
@@ -119,6 +186,7 @@ Commands:
   fleet          Your agents (kind, how they are, what they work on) and the open approvals, read only (--json: stonewave.fleet/1)
 
 Options:
+  --lang <de|en> The language of all text for people (default: de); before or after the command. JSON does not change.
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
   --since <time> server logs: how far back: 30m, 1h or 2d, up to 7d (default 1h)
   --errors       server logs: only errors
@@ -137,13 +205,13 @@ Options:
   --os <name>    Demo: OS to show
   --user <name>  Demo: user to show
   --plain        The start page as text (with `agents`: the agents list), nothing is asked (for scripts and agents)
-  --lang <de|en> --plain: the language of that screen (default de, like the menu)
   -h, --help     This help
   -V, --version  Version
 
 Exit codes of doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
-  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `stonewave update` uses 3 for \"refused\".
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `status --demo` is not affected: it only shows made-up screens and runs anywhere.
+  `stonewave update` uses 3 for \"refused\".
 
 Recording (screenshots and GIFs):
   --autoplay       Answer prompts by itself
@@ -152,6 +220,10 @@ Recording (screenshots and GIFs):
   --width <cols>   Width when output is not a terminal (default 80)
   --seed <n>       Same demo code and words every time
 ";
+
+fn help_text(lang: Lang) -> (&'static str, &'static str) {
+    lang.pick((HELP_STATUS_DE, HELP_DE), (HELP_STATUS_EN, HELP_EN))
+}
 
 fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
@@ -340,7 +412,7 @@ fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
 
 /// The platform check of the commands that look at a Linux server: `doctor`, `status`, `setup`, `revoke`, `server updates` (and
 /// `server logs`, which asks after its own checks of the command line). `None` on Linux and for the commands that are for any machine.
-fn server_gate(args: &Args) -> Option<ExitCode> {
+fn server_gate(args: &Args, lang: Lang) -> Option<ExitCode> {
     let schema = match args.command {
         Command::Doctor if args.health => Some(health_checks::SCHEMA),
         // `doctor` and `status` have no schema name yet
@@ -352,23 +424,24 @@ fn server_gate(args: &Args) -> Option<ExitCode> {
     if args.demo {
         return None;
     }
-    platform::gate_here(args.json, schema)
+    platform::gate_here(args.json, schema, lang)
 }
 
 /// `stonewave server logs [<service>] [--since 1h] [--errors] [--json]`. Exit code 0 also when the journal may not be read: that is one
 /// sentence, not a failure. 2 is a wrong command line.
-fn server_logs(args: &Args) -> ExitCode {
-    let since = match logs::Since::parse(args.since.as_deref().unwrap_or(logs::DEFAULT_SINCE)) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "stonewave: {e}
+fn server_logs(args: &Args, lang: Lang) -> ExitCode {
+    let since =
+        match logs::Since::parse_in(args.since.as_deref().unwrap_or(logs::DEFAULT_SINCE), lang) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "stonewave: {e}
 Try `stonewave --help`."
-            );
-            return ExitCode::from(2);
-        }
-    };
-    let scope = match args.unit.as_deref().map(logs::valid_unit) {
+                );
+                return ExitCode::from(2);
+            }
+        };
+    let scope = match args.unit.as_deref().map(|u| logs::valid_unit_in(u, lang)) {
         None => logs::Scope::System,
         Some(Ok(u)) => logs::Scope::Unit(u),
         Some(Err(e)) => {
@@ -380,7 +453,7 @@ Try `stonewave --help`."
         }
     };
     // the command line is right; now: is this a server at all?
-    if let Some(code) = platform::gate_here(args.json, Some(logs::SCHEMA)) {
+    if let Some(code) = platform::gate_here(args.json, Some(logs::SCHEMA), lang) {
         return code;
     }
     let own_files = [setup::DAEMON_DROPIN, setup::SSHD_DROPIN]
@@ -421,7 +494,7 @@ Try `stonewave --help`."
             )
         );
     } else {
-        print!("{}", logs::to_text(&name, since, args.errors, &parts));
+        print!("{}", logs::to_text(&name, since, args.errors, &parts, lang));
     }
     ExitCode::SUCCESS
 }
@@ -430,54 +503,38 @@ fn env_url(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// What `stonewave [--plain] [--lang de|en] [agents]` asks for: the menu. None for any other words.
+/// What `stonewave [--plain] [agents]` asks for: the menu. None for any other words. (`--lang` is global: `main` has taken it out before.)
 #[derive(Debug, PartialEq, Eq)]
 struct MenuRequest {
     plain: bool,
-    lang: Option<agent::menu::Lang>,
     agents: bool,
 }
 
-fn menu_request(raw: &[String]) -> Result<Option<MenuRequest>, String> {
+fn menu_request(raw: &[String]) -> Option<MenuRequest> {
     let mut plain = false;
-    let mut lang = None;
-    let mut lang_error = None;
     let mut words: Vec<&str> = Vec::new();
-    let mut it = raw.iter();
-    while let Some(a) = it.next() {
-        let (flag, inline) = match a.split_once('=') {
-            Some(("--lang", v)) => ("--lang", Some(v.to_owned())),
-            _ => (a.as_str(), None),
-        };
-        match flag {
+    for a in raw {
+        match a.as_str() {
             "--plain" => plain = true,
-            "--lang" => match inline.or_else(|| it.next().cloned()) {
-                None => lang_error = Some("--lang needs a value".to_owned()),
-                Some(v) => match agent::menu::Lang::parse(&v) {
-                    Some(l) => lang = Some(l),
-                    None => lang_error = Some("--lang: de or en".to_owned()),
-                },
-            },
             _ => words.push(a.as_str()),
         }
     }
     let agents = words == ["agents"];
-    if !(words.is_empty() || agents) {
-        return Ok(None);
-    }
-    match lang_error {
-        Some(e) => Err(e),
-        None => Ok(Some(MenuRequest {
-            plain,
-            lang,
-            agents,
-        })),
-    }
+    (words.is_empty() || agents).then_some(MenuRequest { plain, agents })
 }
 
 fn main() -> ExitCode {
-    // `stonewave agent ...` has its own words and options
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    // `--lang` is global: before or after the command, for every command
+    let (raw, asked) = match lang::take(raw) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("stonewave: {e}\nTry `stonewave --help`.");
+            return ExitCode::from(2);
+        }
+    };
+    let lang = asked.unwrap_or_default();
+    // `stonewave agent ...` has its own words and options
     let raw = match expand_server(raw) {
         Ok(r) => r,
         Err(e) => {
@@ -489,7 +546,7 @@ Try `stonewave --help`."
         }
     };
     if raw.first().map(String::as_str) == Some("agent") {
-        return agent::main(&raw[1..]);
+        return agent::main(&raw[1..], lang);
     }
     // `stonewave update` has its own words and options
     if raw.first().map(String::as_str) == Some("update") {
@@ -503,38 +560,30 @@ Try `stonewave --help`."
         return agent::signin::main(&raw);
     }
     // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
-    match menu_request(&raw) {
-        Err(e) => {
-            eprintln!("stonewave: {e}\nTry `stonewave --help`.");
-            return ExitCode::from(2);
+    if let Some(req) = menu_request(&raw) {
+        use crossterm::tty::IsTty;
+        let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
+        // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu)
+        if req.plain {
+            return if req.agents {
+                agent::menu::main(false, lang)
+            } else {
+                agent::menu::start_main(lang)
+            };
         }
-        Ok(Some(req)) => {
-            use crossterm::tty::IsTty;
-            let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
-            let lang = req.lang.unwrap_or_default();
-            // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu)
-            if req.plain {
-                return if req.agents {
-                    agent::menu::main(false, lang)
-                } else {
-                    agent::menu::start_main(lang)
-                };
+        if on_terminal {
+            // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
+            if asked == Some(Lang::En) {
+                eprintln!(
+                    "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\nTry `stonewave --help`."
+                );
+                return ExitCode::from(2);
             }
-            if on_terminal {
-                // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
-                if req.lang == Some(agent::menu::Lang::En) {
-                    eprintln!(
-                        "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\nTry `stonewave --help`."
-                    );
-                    return ExitCode::from(2);
-                }
-                return agent::tui::main(req.agents);
-            }
-            if req.agents {
-                return agent::menu::main(false, lang);
-            }
+            return agent::tui::main(req.agents);
         }
-        Ok(None) => {}
+        if req.agents {
+            return agent::menu::main(false, lang);
+        }
     }
     let args = match parse(raw) {
         Ok(a) => a,
@@ -544,15 +593,19 @@ Try `stonewave --help`."
         }
     };
     // not a Linux server: one calm line and exit code 4, before any check runs (a wrong command line above stays exit 2)
-    if let Some(code) = server_gate(&args) {
+    if let Some(code) = server_gate(&args, lang) {
         return code;
     }
     match args.command {
         Command::Help => {
-            println!("stonewave {VERSION} · early build\n");
-            println!("{HELP_STATUS}");
+            let (status, help) = help_text(lang);
+            println!(
+                "stonewave {VERSION} · {}\n",
+                lang.pick("frühe Version", "early build")
+            );
+            println!("{status}");
             println!();
-            print!("{HELP}");
+            print!("{help}");
             return ExitCode::SUCCESS;
         }
         Command::Version => {
@@ -589,11 +642,11 @@ Try `stonewave --help`."
             if args.json {
                 println!("{}", updates::to_json(&host.name, root, now, &areas));
             } else {
-                print!("{}", updates::to_text(&host.name, &areas));
+                print!("{}", updates::to_text(&host.name, &areas, lang));
             }
             return ExitCode::from(updates::exit_code(&areas));
         }
-        Command::ServerLogs => return server_logs(&args),
+        Command::ServerLogs => return server_logs(&args, lang),
         Command::Status if args.json => return status::print_json(),
         Command::Daemon => return daemon::run_daemon(),
         Command::AgentShell => return daemon::run_agent_shell(),
@@ -666,7 +719,7 @@ Try `stonewave --help`."
             )
         }
         Command::Status if args.demo => flow::status(&mut term, &host),
-        Command::Status => status::show(&mut term, &host),
+        Command::Status => status::show(&mut term, &host, lang),
         Command::Revoke => setup_flow::revoke(
             &mut term,
             &host,
@@ -685,7 +738,7 @@ Try `stonewave --help`."
             },
         ),
         Command::Banner => flow::banner_only(&mut term),
-        Command::Doctor => flow::doctor(&mut term, &host),
+        Command::Doctor => flow::doctor(&mut term, &host, lang),
         Command::Help
         | Command::Version
         | Command::Daemon
@@ -790,37 +843,60 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_request_reads_plain_and_lang() {
-        use agent::menu::Lang;
+    fn the_menu_request_reads_plain_and_the_agents_word() {
         let r = |a: &[&str]| menu_request(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-        let req = |plain, lang, agents| {
-            Ok(Some(MenuRequest {
-                plain,
-                lang,
-                agents,
-            }))
-        };
-        assert_eq!(r(&[]), req(false, None, false));
-        assert_eq!(r(&["--plain"]), req(true, None, false));
-        assert_eq!(
-            r(&["--plain", "--lang", "en"]),
-            req(true, Some(Lang::En), false)
-        );
-        assert_eq!(
-            r(&["--lang=de", "agents", "--plain"]),
-            req(true, Some(Lang::De), true)
-        );
-        assert_eq!(
-            r(&["--plain", "--lang", "fr"]),
-            Err("--lang: de or en".into())
-        );
-        assert_eq!(
-            r(&["--plain", "--lang"]),
-            Err("--lang needs a value".into())
-        );
-        // other commands are not the menu, and `--lang` is no option for them
-        assert_eq!(r(&["status", "--lang", "fr"]), Ok(None));
+        let req = |plain, agents| Some(MenuRequest { plain, agents });
+        assert_eq!(r(&[]), req(false, false));
+        assert_eq!(r(&["--plain"]), req(true, false));
+        assert_eq!(r(&["agents", "--plain"]), req(true, true));
+        // other commands are not the menu
+        assert_eq!(r(&["status"]), None);
+    }
+
+    #[test]
+    fn lang_is_global_the_parser_never_sees_it() {
+        let w = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        // taken out first, wherever it stands, for every command
+        for raw in [
+            w(&["--lang", "en", "status"]),
+            w(&["status", "--lang", "en"]),
+            w(&["status", "--lang=en"]),
+        ] {
+            let (rest, lang) = lang::take(raw).unwrap();
+            assert_eq!(lang, Some(Lang::En));
+            assert_eq!(
+                p(&rest.iter().map(String::as_str).collect::<Vec<_>>())
+                    .unwrap()
+                    .command,
+                Command::Status
+            );
+        }
+        let (rest, lang) = lang::take(w(&["server", "--lang", "en", "updates"])).unwrap();
+        assert_eq!(lang, Some(Lang::En));
+        assert_eq!(expand_server(rest).unwrap(), ["server-updates"]);
+        // the parser itself does not know it
         assert!(p(&["status", "--lang", "en"]).is_err());
+    }
+
+    #[test]
+    fn german_help_by_default_english_on_request() {
+        let (st_de, de) = help_text(Lang::De);
+        let (st_en, en) = help_text(Lang::En);
+        assert!(de.starts_with("Aufruf: stonewave") && en.starts_with("Usage: stonewave"));
+        assert!(st_de.starts_with("Echt (") && st_en.starts_with("Real ("));
+        // the same commands in both, in the same order
+        let words = |h: &str| -> Vec<String> {
+            h.lines()
+                .take_while(|l| !l.starts_with("Exit"))
+                .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+                .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(words(de), words(en));
+        // `status --demo` is not under the "not a server" rule, said in both languages
+        assert!(de.contains("`status --demo` ist davon nicht betroffen"));
+        assert!(en.contains("`status --demo` is not affected"));
+        assert!(de.contains("--lang <de|en>") && en.contains("--lang <de|en>"));
     }
     #[test]
     fn server_names_are_the_old_commands() {

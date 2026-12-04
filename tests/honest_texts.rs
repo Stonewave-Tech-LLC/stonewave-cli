@@ -134,7 +134,9 @@ fn exists(home: &Path, words: &[String]) -> bool {
     let mut args: Vec<&str> = words.iter().map(String::as_str).collect();
     args.push("--help");
     let o = stonewave(home, &args);
-    o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Usage: stonewave")
+    // the help is German unless `--lang en` is given: "Aufruf: stonewave ..." (the help of `agent` and `update` is still English)
+    let out = String::from_utf8_lossy(&o.stdout);
+    o.status.success() && (out.contains("Usage: stonewave") || out.contains("Aufruf: stonewave"))
 }
 
 fn check_all(home: &Path, what: &str, text: &str) {
@@ -221,7 +223,7 @@ fn every_command_named_in_the_program_text_exists() {
 #[test]
 fn the_help_says_what_is_real_and_what_is_a_demo() {
     let home = Scratch::new("help");
-    let o = stonewave(&home.0, &["--help"]);
+    let o = stonewave(&home.0, &["--help", "--lang", "en"]);
     let t = text_of(&o);
     assert!(!t.contains("the rest is a demo"), "{t}");
     for real in [
@@ -260,6 +262,21 @@ fn the_help_says_what_is_real_and_what_is_a_demo() {
     assert!(
         !demo.contains("doctor") && !demo.contains("revoke"),
         "{demo}"
+    );
+    // the German help (the default) lists the same real commands and the same demos
+    let de = text_of(&stonewave(&home.0, &["--help"]));
+    let de_real = de
+        .lines()
+        .find(|l| l.starts_with("Echt ("))
+        .expect("a German real line");
+    assert_eq!(de_real.split_once("):").unwrap().1, listed);
+    let de_demo = de
+        .lines()
+        .find(|l| l.starts_with("Nur Demo ("))
+        .expect("a German demo line");
+    assert_eq!(
+        de_demo.split_once("):").unwrap().1,
+        demo.split_once("):").unwrap().1
     );
     // the connect demo no longer shows a command that does not exist
     let d = stonewave(
@@ -325,13 +342,10 @@ fn plain_is_german_by_default_and_english_when_asked() {
     let bad = stonewave(&home.0, &["--plain", "--lang", "fr"]);
     assert_eq!(bad.status.code(), Some(2));
     assert!(text_of(&bad).contains("--lang: de or en"));
-    // `--lang` belongs to the plain menu; elsewhere it is still an unknown option
-    assert_eq!(
-        stonewave(&home.0, &["status", "--lang", "en"])
-            .status
-            .code(),
-        Some(2)
-    );
+    // `--lang` is global: every command takes it, before or after the command (here: not a wrong command line, so not exit 2)
+    for args in [["status", "--lang", "en"], ["--lang", "en", "status"]] {
+        assert_ne!(stonewave(&home.0, &args).status.code(), Some(2), "{args:?}");
+    }
 }
 
 #[test]
