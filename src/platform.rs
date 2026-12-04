@@ -8,6 +8,8 @@
 
 use std::io::Write;
 
+use crate::lang::Lang;
+
 /// Exit code 4: this command is not for this machine ("hier nicht zuständig"). It is not a finding (1), not a wrong command line (2) and not
 /// the refusal of `stonewave update` (3).
 pub const EXIT_NOT_HERE: u8 = 4;
@@ -48,18 +50,33 @@ impl Os {
         }
     }
 
-    /// The calm sentence for a system that is not a Linux server; `None` on Linux.
+    /// The calm sentence for a system that is not a Linux server, in German; `None` on Linux. This is the sentence of the JSON, which does
+    /// not depend on `--lang`.
     pub fn message(&self) -> Option<&'static str> {
-        match self {
-            Os::Linux => None,
-            Os::Windows => Some(
+        self.message_in(Lang::De)
+    }
+
+    /// The same calm sentence in the language of the text output (`--lang`).
+    pub fn message_in(&self, lang: Lang) -> Option<&'static str> {
+        match (self, lang) {
+            (Os::Linux, _) => None,
+            (Os::Windows, Lang::De) => Some(
                 "Das ist ein Windows-PC. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`).",
             ),
-            Os::Mac => Some(
+            (Os::Mac, Lang::De) => Some(
                 "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`).",
             ),
-            Os::Other(_) => Some(
+            (Os::Other(_), Lang::De) => Some(
                 "Das ist kein Linux-Server. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`).",
+            ),
+            (Os::Windows, Lang::En) => Some(
+                "This is a Windows PC. Server commands are for Linux servers; here you connect agents (`stonewave agents`).",
+            ),
+            (Os::Mac, Lang::En) => Some(
+                "This is a Mac. Server commands are for Linux servers; here you connect agents (`stonewave agents`).",
+            ),
+            (Os::Other(_), Lang::En) => Some(
+                "This is not a Linux server. Server commands are for Linux servers; here you connect agents (`stonewave agents`).",
             ),
         }
     }
@@ -79,9 +96,15 @@ pub fn not_here_json(os: &Os, schema: Option<&str>) -> serde_json::Value {
 }
 
 /// Asked first by every server command. On Linux: `None`, the command goes on. Elsewhere: prints the one line (or the JSON object) to `out`
-/// and returns the exit code to end with, [`EXIT_NOT_HERE`]. Nothing else runs.
-pub fn gate(os: &Os, json: bool, schema: Option<&str>, out: &mut impl Write) -> Option<u8> {
-    let message = os.message()?;
+/// and returns the exit code to end with, [`EXIT_NOT_HERE`]. Nothing else runs. The text is in `lang`; the JSON is the same in both.
+pub fn gate(
+    os: &Os,
+    json: bool,
+    schema: Option<&str>,
+    lang: Lang,
+    out: &mut impl Write,
+) -> Option<u8> {
+    let message = os.message_in(lang)?;
     // a reader that went away (`| head`) has nothing left to be told; the answer is the same
     let _ = if json {
         writeln!(out, "{}", not_here_json(os, schema))
@@ -92,9 +115,15 @@ pub fn gate(os: &Os, json: bool, schema: Option<&str>, out: &mut impl Write) -> 
 }
 
 /// [`gate`] for the machine this runs on, printing to stdout.
-pub fn gate_here(json: bool, schema: Option<&str>) -> Option<std::process::ExitCode> {
-    gate(&Os::current(), json, schema, &mut std::io::stdout().lock())
-        .map(std::process::ExitCode::from)
+pub fn gate_here(json: bool, schema: Option<&str>, lang: Lang) -> Option<std::process::ExitCode> {
+    gate(
+        &Os::current(),
+        json,
+        schema,
+        lang,
+        &mut std::io::stdout().lock(),
+    )
+    .map(std::process::ExitCode::from)
 }
 
 #[cfg(test)]
@@ -102,9 +131,40 @@ mod tests {
     use super::*;
 
     fn run(os: &Os, json: bool, schema: Option<&str>) -> (Option<u8>, String) {
+        run_in(os, json, schema, Lang::De)
+    }
+
+    fn run_in(os: &Os, json: bool, schema: Option<&str>, lang: Lang) -> (Option<u8>, String) {
         let mut out = Vec::new();
-        let code = gate(os, json, schema, &mut out);
+        let code = gate(os, json, schema, lang, &mut out);
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn english_on_request_and_the_json_stays_german() {
+        let (code, out) = run_in(&Os::Windows, false, None, Lang::En);
+        assert_eq!(code, Some(4));
+        assert_eq!(
+            out,
+            "This is a Windows PC. Server commands are for Linux servers; here you connect agents (`stonewave agents`).
+"
+        );
+        let (_, mac) = run_in(&Os::Mac, false, None, Lang::En);
+        assert!(mac.starts_with("This is a Mac. Server commands"), "{mac}");
+        let (_, other) = run_in(&Os::from_name("freebsd"), false, None, Lang::En);
+        assert!(other.starts_with("This is not a Linux server."), "{other}");
+        for os in [Os::Windows, Os::Mac, Os::from_name("freebsd")] {
+            assert_eq!(
+                run_in(&os, true, Some("x/1"), Lang::En),
+                run_in(&os, true, Some("x/1"), Lang::De),
+                "the JSON does not depend on --lang"
+            );
+            assert!(
+                os.message_in(Lang::En)
+                    .unwrap()
+                    .contains("`stonewave agents`")
+            );
+        }
     }
 
     #[test]

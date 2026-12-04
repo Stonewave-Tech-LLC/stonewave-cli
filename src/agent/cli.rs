@@ -23,7 +23,7 @@ Options:
   --name <name>         connect: suggest a name for the agent on the confirmation page
   --no-station          connect: do not offer the wake service
   --no-browser          connect: do not open the browser, only show the link and the code
-  --lang <de|en>        connect: the language of the sign-in screens (default: from your locale)
+  --lang <de|en>        the language of all text, for every command, before or after it (default: de, German; the locale is not asked)
   --yes                 connect: set up the wake service without asking; disconnect: do not ask
   --keep-remote         disconnect: only clean up here; the key keeps working in Wave until someone revokes it
   --json                status: machine-readable output
@@ -65,8 +65,6 @@ pub struct Args {
     pub no_anim: bool,
     /// `connect`: do not open the browser.
     pub no_browser: bool,
-    /// `connect`: the language of the sign-in screens (`de` or `en`); none: from the locale.
-    pub lang: Option<bool>,
     /// `run`: the command after `--`.
     pub cmd: Vec<String>,
 }
@@ -92,7 +90,6 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
         keep_remote: false,
         no_anim: false,
         no_browser: false,
-        lang: None,
         cmd: Vec::new(),
     };
     let mut sub_set = false;
@@ -182,15 +179,6 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                 a.no_browser = true;
                 used.push("--no-browser");
             }
-            "--lang" => {
-                let v = value("--lang")?;
-                a.lang = Some(match v.as_str() {
-                    "de" => true,
-                    "en" => false,
-                    _ => return Err("--lang: de or en".into()),
-                });
-                used.push("--lang");
-            }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             word if !sub_set => {
                 a.sub = match word {
@@ -223,7 +211,6 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             "--account",
             "--wave",
             "--no-browser",
-            "--lang",
         ],
         Sub::Status => &["--json", "--agent", "--wave"],
         Sub::Rotate => &["--agent", "--wave"],
@@ -330,5 +317,8 @@ mod tests {
         assert_eq!(p(&["--help"]).unwrap().sub, Sub::Help);
         assert_eq!(p(&["connect", "--help"]).unwrap().sub, Sub::Help);
         assert!(HELP.contains("stonewave agent run"));
+        // `--lang` is global: `main` takes it out before this parser runs, so the parser does not know it
+        assert!(p(&["connect", "--lang", "en"]).is_err());
+        assert!(HELP.contains("--lang <de|en>") && HELP.contains("default: de"));
     }
 }

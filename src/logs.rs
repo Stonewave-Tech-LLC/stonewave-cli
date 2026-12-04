@@ -5,13 +5,15 @@
 //!   when it does not have one of those shapes. It runs with the deadline and the output cap of the health checks (`Probe::run_checked`).
 //! * Lines and time are limited ([`MAX_LINES`], [`MAX_SINCE_MINUTES`]); control characters are replaced. The journal is read with a
 //!   time and size bound and **blacked out first, cut afterwards**: no `--lines` window is applied before the redaction.
-//! * What this user may not read is one German sentence ("nicht lesbar", with the reason), not an error.
+//! * What this user may not read is one sentence ("nicht lesbar" / "not readable", with the reason), not an error. The sentences in the
+//!   JSON are German; the text says them in the language of `--lang` (German by default).
 //! * For the agent, [`own_service`] reads **only** our own service: the units [`OWN_UNITS`] and the files in [`OWN_LOG_DIR`], with the
 //!   secrets blacked out ([`crate::redact`]) before a line is returned. The caller names nothing.
 
 use serde_json::{Value, json};
 
 use crate::doctor::{Probe, Ran};
+use crate::lang::Lang;
 use crate::redact::Redactor;
 
 /// The schema name of the JSON. Changes that break readers get a new number.
@@ -49,13 +51,22 @@ pub struct Since {
 }
 
 impl Since {
-    /// `30m`, `1h`, `2d`: a number from 1, and one letter. At most seven days.
+    /// `30m`, `1h`, `2d`: a number from 1, and one letter. At most seven days. The refusal is in English.
     pub fn parse(text: &str) -> Result<Since, String> {
-        let bad = || {
-            format!(
+        Since::parse_in(text, Lang::En)
+    }
+
+    /// [`Since::parse`], with the refusal in the language of the person's text.
+    pub fn parse_in(text: &str, lang: Lang) -> Result<Since, String> {
+        let bad = || match lang {
+            Lang::De => format!(
+                "--since: \"{}\" ist keine Zeitangabe (nimm 30m, 1h oder 2d, höchstens 7d)",
+                shown(text)
+            ),
+            Lang::En => format!(
                 "--since: \"{}\" is not a time (use 30m, 1h or 2d, up to 7d)",
                 shown(text)
-            )
+            ),
         };
         // char-safe: the last character may be more than one byte
         let Some(last) = text.chars().last() else {
@@ -111,6 +122,11 @@ fn shown(text: &str) -> String {
 /// A unit name as the person typed it: letters, digits and `_ . @ -`, starting with a letter or digit, at most 64 characters. No pattern
 /// characters, no spaces, nothing that `journalctl` could take for an option.
 pub fn valid_unit(text: &str) -> Result<String, String> {
+    valid_unit_in(text, Lang::En)
+}
+
+/// [`valid_unit`], with the refusal in the language of the person's text.
+pub fn valid_unit_in(text: &str, lang: Lang) -> Result<String, String> {
     let ok = !text.is_empty()
         && text.len() <= 64
         && text
@@ -123,10 +139,16 @@ pub fn valid_unit(text: &str) -> Result<String, String> {
     if ok {
         Ok(text.to_owned())
     } else {
-        Err(format!(
-            "\"{}\" is not a service name (letters, digits and _ . @ - only)",
-            shown(text)
-        ))
+        Err(match lang {
+            Lang::De => format!(
+                "\"{}\" ist kein Dienstname (nur Buchstaben, Ziffern und _ . @ -)",
+                shown(text)
+            ),
+            Lang::En => format!(
+                "\"{}\" is not a service name (letters, digits and _ . @ - only)",
+                shown(text)
+            ),
+        })
     }
 }
 
@@ -289,6 +311,11 @@ const NOT_ALLOWED: &str = "Der Aufruf von journalctl hatte keine erlaubte Form (
 const NO_JOURNALCTL: &str = "journalctl hat nicht geantwortet (es fehlt, oder es war zu langsam). Das Journal gibt es nur auf Linux mit systemd.";
 const NO_RIGHT: &str = "Dieser Benutzer darf das Journal nicht lesen. Das dürfen nur root und Mitglieder der Gruppen systemd-journal oder adm.";
 
+const JOURNALCTL_FAILED: &str = "journalctl hat mit einem Fehler geendet.";
+/// What stands before the first line journalctl said on its error output.
+const JOURNALCTL_SAYS: &str = "journalctl meldet: ";
+const ONLY_OWN: &str = "Es sind nur die eigenen Einträge dieses Benutzers sichtbar.";
+
 /// What `journalctl` printed, as a part: lines, or a sentence about why not.
 fn interpret(id: &str, ran: &Ran, scope: &Scope, redact: bool) -> Part {
     let both = format!("{}\n{}", ran.stderr, ran.stdout).to_lowercase();
@@ -315,9 +342,9 @@ fn interpret(id: &str, ran: &Ran, scope: &Scope, redact: bool) -> Part {
             .map(sanitize)
             .unwrap_or_default();
         let reason = if why.is_empty() {
-            "journalctl hat mit einem Fehler geendet.".to_owned()
+            JOURNALCTL_FAILED.to_owned()
         } else {
-            format!("journalctl meldet: {why}")
+            format!("{JOURNALCTL_SAYS}{why}")
         };
         return Part::unreadable(id, "journal", &reason);
     }
@@ -327,8 +354,7 @@ fn interpret(id: &str, ran: &Ran, scope: &Scope, redact: bool) -> Part {
         kind: "journal",
         readable: true,
         reason: None,
-        note: hint
-            .then(|| "Es sind nur die eigenen Einträge dieses Benutzers sichtbar.".to_owned()),
+        note: hint.then(|| ONLY_OWN.to_owned()),
         lines,
         redacted,
     }
@@ -682,29 +708,114 @@ pub fn journal_note(parts: &[Part]) -> Option<&'static str> {
         .then_some("Das Journal ist für diesen Benutzer nicht lesbar: Es kommen nur die Dateien in /var/log/stonewave/ zurück (audit.jsonl, und die Logs der eigenen Dienste, wenn `sudo stonewave setup --own-logs` sie dort ablegt).")
 }
 
-/// Plain German text for the person at the server.
-pub fn to_text(scope_name: &str, since: Since, errors: bool, parts: &[Part]) -> String {
-    let mut out = format!(
-        "Logs · {scope_name} · letzte {}{}\n",
-        since.label(),
-        if errors { " · nur Fehler" } else { "" }
-    );
+/// The same sentence in English, for `--lang en`. The reasons and notes in a [`Part`] are German (they are in the JSON, which does not
+/// change with the language); the text for people says them in its own language. A reason that is not in this table is shown as it is.
+const SENTENCES: &[(&str, &str)] = &[
+    (
+        NOT_ALLOWED,
+        "The call to journalctl did not have an allowed form (internal error).",
+    ),
+    (
+        NO_JOURNALCTL,
+        "journalctl did not answer (it is missing, or it was too slow). The journal exists only on Linux with systemd.",
+    ),
+    (
+        NO_RIGHT,
+        "This user may not read the journal. Only root and members of the groups systemd-journal or adm may.",
+    ),
+    (JOURNALCTL_FAILED, "journalctl ended with an error."),
+    (
+        ROOT_ONLY,
+        "Only root can read this log file. Run the command with sudo.",
+    ),
+    (ONLY_OWN, "Only this user's own entries are visible."),
+    (
+        "Den Ordner gibt es auf diesem Server nicht.",
+        "This folder does not exist on this server.",
+    ),
+    (
+        "Dieser Benutzer darf den Ordner nicht lesen.",
+        "This user may not read the folder.",
+    ),
+    (
+        "Der Ordner lässt sich nicht lesen.",
+        "The folder cannot be read.",
+    ),
+    (
+        "Der Dateiname ist nicht erlaubt.",
+        "The file name is not allowed.",
+    ),
+    (
+        "Dieser Benutzer darf die Datei nicht lesen.",
+        "This user may not read the file.",
+    ),
+    (
+        "Die Datei lässt sich nicht öffnen.",
+        "The file cannot be opened.",
+    ),
+    (
+        "Die Datei lässt sich nicht ansehen.",
+        "The file cannot be looked at.",
+    ),
+    ("Das ist keine einfache Datei.", "This is not a plain file."),
+    (
+        "Die Datei lässt sich nicht lesen.",
+        "The file cannot be read.",
+    ),
+];
+
+/// A reason or a note of a [`Part`] in the language of the text.
+fn said(sentence: &str, lang: Lang) -> String {
+    if lang == Lang::De {
+        return sentence.to_owned();
+    }
+    if let Some(&(_, en)) = SENTENCES.iter().find(|(de, _)| *de == sentence) {
+        return en.to_owned();
+    }
+    match sentence.strip_prefix(JOURNALCTL_SAYS) {
+        Some(why) => format!("journalctl says: {why}"),
+        None => sentence.to_owned(),
+    }
+}
+
+/// Plain text for the person at the server, in German or English. The log lines are the machine's own words, in both.
+pub fn to_text(scope_name: &str, since: Since, errors: bool, parts: &[Part], lang: Lang) -> String {
+    let mut out = match lang {
+        Lang::De => format!(
+            "Logs · {scope_name} · letzte {}{}\n",
+            since.label(),
+            if errors { " · nur Fehler" } else { "" }
+        ),
+        Lang::En => format!(
+            "Logs · {scope_name} · last {}{}\n",
+            since.label(),
+            if errors { " · errors only" } else { "" }
+        ),
+    };
     for part in parts {
         if let Some(why) = &part.reason {
-            out.push_str(&format!("\nnicht lesbar: {why}\n"));
+            out.push_str(&format!(
+                "\n{}: {}\n",
+                lang.pick("nicht lesbar", "not readable"),
+                said(why, lang)
+            ));
             if part.reason.as_deref() == Some(NO_RIGHT) {
-                out.push_str("Mit `sudo stonewave server logs` geht es als root.\n");
+                out.push_str(lang.pick(
+                    "Mit `sudo stonewave server logs` geht es als root.\n",
+                    "As root it works: `sudo stonewave server logs`.\n",
+                ));
             }
             continue;
         }
         if let Some(note) = &part.note {
-            out.push_str(&format!("\n{note}\n"));
+            out.push_str(&format!("\n{}\n", said(note, lang)));
         }
         if part.lines.is_empty() {
-            out.push_str(if errors {
-                "\nKeine Fehler in diesem Zeitraum.\n"
-            } else {
-                "\nKeine Einträge in diesem Zeitraum.\n"
+            out.push_str(match (errors, lang) {
+                (true, Lang::De) => "\nKeine Fehler in diesem Zeitraum.\n",
+                (false, Lang::De) => "\nKeine Einträge in diesem Zeitraum.\n",
+                (true, Lang::En) => "\nNo errors in this period.\n",
+                (false, Lang::En) => "\nNo entries in this period.\n",
             });
         } else {
             out.push('\n');
@@ -1040,12 +1151,27 @@ mod tests {
                 Since::parse("1h").unwrap(),
                 true,
                 std::slice::from_ref(p),
+                Lang::De,
             );
             assert!(
                 text.contains("nicht lesbar: Dieser Benutzer darf"),
                 "{text}"
             );
             assert!(text.contains("sudo stonewave server logs"));
+            // the same in English: no German word is left in it
+            let en = to_text(
+                "nginx",
+                Since::parse("1h").unwrap(),
+                true,
+                std::slice::from_ref(p),
+                Lang::En,
+            );
+            assert!(
+                en.contains("not readable: This user may not read the journal."),
+                "{en}"
+            );
+            assert!(en.contains("As root it works: `sudo stonewave server logs`."));
+            assert!(!en.contains("Benutzer") && !en.contains("lesbar"), "{en}");
         }
         // the hint with some own lines: readable, with the remark
         let some = Ran {
@@ -1070,8 +1196,21 @@ mod tests {
             Since::parse("1h").unwrap(),
             true,
             std::slice::from_ref(p),
+            Lang::De,
         );
         assert!(t.contains("Keine Fehler in diesem Zeitraum."));
+        let t = to_text(
+            "journal",
+            Since::parse("1h").unwrap(),
+            true,
+            std::slice::from_ref(p),
+            Lang::En,
+        );
+        assert!(t.contains("No errors in this period."), "{t}");
+        assert!(
+            t.starts_with("Logs · journal · last 1h · errors only"),
+            "{t}"
+        );
         let failed = Fake::default().answer(
             "journalctl",
             Ran {
@@ -1360,5 +1499,118 @@ mod tests {
             f.reason.as_deref(),
             Some("Diese Log-Datei kann nur root lesen. Starte den Befehl mit sudo.")
         );
+    }
+
+    /// A sentence of the English text for each German reason or note a part can carry; none is left German under `--lang en`.
+    #[test]
+    fn every_german_reason_has_an_english_sentence() {
+        let part = |reason: &str, note: Option<&str>| Part {
+            id: "x".into(),
+            kind: "journal",
+            readable: false,
+            reason: Some(reason.to_owned()),
+            note: note.map(str::to_owned),
+            lines: Vec::new(),
+            redacted: 0,
+        };
+        for (de, en) in SENTENCES {
+            assert_eq!(said(de, Lang::De), *de);
+            assert_eq!(said(de, Lang::En), *en);
+            assert_ne!(de, en);
+            // English words only: no umlaut and none of the German function words
+            assert!(!en.contains(['ä', 'ö', 'ü', 'ß']), "{en}");
+            for w in [" der ", " die ", " nicht ", " kann ", " darf "] {
+                assert!(!en.contains(w), "{en}");
+            }
+        }
+        // every reason the readers can produce
+        for reason in [
+            NOT_ALLOWED,
+            NO_JOURNALCTL,
+            NO_RIGHT,
+            JOURNALCTL_FAILED,
+            ROOT_ONLY,
+            ONLY_OWN,
+        ] {
+            assert!(
+                SENTENCES.iter().any(|(de, _)| *de == reason),
+                "{reason} has no English"
+            );
+        }
+        assert_eq!(
+            said("journalctl meldet: Failed to open: boom", Lang::En),
+            "journalctl says: Failed to open: boom"
+        );
+        let en = to_text(
+            "journal",
+            Since::parse("1h").unwrap(),
+            false,
+            &[part(ROOT_ONLY, None)],
+            Lang::En,
+        );
+        assert!(en.contains("Only root can read this log file."), "{en}");
+        // the JSON keeps its German sentence whatever the text says
+        assert_eq!(
+            part(ROOT_ONLY, None).json()["reason"],
+            Value::String(ROOT_ONLY.into())
+        );
+    }
+
+    #[test]
+    fn a_wrong_time_or_service_name_is_refused_in_the_language_of_the_text() {
+        assert!(
+            Since::parse_in("2x", Lang::De)
+                .unwrap_err()
+                .contains("ist keine Zeitangabe")
+        );
+        assert!(
+            Since::parse_in("2x", Lang::En)
+                .unwrap_err()
+                .contains("is not a time")
+        );
+        assert!(
+            valid_unit_in("a b", Lang::De)
+                .unwrap_err()
+                .contains("ist kein Dienstname")
+        );
+        assert!(
+            valid_unit_in("a b", Lang::En)
+                .unwrap_err()
+                .contains("is not a service name")
+        );
+    }
+
+    /// Rendered samples of the Linux text output in both languages (run with `--nocapture` to read them).
+    #[test]
+    fn samples_in_both_languages() {
+        let lines = |n: &str| Part {
+            id: n.into(),
+            kind: "journal",
+            readable: true,
+            reason: None,
+            note: Some(ONLY_OWN.into()),
+            lines: vec!["2026-12-03T10:00:00+0000 h me[1]: hello".into()],
+            redacted: 0,
+        };
+        let parts = [
+            lines("journal"),
+            Part::unreadable("stonewaved.log", "file", ROOT_ONLY),
+        ];
+        let since = Since::parse("2h").unwrap();
+        for lang in [Lang::De, Lang::En] {
+            let t = to_text("Journal", since, false, &parts, lang);
+            println!(
+                "--- logs, {}
+{t}",
+                lang.code()
+            );
+        }
+        let de = to_text("Journal", since, false, &parts, Lang::De);
+        let en = to_text("Journal", since, false, &parts, Lang::En);
+        assert!(
+            de.contains("letzte 2h") && de.contains("kann nur root lesen"),
+            "{de}"
+        );
+        assert!(en.contains("last 2h") && en.contains("Only this user's own entries"));
     }
 }

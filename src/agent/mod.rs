@@ -104,7 +104,8 @@ pub(crate) fn running_as_root() -> bool {
     }
 }
 
-pub fn main(raw: &[String]) -> ExitCode {
+/// `stonewave agent ...`. `lang` is the global `--lang`: German unless `--lang en` was given (the locale is not asked).
+pub fn main(raw: &[String], lang: crate::lang::Lang) -> ExitCode {
     // `stonewave agent station ...` has its own words and options
     if raw.first().map(String::as_str) == Some("station") {
         return station_cli::main(&raw[1..]);
@@ -175,13 +176,8 @@ pub fn main(raw: &[String]) -> ExitCode {
         _ => None,
     };
 
-    // the sign-in screens speak German when asked to (the menu does), or when the locale is German
-    let german = args.lang.unwrap_or_else(|| {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .iter()
-            .find_map(|v| env_url(v))
-            .is_some_and(|l| l.to_ascii_lowercase().starts_with("de"))
-    });
+    // the sign-in screens speak German unless `--lang en` asks for English (the locale is not asked)
+    let german = lang.is_de();
     crate::ui::set_german(german);
     let mut term = match term::Term::open(&term::Options {
         no_anim: args.no_anim,
