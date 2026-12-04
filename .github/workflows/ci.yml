@@ -372,3 +372,31 @@ jobs:
           test ! -e /etc/logrotate.d/stonewave-logs
           if sudo -u nobody cat /var/log/stonewave/stonewaved.log >/dev/null 2>&1; then echo "readable after revoke"; exit 1; fi
           echo "after revoke: files stay, root only, drop-ins and rotation gone"
+      - name: DIAGNOSTIC revoke after a real agent login, three rounds (temporary)
+        run: |
+          set -u
+          state() {
+            echo "--- $1"
+            uid=$(id -u stonewave-agent)
+            echo "ps:"; ps -o pid,ppid,stat,cmd -u stonewave-agent || true
+            echo "sessions:"; loginctl list-sessions --no-legend || true
+            echo "show-user:"; loginctl show-user stonewave-agent -p State -p Linger -p Sessions 2>&1 || true
+            echo "user@$uid: $(systemctl is-active "user@$uid.service" || true)"
+            systemctl status "user@$uid.service" --no-pager -n 5 2>&1 | head -15 || true
+            echo "KillUserProcesses config: $(grep -rh KillUserProcesses /etc/systemd/logind.conf /etc/systemd/logind.conf.d 2>/dev/null || echo default)"
+          }
+          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent -n sw.logs -V +1h "$RUNNER_TEMP/user.pub" || true
+          for i in 1 2 3; do
+            echo "======== round $i"
+            sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" >/dev/null 2>&1 || echo "setup exit: $?"
+            ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null || echo "login exit: $?"
+            sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
+            sleep 1
+            state "before revoke (round $i)"
+            rc=0; sudo stonewave revoke --yes > revoke-$i.txt 2>&1 || rc=$?
+            echo "revoke exit status: $rc"; sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' revoke-$i.txt | grep -a -i "agent sessions" -A2 || true
+            state "right after revoke (round $i)"
+            sleep 5
+            state "5 s after revoke (round $i)"
+          done
