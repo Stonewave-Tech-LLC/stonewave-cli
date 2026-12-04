@@ -223,6 +223,11 @@ pub enum Effect {
     },
     /// Reads the fleet from Wave (two GETs).
     FetchFleet,
+    /// Like `Capture`, for a command that asks Wave: it runs in the background and can be stopped (the menu keeps taking keys).
+    CaptureRead {
+        title: String,
+        args: Vec<String>,
+    },
     /// Opens a link of Wave's in the browser (nothing comes back).
     OpenLink {
         url: String,
@@ -232,11 +237,27 @@ pub enum Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Snapshot(Box<Snapshot>),
-    Output { code: i32, lines: Vec<String> },
-    Returned { code: i32 },
+    Output {
+        code: i32,
+        lines: Vec<String>,
+    },
+    Returned {
+        code: i32,
+    },
     Rooms(Result<Vec<Room>, String>),
     Done(Result<Vec<String>, String>),
     Fleet(Result<FleetView, FleetErr>),
+    /// The fleet read did not answer within the menu's time limit (it may still be running).
+    FleetSlow,
+    /// A background command did not answer within the menu's time limit (it has been stopped).
+    CaptureSlow,
+}
+
+/// A read of Wave that runs in the background while the menu keeps taking keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    Rooms,
+    Company,
 }
 
 /// What the menu is waiting for: how the next result is to be read.
@@ -855,6 +876,8 @@ pub struct App {
     pub stack: Vec<Screen>,
     pub notice: Option<(Level, String)>,
     pub busy: Option<String>,
+    /// While a background read of Wave runs (its busy line is shown): Esc, Left and q stop the waiting; other keys wait.
+    pub reading: Option<ReadKind>,
     pub quit: bool,
     /// Idle ticks to wait before the fleet is read again after a failed read (a frozen screen is the worst case, so no hammering).
     pub fleet_wait: u32,
@@ -882,6 +905,7 @@ impl App {
             stack: vec![Screen::Main { cursor: 0 }],
             notice: None,
             busy: None,
+            reading: None,
             fleet_wait: 0,
             quit: false,
             crest: None,
@@ -942,6 +966,13 @@ impl App {
             return vec![];
         }
         if self.busy.is_some() {
+            // a read of Wave runs in the background: leaving it is allowed at once (the key only stops the waiting)
+            if self.reading.is_some() && matches!(key, Key::Esc | Key::Left | Key::Char('q' | 'Q'))
+            {
+                self.reading = None;
+                self.busy = None;
+                self.awaiting = Await::Nothing;
+            }
             return vec![];
         }
         self.notice = None;
@@ -1026,12 +1057,15 @@ impl App {
                 State::SignedOut | State::Expired(_) => self.sign_in(),
             },
             Area::Company => match self.snap.sign_in {
-                State::SignedIn(_) => self.capture(
-                    "Firma",
-                    vec!["company".into(), "show".into()],
-                    Await::ShowAndRefresh("Firma".into()),
-                    "Die Firma wird gelesen …",
-                ),
+                State::SignedIn(_) => {
+                    self.awaiting = Await::ShowAndRefresh("Firma".into());
+                    self.busy = Some("Die Firma wird gelesen …".into());
+                    self.reading = Some(ReadKind::Company);
+                    vec![Effect::CaptureRead {
+                        title: "Firma".into(),
+                        args: vec!["company".into(), "show".into()],
+                    }]
+                }
                 _ => {
                     self.stack.push(Screen::Info(area));
                     vec![]
@@ -1043,11 +1077,8 @@ impl App {
                         cursor: 0,
                         link: None,
                     });
-                    // the first read shows a line while it runs; a later one just replaces what is there
+                    // the page says "wird gelesen" while the first read runs (not a busy line, so every key works)
                     self.fleet_wait = 0;
-                    if self.snap.fleet == FleetState::Unknown {
-                        self.busy = Some(words::FLEET_LOADING.into());
-                    }
                     vec![Effect::FetchFleet]
                 }
                 _ => {
@@ -1149,10 +1180,18 @@ impl App {
         }
     }
 
+    /// Whether somebody is signed in, for the loop: a late fleet answer without a sign-in is dropped.
+    pub fn signed_in(&self) -> bool {
+        matches!(self.snap.sign_in, State::SignedIn(_))
+    }
+
+    /// The fleet did not answer in time: one honest sentence, and the next idle tick (5 s) asks again.
+    fn fleet_slow(&mut self) {
+        self.fleet_wait = 0;
+        self.snap.fleet = FleetState::Failed(words::WAVE_SLOW.into());
+    }
+
     fn fleet_read(&mut self, r: Result<FleetView, FleetErr>) {
-        if self.busy.as_deref() == Some(words::FLEET_LOADING) {
-            self.busy = None;
-        }
         self.fleet_wait = if r.is_ok() { 0 } else { FLEET_RETRY_TICKS };
         self.snap.fleet = match r {
             Ok(f) => FleetState::Loaded(f),
@@ -2210,6 +2249,7 @@ impl App {
 
     fn fetch_rooms(&mut self, w: &Wizard) -> Vec<Effect> {
         self.awaiting = Await::Rooms;
+        self.reading = Some(ReadKind::Rooms);
         self.busy = Some("Die Räume werden von Wave geholt …".into());
         vec![Effect::FetchRooms {
             agent: w.agent(),
@@ -2256,9 +2296,14 @@ impl App {
             self.fleet_read(r);
             return vec![];
         }
+        if ev == Event::FleetSlow {
+            self.fleet_slow();
+            return vec![];
+        }
         let awaiting = std::mem::replace(&mut self.awaiting, Await::Nothing);
         if !matches!(ev, Event::Snapshot(_)) {
             self.busy = None;
+            self.reading = None;
         }
         match ev {
             Event::Snapshot(s) => {
@@ -2543,7 +2588,8 @@ impl App {
                 }
             },
             // read before the awaited result is looked at
-            Event::Fleet(_) => {}
+            Event::CaptureSlow => self.say(Level::Bad, words::WAVE_SLOW_ASK_AGAIN),
+            Event::Fleet(_) | Event::FleetSlow => {}
         }
         vec![]
     }

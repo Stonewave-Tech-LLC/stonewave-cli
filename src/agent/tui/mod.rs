@@ -32,6 +32,7 @@ use crate::style::ColorMode;
 
 pub mod model;
 pub mod profile;
+pub mod reads;
 pub mod report;
 pub mod service;
 pub mod start;
@@ -42,6 +43,7 @@ mod tests;
 
 use model::{App, Effect, Event, Key, KeyState, Room, Snapshot};
 use profile::Profile;
+use reads::{CaptureJob, FleetJob, Reads, RoomsJob};
 
 // ------------------------------------------------------------------ the machine behind the effects
 
@@ -52,19 +54,17 @@ pub trait World {
     fn capture(&mut self, args: &[String]) -> (i32, Vec<String>);
     /// Runs `stonewave <args>` with the terminal. The caller has left the full screen.
     fn interactive(&mut self, args: &[String]) -> i32;
-    fn rooms(
-        &mut self,
-        agent: &str,
-        key_env: Option<&str>,
-        wave_url: &str,
-    ) -> Result<Vec<Room>, String>;
+    /// The read of the rooms (asks Wave). Returned as a job, because it runs beside the menu and may take long.
+    fn rooms_job(&mut self, agent: &str, key_env: Option<&str>, wave_url: &str) -> RoomsJob;
+    /// Like `capture` for a command that asks Wave; it runs beside the menu and must stop (with its child) once the flag is set.
+    fn capture_job(&mut self, args: &[String]) -> CaptureJob;
     fn save_profile(&mut self, p: &Profile) -> Result<(), String>;
     fn install_service(&mut self, p: &Profile) -> Result<Vec<String>, String>;
     fn service_control(&mut self, agent: &str, what: &str) -> Result<(), String>;
     fn remove_service(&mut self, agent: &str) -> Result<(), String>;
     fn forget(&mut self, agent: &str) -> Result<(), String>;
-    /// Reads the fleet from Wave (read only: two GETs).
-    fn fleet(&mut self) -> Result<super::signin::FleetView, super::signin::FleetErr>;
+    /// Reads the fleet from Wave (read only: two GETs), as a job that runs beside the menu.
+    fn fleet_job(&mut self) -> FleetJob;
     /// Opens a link in the browser; false when that was not possible (the link is on the screen anyway).
     fn open_link(&mut self, url: &str) -> bool;
 }
@@ -86,6 +86,25 @@ const FRAME: Duration = Duration::from_millis(50);
 const INTRO: Duration = Duration::from_millis(1250);
 /// How long the menu waits for a key before it looks at the machine again.
 const IDLE_REFRESH: Duration = Duration::from_secs(5);
+/// How long the menu waits for Wave before it says so. A healthy read takes well under a second; 8 s is long enough for a poor
+/// connection and short enough that nobody takes the menu for crashed (the read itself may take up to 60 s: three requests of 20 s).
+const READ_LIMIT: Duration = Duration::from_secs(8);
+
+/// The menu's own clocks (tests make them short).
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub read_limit: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            read_limit: READ_LIMIT,
+            idle: IDLE_REFRESH,
+        }
+    }
+}
 
 /// Runs the effects one after the other. What they report goes back into the model, which may ask for more.
 fn run_effects(
@@ -94,6 +113,7 @@ fn run_effects(
     con: &mut dyn Console,
     mode: ColorMode,
     started: Instant,
+    reads: &mut Reads,
     first: Vec<Effect>,
 ) {
     let mut queue: std::collections::VecDeque<Effect> = first.into();
@@ -117,11 +137,21 @@ fn run_effects(
                 con.resume(!(code == 0 && signed_in));
                 Event::Returned { code }
             }
+            // Wave is asked beside the menu: the answer comes back through `pump`
             Effect::FetchRooms {
                 agent,
                 key_env,
                 wave_url,
-            } => Event::Rooms(world.rooms(&agent, key_env.as_deref(), &wave_url)),
+            } => {
+                let job = world.rooms_job(&agent, key_env.as_deref(), &wave_url);
+                reads.start_rooms(job, Instant::now());
+                continue;
+            }
+            Effect::CaptureRead { args, .. } => {
+                let job = world.capture_job(&args);
+                reads.start_capture(job, Instant::now());
+                continue;
+            }
             Effect::SaveProfile(p) => Event::Done(world.save_profile(&p).map(|()| Vec::new())),
             Effect::InstallService(p) => Event::Done(world.install_service(&p)),
             Effect::ServiceControl { agent, what } => {
@@ -131,13 +161,34 @@ fn run_effects(
                 Event::Done(world.remove_service(&agent).map(|()| Vec::new()))
             }
             Effect::Forget { agent } => Event::Done(world.forget(&agent).map(|()| Vec::new())),
-            Effect::FetchFleet => Event::Fleet(world.fleet()),
+            Effect::FetchFleet => {
+                // never a second read while one runs
+                if reads.fleet_free() {
+                    reads.start_fleet(world.fleet_job(), Instant::now());
+                }
+                continue;
+            }
             Effect::OpenLink { url } => {
                 world.open_link(&url);
                 continue;
             }
         };
         queue.extend(app.on_event(ev));
+    }
+}
+
+/// Takes in what the background reads have to say (an answer, or "too slow").
+fn pump(
+    app: &mut App,
+    world: &mut dyn World,
+    con: &mut dyn Console,
+    mode: ColorMode,
+    started: Instant,
+    reads: &mut Reads,
+) {
+    for ev in reads.poll(app, Instant::now()) {
+        let fx = app.on_event(ev);
+        run_effects(app, world, con, mode, started, reads, fx);
     }
 }
 
@@ -155,7 +206,20 @@ pub fn run_loop(
     mode: ColorMode,
     animate: bool,
 ) {
+    run_loop_timed(app, world, con, mode, animate, Timing::default());
+}
+
+pub fn run_loop_timed(
+    app: &mut App,
+    world: &mut dyn World,
+    con: &mut dyn Console,
+    mode: ColorMode,
+    animate: bool,
+    timing: Timing,
+) {
     let started = Instant::now();
+    let mut reads = Reads::new(timing.read_limit);
+    let mut last_tick = Instant::now();
     let mut intro = animate.then_some(started);
     let mut first = true;
     while !app.quit {
@@ -168,38 +232,42 @@ pub fn run_loop(
             intro = None;
             app.crest = None;
         }
+        pump(app, world, con, mode, started, &mut reads);
         draw(app, con, mode, started);
         // right after the first picture: how the fleet is, for the start page
         if first {
             first = false;
             let fx = app.first_effects();
             if !fx.is_empty() {
-                run_effects(app, world, con, mode, started, fx);
+                run_effects(app, world, con, mode, started, &mut reads, fx);
                 continue;
             }
         }
-        let wait = if intro.is_some() || app.busy.is_some() {
+        let wait = if intro.is_some() || app.busy.is_some() || reads.pending() {
             FRAME
         } else {
-            IDLE_REFRESH
+            timing.idle
         };
         match con.next(wait) {
             Some(Some(key)) => {
                 // any key ends the banner's wave at once
                 intro = None;
+                last_tick = Instant::now();
                 let fx = app.on_key(key);
-                run_effects(app, world, con, mode, started, fx);
+                run_effects(app, world, con, mode, started, &mut reads, fx);
             }
             // nothing was pressed for a while: a station may have started or stopped meanwhile, so the lists are read again
             None if intro.is_none()
                 && app.busy.is_none()
-                && (app.shows_agents() || app.wants_fleet()) =>
+                && (app.shows_agents() || app.wants_fleet())
+                && (!reads.pending() || last_tick.elapsed() >= timing.idle) =>
             {
+                last_tick = Instant::now();
                 let mut fx = vec![Effect::Refresh];
                 if app.fleet_tick() {
                     fx.push(Effect::FetchFleet);
                 }
-                run_effects(app, world, con, mode, started, fx);
+                run_effects(app, world, con, mode, started, &mut reads, fx);
             }
             Some(None) | None => {}
         }
@@ -518,44 +586,20 @@ impl World for Real {
         }
     }
 
-    fn rooms(
-        &mut self,
-        agent: &str,
-        key_env: Option<&str>,
-        wave_url: &str,
-    ) -> Result<Vec<Room>, String> {
-        let src = match key_env {
-            Some(n) => KeySource::Env(n.to_owned()),
-            None => KeySource::File(self.dirs.key_file(agent)),
-        };
-        if let Some(n) = key_env
-            && !model::real_env_probe(n)
-        {
-            return Err(format!(
-                "Die Variable {n} ist in dieser Shell nicht gesetzt. Beende das Menü und starte es durch den Befehl deines Secret-Stores."
-            ));
-        }
-        let key = station_run::load_key(&src, &|n| std::env::var(n).ok())
-            .map_err(|e| format!("Der Schlüssel ist nicht lesbar: {}", scrub(&e)))?;
-        let acct = Account::parse_as("Wave", wave_url)
-            .map_err(|e| format!("Diese Wave-Adresse geht nicht: {e}"))?;
-        let mcp = super::wave::mcp_address(&acct, None).map_err(|e| e.to_string())?;
-        let http = Curl {
-            allow_plain_http: !acct.is_https(),
-        };
-        station_run::list_rooms(&http, &mcp, &key)
-            .map(|v| v.into_iter().map(|(id, name)| Room { id, name }).collect())
-            .map_err(|e| match e {
-                station_run::WaveErr::Key(_) => "Wave nimmt den Schlüssel nicht an.".to_owned(),
-                station_run::WaveErr::Later(m, _) => {
-                    format!("Wave ist gerade nicht erreichbar: {}.", scrub(&m))
-                }
-                station_run::WaveErr::Other(m) => {
-                    format!("Wave hat unerwartet geantwortet: {}.", scrub(&m))
-                }
-            })
+    fn rooms_job(&mut self, agent: &str, key_env: Option<&str>, wave_url: &str) -> RoomsJob {
+        let dirs = self.dirs.clone();
+        let (agent, key_env, wave_url) = (
+            agent.to_owned(),
+            key_env.map(str::to_owned),
+            wave_url.to_owned(),
+        );
+        Box::new(move || read_rooms(&dirs, &agent, key_env.as_deref(), &wave_url))
     }
 
+    fn capture_job(&mut self, args: &[String]) -> CaptureJob {
+        let cmd = self.command(args);
+        Box::new(move |cancel| capture_stoppable(cmd, &cancel))
+    }
     fn save_profile(&mut self, p: &Profile) -> Result<(), String> {
         p.save(&self.dirs)
             .map_err(|e| format!("Die Einrichtung ließ sich nicht speichern: {}", e.kind()))
@@ -588,12 +632,110 @@ impl World for Real {
         Ok(())
     }
 
-    fn fleet(&mut self) -> Result<super::signin::FleetView, super::signin::FleetErr> {
-        super::signin::read_fleet(&self.dirs)
+    fn fleet_job(&mut self) -> FleetJob {
+        let dirs = self.dirs.clone();
+        Box::new(move || super::signin::read_fleet(&dirs))
     }
 
     fn open_link(&mut self, url: &str) -> bool {
         super::signin::open_in_browser(&self.dirs, url)
+    }
+}
+
+/// The rooms an agent may read, asked from Wave (blocks until Wave has answered; runs on a thread of its own).
+fn read_rooms(
+    dirs: &Dirs,
+    agent: &str,
+    key_env: Option<&str>,
+    wave_url: &str,
+) -> Result<Vec<Room>, String> {
+    let src = match key_env {
+        Some(n) => KeySource::Env(n.to_owned()),
+        None => KeySource::File(dirs.key_file(agent)),
+    };
+    if let Some(n) = key_env
+        && !model::real_env_probe(n)
+    {
+        return Err(format!(
+            "Die Variable {n} ist in dieser Shell nicht gesetzt. Beende das Menü und starte es durch den Befehl deines Secret-Stores."
+        ));
+    }
+    let key = station_run::load_key(&src, &|n| std::env::var(n).ok())
+        .map_err(|e| format!("Der Schlüssel ist nicht lesbar: {}", scrub(&e)))?;
+    let acct = Account::parse_as("Wave", wave_url)
+        .map_err(|e| format!("Diese Wave-Adresse geht nicht: {e}"))?;
+    let mcp = super::wave::mcp_address(&acct, None).map_err(|e| e.to_string())?;
+    let http = Curl {
+        allow_plain_http: !acct.is_https(),
+    };
+    station_run::list_rooms(&http, &mcp, &key)
+        .map(|v| v.into_iter().map(|(id, name)| Room { id, name }).collect())
+        .map_err(|e| match e {
+            station_run::WaveErr::Key(_) => "Wave nimmt den Schlüssel nicht an.".to_owned(),
+            station_run::WaveErr::Later(m, _) => {
+                format!("Wave ist gerade nicht erreichbar: {}.", scrub(&m))
+            }
+            station_run::WaveErr::Other(m) => {
+                format!("Wave hat unerwartet geantwortet: {}.", scrub(&m))
+            }
+        })
+}
+
+/// Runs a command like `Real::capture` does, but as a process the caller can stop: when `cancel` is set, the child is killed through its
+/// own handle (nothing else is touched) and what it wrote so far is dropped.
+fn capture_stoppable(
+    mut cmd: std::process::Command,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (i32, Vec<String>) {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                1,
+                vec![format!(
+                    "Das Programm ließ sich nicht starten: {}",
+                    e.kind()
+                )],
+            );
+        }
+    };
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    }
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            // the readers are left to end by themselves when the pipes close
+            let _ = child.kill();
+            let _ = child.wait();
+            return (1, Vec::new());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut text =
+                    String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+                text.push_str(&String::from_utf8_lossy(&err.join().unwrap_or_default()));
+                return (status.code().unwrap_or(1), tidy_lines(&text));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (1, Vec::new());
+            }
+        }
     }
 }
 

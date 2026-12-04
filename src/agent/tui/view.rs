@@ -321,7 +321,11 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
                 wave_spinner(m, t, 5),
                 m.fg(pal::GREY, text)
             )],
-            "Strg-C beendet das Menü",
+            if app.reading.is_some() {
+                "Esc bricht das Warten ab · Strg-C beendet das Menü"
+            } else {
+                "Strg-C beendet das Menü"
+            },
         )
     } else {
         screen_body(app, &p, body_rows)
