@@ -368,27 +368,6 @@ jobs:
           grep -a -q "after the rotation" person.txt
           stonewave server logs stonewaved --since 1h | tee person2.txt || true
           grep -a -q "kann nur root lesen" person2.txt
-      - name: PROBE the old order, pkill then an immediate pgrep (temporary evidence)
-        timeout-minutes: 8
-        run: |
-          set -u
-          fresh=0
-          for i in $(seq 1 15); do
-            ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-probe-$i -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
-            timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
-              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
-            for k in 1 2 3; do sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 & done
-            sleep 0.5
-            echo "probe $i login done at $(date +%T)"
-            before=$(pgrep -u stonewave-agent | wc -l)
-            mgr_before=$(systemctl is-active user@$(id -u stonewave-agent).service || true)
-            sudo pkill -KILL -u stonewave-agent
-            right_after=$(pgrep -u stonewave-agent | wc -l)
-            if [ "$right_after" -ne 0 ]; then ps -o pid,ppid,stat,cmd -u stonewave-agent || true; fresh=$((fresh+1)); fi
-            n=0; while pgrep -u stonewave-agent >/dev/null; do sleep 0.1; n=$((n+1)); if [ $n -gt 100 ]; then break; fi; done
-            echo "probe $i: processes before pkill=$before, user manager=$mgr_before, still listed right after pkill=$right_after, gone after $((n*100)) ms"
-          done
-          echo "probe: pgrep right after pkill still listed processes in $fresh of 15 rounds"
       - name: revoke takes the read right back
         timeout-minutes: 5
         run: |
