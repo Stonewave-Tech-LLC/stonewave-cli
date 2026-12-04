@@ -255,6 +255,10 @@ jobs:
           grep -q "Optional: let the agent read the logs of our own service" dry.txt
           grep -q "Own logs" dry.txt
           grep -q "stonewave-logs.conf" dry.txt
+          sudo stonewave setup --yes --dry-run --trust-file "$RUNNER_TEMP/ca.pub" | tee dry-yes.txt
+          grep -q "Eigene Log-Dateien: aus (mit --own-logs einschalten)" dry-yes.txt
+          sudo stonewave setup --yes --own-logs --dry-run --trust-file "$RUNNER_TEMP/ca.pub" | tee dry-on.txt
+          ! grep -q "Eigene Log-Dateien: aus" dry-on.txt
           test ! -e /var/log/stonewave && test ! -e /etc/stonewave && ! id stonewave-agent
           echo "dry run changed nothing"
       - name: setup --yes alone sets up the base and leaves own logs off

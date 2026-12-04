@@ -197,7 +197,7 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
         for text in OWN_LOGS_TEXT {
             term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, text)));
         }
-        if args.yes && !args.own_logs && !args.dry_run {
+        if args.yes && !args.own_logs {
             term.line(&format!(
                 "{DETAIL}{}",
                 m.fg(
