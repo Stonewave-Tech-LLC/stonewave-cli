@@ -43,6 +43,13 @@ pub const FLEET_SIGN_IN: &str = "Hier siehst du alle Agenten deiner Firma: wer g
 pub const SIGN_IN_PROMPT: &str =
     "Drücke Enter: Der Browser öffnet sich, du bestätigst dort den Code, der hier stehen bleibt.";
 pub const FLEET_LOADING: &str = "Die Flotte wird gelesen …";
+/// Wave did not answer within the menu's time limit; the menu asks again by itself (the fleet).
+pub const WAVE_SLOW: &str = "Wave antwortet gerade nicht. Das Menü versucht es gleich noch einmal.";
+/// The same for a page that is not asked again by itself.
+pub const WAVE_SLOW_ASK_AGAIN: &str =
+    "Wave antwortet gerade nicht. Versuche es gleich noch einmal.";
+/// The same inside the set-up steps (the sentence that follows says what Enter does).
+pub const WAVE_SLOW_SHORT: &str = "Wave antwortet gerade nicht.";
 pub const FLEET_NOT_YET: &str = "Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.";
 pub const FLEET_NOT_YET_SHORT: &str = "noch nicht verfügbar";
 pub const FLEET_APPROVALS_IN_WAVE: &str = "Freigaben entscheidest du in Wave, nicht hier.";

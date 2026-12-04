@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 
 use super::model::*;
 use super::profile::{self, Profile};
+use super::reads::{CaptureJob, FleetJob, Reads, RoomsJob};
 use super::service::ServiceState;
-use super::{Console, World, run_effects, view};
+use super::{Console, World, pump, run_effects, view};
 use crate::agent::dirs::Os;
 use crate::agent::engine::Engine;
 use crate::style::ColorMode;
@@ -87,7 +88,15 @@ struct Fake {
     fleet_answer: Option<Result<crate::agent::signin::FleetView, crate::agent::signin::FleetErr>>,
     /// The links the menu asked to open.
     opened: Vec<String>,
+    /// A slow Wave: the next read of each kind waits for a message here (or for ten seconds) before it answers.
+    fleet_gate: Option<std::sync::mpsc::Receiver<()>>,
+    rooms_gate: Option<std::sync::mpsc::Receiver<()>>,
+    capture_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// Set by a gated command when it was stopped through its flag.
+    capture_stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+const GATE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl World for Fake {
     fn snapshot(&mut self) -> Snapshot {
@@ -135,17 +144,13 @@ impl World for Fake {
         self.interactive_code
     }
 
-    fn rooms(
-        &mut self,
-        agent: &str,
-        key_env: Option<&str>,
-        wave_url: &str,
-    ) -> Result<Vec<Room>, String> {
+    fn rooms_job(&mut self, agent: &str, key_env: Option<&str>, wave_url: &str) -> RoomsJob {
         self.log.push(format!(
             "rooms {agent} {} {wave_url}",
             key_env.unwrap_or("-")
         ));
-        self.rooms.clone().unwrap_or_else(|| {
+        let gate = self.rooms_gate.take();
+        let answer = self.rooms.clone().unwrap_or_else(|| {
             Ok(vec![
                 Room {
                     id: "room-1".into(),
@@ -160,6 +165,35 @@ impl World for Fake {
                     name: "Random".into(),
                 },
             ])
+        });
+        Box::new(move || {
+            if let Some(g) = gate {
+                let _ = g.recv_timeout(GATE_PATIENCE);
+            }
+            answer
+        })
+    }
+
+    fn capture_job(&mut self, args: &[String]) -> CaptureJob {
+        let (code, lines) = self.capture(args);
+        let gate = self.capture_gate.take();
+        let stopped = self.capture_stopped.clone();
+        Box::new(move |cancel| {
+            if let Some(g) = gate {
+                let t0 = std::time::Instant::now();
+                loop {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return (1, vec![]);
+                    }
+                    match g.recv_timeout(std::time::Duration::from_millis(5)) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(_) if t0.elapsed() > GATE_PATIENCE => break,
+                        Err(_) => {}
+                    }
+                }
+            }
+            (code, lines)
         })
     }
 
@@ -208,11 +242,19 @@ impl World for Fake {
         Ok(())
     }
 
-    fn fleet(&mut self) -> Result<crate::agent::signin::FleetView, crate::agent::signin::FleetErr> {
+    fn fleet_job(&mut self) -> FleetJob {
         self.log.push("fleet".into());
-        self.fleet_answer
+        let gate = self.fleet_gate.take();
+        let answer = self
+            .fleet_answer
             .clone()
-            .unwrap_or(Err(crate::agent::signin::FleetErr::Unavailable))
+            .unwrap_or(Err(crate::agent::signin::FleetErr::Unavailable));
+        Box::new(move || {
+            if let Some(g) = gate {
+                let _ = g.recv_timeout(GATE_PATIENCE);
+            }
+            answer
+        })
     }
 
     fn open_link(&mut self, url: &str) -> bool {
@@ -264,6 +306,7 @@ struct Rig {
     app: App,
     world: Fake,
     term: Term,
+    reads: Reads,
 }
 
 fn env_probe(n: &str) -> bool {
@@ -293,20 +336,54 @@ impl Rig {
                 ..Fake::default()
             },
             term: Term::default(),
+            reads: Reads::new(std::time::Duration::from_secs(60)),
         }
     }
 
     fn press(&mut self, k: Key) -> &mut Rig {
         let fx = self.app.on_key(k);
+        self.run(fx);
+        self
+    }
+
+    /// Runs the effects and waits until every read beside the menu has answered.
+    fn run(&mut self, fx: Vec<Effect>) {
+        self.run_nowait(fx);
+        while self.reads.pending() {
+            self.pump();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Keys without waiting for the reads beside the menu.
+    fn press_now(&mut self, ks: &[Key]) {
+        for k in ks {
+            let fx = self.app.on_key(*k);
+            self.run_nowait(fx);
+        }
+    }
+
+    fn run_nowait(&mut self, fx: Vec<Effect>) {
         run_effects(
             &mut self.app,
             &mut self.world,
             &mut self.term,
             ColorMode::None,
             std::time::Instant::now(),
+            &mut self.reads,
             fx,
         );
-        self
+    }
+
+    fn pump(&mut self) {
+        pump(
+            &mut self.app,
+            &mut self.world,
+            &mut self.term,
+            ColorMode::None,
+            std::time::Instant::now(),
+            &mut self.reads,
+        );
     }
 
     fn keys(&mut self, ks: &[Key]) -> &mut Rig {
@@ -2886,27 +2963,13 @@ fn the_start_page_says_how_the_fleet_is_in_one_line() {
     assert!(r.app.first_effects() == vec![Effect::FetchFleet]);
     assert!(r.screen().contains("stonewave fleet"), "{}", r.screen());
     let fx = r.app.first_effects();
-    run_effects(
-        &mut r.app,
-        &mut r.world,
-        &mut r.term,
-        ColorMode::None,
-        std::time::Instant::now(),
-        fx,
-    );
+    r.run(fx);
     let s = r.screen();
     assert!(s.contains("3 Agenten · 1 aktiv · 2 Freigaben offen"), "{s}");
     // the server lacks the routes
     let mut r = fleet_rig(Err(FleetErr::Unavailable));
     let fx = r.app.first_effects();
-    run_effects(
-        &mut r.app,
-        &mut r.world,
-        &mut r.term,
-        ColorMode::None,
-        std::time::Instant::now(),
-        fx,
-    );
+    r.run(fx);
     assert!(
         r.screen().contains("noch nicht verfügbar"),
         "{}",
@@ -2971,14 +3034,7 @@ fn the_fleet_page_is_read_again_by_the_tick_and_keeps_the_cursor_in_range() {
     v.approvals.truncate(1);
     v.open = 1;
     r.world.fleet_answer = Some(Ok(v));
-    run_effects(
-        &mut r.app,
-        &mut r.world,
-        &mut r.term,
-        ColorMode::None,
-        std::time::Instant::now(),
-        vec![Effect::FetchFleet],
-    );
+    r.run(vec![Effect::FetchFleet]);
     match r.app.top() {
         Screen::Fleet { cursor, .. } => assert_eq!(*cursor, 0),
         other => panic!("{other:?}"),
@@ -3054,4 +3110,388 @@ fn a_failed_fleet_read_waits_a_minute_and_a_key_or_opening_the_page_tries_at_onc
     r.press(E);
     assert!(matches!(r.app.top(), Screen::Fleet { .. }));
     assert_eq!(r.app.fleet_wait, 0);
+}
+
+// ------------------------------------------------------------------ a slow Wave: the menu stays usable
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// A terminal that keeps real time: keys arrive at the given offsets, every picture is stamped.
+struct TimedTerm {
+    t0: Instant,
+    script: VecDeque<(Duration, Key)>,
+    frames: Vec<(Duration, String)>,
+}
+
+impl TimedTerm {
+    fn new(script: &[(u64, Key)]) -> TimedTerm {
+        TimedTerm {
+            t0: Instant::now(),
+            script: script
+                .iter()
+                .map(|(ms, k)| (Duration::from_millis(*ms), *k))
+                .collect(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// Whether a picture drawn between these two moments (in milliseconds) says this.
+    fn said(&self, from: u64, to: u64, text: &str) -> bool {
+        self.frames.iter().any(|(t, f)| {
+            *t >= Duration::from_millis(from) && *t < Duration::from_millis(to) && f.contains(text)
+        })
+    }
+}
+
+impl Console for TimedTerm {
+    fn size(&self) -> (usize, usize) {
+        (100, 40)
+    }
+
+    fn draw(&mut self, lines: &[String]) {
+        self.frames.push((self.t0.elapsed(), lines.join("\n")));
+    }
+
+    fn next(&mut self, wait: Duration) -> Option<Option<Key>> {
+        let end = Instant::now() + wait;
+        loop {
+            if self
+                .script
+                .front()
+                .is_some_and(|(at, _)| self.t0.elapsed() >= *at)
+            {
+                return self.script.pop_front().map(|(_, k)| Some(k));
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn suspend(&mut self) {}
+
+    fn resume(&mut self, _: bool) {}
+}
+
+/// The menu's time limit in the tests that wait for it to pass. Assertions about what comes after it have wide windows, so a slow CI
+/// runner that stalls for a few hundred milliseconds does not fail them.
+const LIMIT_MS: u64 = 300;
+/// "Until the end of the run": a window that is open at the end.
+const END: u64 = u64::MAX;
+
+fn short_clocks() -> super::Timing {
+    clocks(LIMIT_MS)
+}
+
+/// For tests about what happens BEFORE the limit: the limit is far away, so a stall cannot reach it.
+fn long_clocks() -> super::Timing {
+    clocks(5000)
+}
+
+fn clocks(limit_ms: u64) -> super::Timing {
+    super::Timing {
+        read_limit: Duration::from_millis(limit_ms),
+        idle: Duration::from_millis(100),
+    }
+}
+
+fn fleet_calls(r: &Rig) -> usize {
+    r.world.log.iter().filter(|l| *l == "fleet").count()
+}
+
+/// Down three times and Enter on the start page: the fleet page.
+const TO_FLEET: [Key; 4] = [Key::Down, Key::Down, Key::Down, Key::Enter];
+const TO_COMPANY: [Key; 3] = [Key::Down, Key::Down, Key::Enter];
+
+fn script(at: u64, keys: &[Key]) -> Vec<(u64, Key)> {
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| (at + 15 * i as u64, *k))
+        .collect()
+}
+
+#[test]
+fn a_wave_that_never_answers_leaves_the_keys_working_says_so_after_the_limit_and_q_quits_at_once() {
+    let mut r = Rig::start(signed_in_snap());
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.fleet_gate = Some(gate);
+    let mut keys = script(30, &TO_FLEET);
+    // after the limit: back to the start page, then q
+    keys.push((1000, Key::Esc));
+    keys.push((1060, Key::Char('q')));
+    let mut term = TimedTerm::new(&keys);
+    let t0 = Instant::now();
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        false,
+        short_clocks(),
+    );
+    // the gate was never opened: the menu did not wait for it (it would hold for ten seconds)
+    assert!(r.app.quit);
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // the keys worked while the read was out: the fleet page was open and says it reads
+    assert!(
+        term.said(0, END, "Die Flotte wird gelesen"),
+        "{:?}",
+        term.frames.last()
+    );
+    // before the limit there is no complaint, after it the one honest sentence
+    assert!(!term.said(0, LIMIT_MS, "antwortet gerade nicht"));
+    assert!(term.said(LIMIT_MS, END, crate::agent::words::WAVE_SLOW));
+    // idle ticks went by (every 100 ms) and none of them started a second read
+    assert_eq!(fleet_calls(&r), 1, "{:?}", r.world.log);
+    drop(release);
+}
+
+#[test]
+fn a_wave_that_answers_late_shows_the_fleet_afterwards() {
+    let mut r = Rig::start(signed_in_snap());
+    r.world.fleet_answer = Some(Ok(fleet_view()));
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.fleet_gate = Some(gate);
+    let mut keys = script(30, &TO_FLEET);
+    keys.push((1600, Key::Esc));
+    keys.push((1660, Key::Char('q')));
+    let mut term = TimedTerm::new(&keys);
+    // Wave answers well after the limit has passed
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(LIMIT_MS + 700));
+        let _ = release.send(());
+    });
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        false,
+        short_clocks(),
+    );
+    late.join().unwrap();
+    assert!(r.app.quit);
+    assert!(term.said(LIMIT_MS, LIMIT_MS + 700, crate::agent::words::WAVE_SLOW));
+    assert!(
+        term.said(LIMIT_MS + 700, END, "3 Agenten"),
+        "{:?}",
+        term.frames.last()
+    );
+}
+
+#[test]
+fn a_late_fleet_answer_after_leaving_the_page_does_no_harm() {
+    let mut r = Rig::start(signed_in_snap());
+    r.world.fleet_answer = Some(Ok(fleet_view()));
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.fleet_gate = Some(gate);
+    r.reads = Reads::new(Duration::from_secs(60));
+    let fx = r.app.first_effects();
+    r.run_nowait(fx);
+    // the person goes to the fleet page and straight back to the start page
+    r.press_now(&[Key::Down, Key::Down, Key::Down, E, Key::Esc]);
+    assert!(is_start(&r));
+    release.send(()).unwrap();
+    while r.reads.pending() {
+        r.pump();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // taken over, and the menu is still where the person left it
+    assert!(is_start(&r));
+    assert!(matches!(
+        r.app.snap.fleet,
+        crate::agent::signin::FleetState::Loaded(_)
+    ));
+}
+
+#[test]
+fn the_company_page_never_freezes_and_esc_stops_the_command() {
+    let mut r = Rig::start(signed_in_snap());
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.capture_gate = Some(gate);
+    r.world.capture_lines = vec!["Firma: Acme GmbH".into()];
+    let mut keys = script(30, &TO_COMPANY);
+    keys.push((400, Key::Esc)); // gives up waiting
+    keys.push((600, Key::Char('q')));
+    let mut term = TimedTerm::new(&keys);
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        false,
+        long_clocks(),
+    );
+    assert!(term.said(0, 400, "Die Firma wird gelesen"));
+    // Esc ended the wait at once: the page is the start page again, and the command was stopped through its flag
+    assert!(
+        term.said(400, END, "Was möchtest du tun?"),
+        "{:?}",
+        term.frames.last()
+    );
+    assert!(r.world.capture_stopped.load(Ordering::SeqCst));
+    assert!(r.app.quit);
+    drop(release);
+}
+
+#[test]
+fn a_command_still_running_when_the_menu_ends_is_stopped_before_the_menu_is_gone() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&stopped);
+    let mut reads = Reads::new(Duration::from_secs(60));
+    reads.start_capture(
+        Box::new(move |flag: Arc<AtomicBool>| {
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // what a real command does here: kill its child and reap it, which takes a moment
+            std::thread::sleep(Duration::from_millis(50));
+            seen.store(true, Ordering::SeqCst);
+            (1, Vec::new())
+        }),
+        Instant::now(),
+    );
+    drop(reads);
+    assert!(
+        stopped.load(Ordering::SeqCst),
+        "the menu ended before the command was stopped"
+    );
+}
+
+#[test]
+fn the_company_page_says_so_after_the_limit_and_stops_the_command() {
+    let mut r = Rig::start(signed_in_snap());
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.capture_gate = Some(gate);
+    let mut keys = script(30, &TO_COMPANY);
+    keys.push((1000, Key::Char('q')));
+    let mut term = TimedTerm::new(&keys);
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        false,
+        short_clocks(),
+    );
+    assert!(!term.said(0, LIMIT_MS, "antwortet gerade nicht"));
+    assert!(term.said(LIMIT_MS, END, crate::agent::words::WAVE_SLOW_ASK_AGAIN));
+    assert!(r.world.capture_stopped.load(Ordering::SeqCst));
+    assert!(r.app.quit);
+    drop(release);
+}
+
+#[test]
+fn the_company_answer_arrives_while_the_menu_is_drawing() {
+    let mut r = Rig::start(signed_in_snap());
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.capture_gate = Some(gate);
+    r.world.capture_lines = vec!["Firma: Acme GmbH".into()];
+    let mut keys = script(30, &TO_COMPANY);
+    keys.push((800, Key::Esc));
+    keys.push((850, Key::Char('q')));
+    let mut term = TimedTerm::new(&keys);
+    let answer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = release.send(());
+    });
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        false,
+        long_clocks(),
+    );
+    answer.join().unwrap();
+    assert!(term.said(0, END, "Acme GmbH"), "{:?}", term.frames.last());
+    assert!(!r.world.capture_stopped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_rooms_step_stays_usable_while_wave_is_slow_and_a_late_answer_is_dropped() {
+    let mut r = Rig::new();
+    signed_in(&mut r);
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.rooms_gate = Some(gate);
+    r.press(Key::Down);
+    let fx = r.app.on_key(E);
+    r.run_nowait(fx);
+    assert!(r.app.busy.is_some() && r.app.reading.is_some());
+    // other keys wait, the screen says how to give up
+    assert!(r.app.on_key(Key::Char('x')).is_empty());
+    assert!(r.app.busy.is_some());
+    assert!(
+        r.screen().contains("Esc bricht das Warten ab"),
+        "{}",
+        r.screen()
+    );
+    // Esc ends the waiting at once
+    assert!(r.app.on_key(Key::Esc).is_empty());
+    assert!(r.app.busy.is_none() && r.app.reading.is_none());
+    r.pump();
+    assert!(!r.reads.pending(), "the read is no longer wanted");
+    // Wave answers now: nothing happens to the wizard
+    release.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    r.pump();
+    assert!(!r.wizard().rooms_loaded);
+    assert!(r.app.notice.is_none());
+}
+
+#[test]
+fn the_rooms_step_says_so_after_the_limit() {
+    let mut r = Rig::new();
+    signed_in(&mut r);
+    r.reads = Reads::new(Duration::from_millis(40));
+    let (release, gate) = std::sync::mpsc::channel();
+    r.world.rooms_gate = Some(gate);
+    r.press(Key::Down);
+    let fx = r.app.on_key(E);
+    r.run_nowait(fx);
+    let t0 = Instant::now();
+    while r.reads.pending() && t0.elapsed() < Duration::from_secs(3) {
+        r.pump();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(r.app.busy.is_none());
+    let s = r.screen();
+    assert!(
+        s.contains("Wave antwortet gerade nicht. Enter versucht es noch einmal."),
+        "{s}"
+    );
+    drop(release);
+}
+
+#[test]
+fn a_command_that_is_stopped_ends_through_its_own_handle() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    // a program that would run for half a minute
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "30", "127.0.0.1"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30");
+        c
+    };
+    cmd.stdout(std::process::Stdio::null());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let t0 = Instant::now();
+    let (code, lines) = super::capture_stoppable(cmd, &cancel);
+    stop.join().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert_eq!(code, 1);
+    assert!(lines.is_empty());
 }
