@@ -825,8 +825,12 @@ fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
             assert!(!page.contains(not), "{not} in {page}");
         }
         assert!(page.contains("Esc oder q zurück"), "{page}");
-        t.send(ENTER); // nothing to press: the page stays
-        t.expect("Server-Befehle sind für Linux-Server");
+        t.send(ENTER); // nothing to press: the page stays (the screen does not change, so there is nothing new to wait for)
+        let again = shown(&mut t);
+        assert!(
+            again.contains("Server-Befehle sind für Linux-Server"),
+            "{again}"
+        );
         t.send(ESC);
         t.expect("Was möchtest du tun?");
         t.send("q");
