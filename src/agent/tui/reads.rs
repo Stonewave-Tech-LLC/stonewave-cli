@@ -170,11 +170,17 @@ impl Reads {
     }
 }
 
+/// How long the end of the menu waits for a running command to be stopped. The job answers only after it killed and reaped its
+/// child, which takes a few tens of milliseconds; the wait is bounded so a stuck job cannot hold the terminal.
+const STOP_WAIT: Duration = Duration::from_millis(500);
+
 impl Drop for Reads {
-    /// The menu ends: a command that still runs is stopped.
+    /// The menu ends: a command that still runs is stopped, and the menu waits (at most `STOP_WAIT`) until it is, so the command
+    /// does not outlive the menu.
     fn drop(&mut self) {
-        if let Some((_, cancel)) = self.capture.take() {
+        if let Some((slot, cancel)) = self.capture.take() {
             cancel.store(true, Ordering::SeqCst);
+            let _ = slot.rx.recv_timeout(STOP_WAIT);
         }
     }
 }

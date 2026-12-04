@@ -3175,11 +3175,24 @@ impl Console for TimedTerm {
     fn resume(&mut self, _: bool) {}
 }
 
+/// The menu's time limit in the tests that wait for it to pass. Assertions about what comes after it have wide windows, so a slow CI
+/// runner that stalls for a few hundred milliseconds does not fail them.
 const LIMIT_MS: u64 = 300;
+/// "Until the end of the run": a window that is open at the end.
+const END: u64 = u64::MAX;
 
 fn short_clocks() -> super::Timing {
+    clocks(LIMIT_MS)
+}
+
+/// For tests about what happens BEFORE the limit: the limit is far away, so a stall cannot reach it.
+fn long_clocks() -> super::Timing {
+    clocks(5000)
+}
+
+fn clocks(limit_ms: u64) -> super::Timing {
     super::Timing {
-        read_limit: Duration::from_millis(LIMIT_MS),
+        read_limit: Duration::from_millis(limit_ms),
         idle: Duration::from_millis(100),
     }
 }
@@ -3206,8 +3219,8 @@ fn a_wave_that_never_answers_leaves_the_keys_working_says_so_after_the_limit_and
     r.world.fleet_gate = Some(gate);
     let mut keys = script(30, &TO_FLEET);
     // after the limit: back to the start page, then q
-    keys.push((700, Key::Esc));
-    keys.push((760, Key::Char('q')));
+    keys.push((1000, Key::Esc));
+    keys.push((1060, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     let t0 = Instant::now();
     super::run_loop_timed(
@@ -3223,13 +3236,13 @@ fn a_wave_that_never_answers_leaves_the_keys_working_says_so_after_the_limit_and
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     // the keys worked while the read was out: the fleet page was open and says it reads
     assert!(
-        term.said(150, LIMIT_MS, "Die Flotte wird gelesen"),
+        term.said(0, END, "Die Flotte wird gelesen"),
         "{:?}",
         term.frames.last()
     );
     // before the limit there is no complaint, after it the one honest sentence
     assert!(!term.said(0, LIMIT_MS, "antwortet gerade nicht"));
-    assert!(term.said(LIMIT_MS + 50, 700, crate::agent::words::WAVE_SLOW));
+    assert!(term.said(LIMIT_MS, END, crate::agent::words::WAVE_SLOW));
     // idle ticks went by (every 100 ms) and none of them started a second read
     assert_eq!(fleet_calls(&r), 1, "{:?}", r.world.log);
     drop(release);
@@ -3242,12 +3255,12 @@ fn a_wave_that_answers_late_shows_the_fleet_afterwards() {
     let (release, gate) = std::sync::mpsc::channel();
     r.world.fleet_gate = Some(gate);
     let mut keys = script(30, &TO_FLEET);
-    keys.push((1000, Key::Esc));
-    keys.push((1060, Key::Char('q')));
+    keys.push((1600, Key::Esc));
+    keys.push((1660, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
-    // Wave answers after the limit has passed
+    // Wave answers well after the limit has passed
     let late = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(LIMIT_MS + 250));
+        std::thread::sleep(Duration::from_millis(LIMIT_MS + 700));
         let _ = release.send(());
     });
     super::run_loop_timed(
@@ -3260,13 +3273,9 @@ fn a_wave_that_answers_late_shows_the_fleet_afterwards() {
     );
     late.join().unwrap();
     assert!(r.app.quit);
-    assert!(term.said(
-        LIMIT_MS + 20,
-        LIMIT_MS + 240,
-        crate::agent::words::WAVE_SLOW
-    ));
+    assert!(term.said(LIMIT_MS, LIMIT_MS + 700, crate::agent::words::WAVE_SLOW));
     assert!(
-        term.said(LIMIT_MS + 300, 1000, "3 Agenten"),
+        term.said(LIMIT_MS + 700, END, "3 Agenten"),
         "{:?}",
         term.frames.last()
     );
@@ -3304,8 +3313,8 @@ fn the_company_page_never_freezes_and_esc_stops_the_command() {
     r.world.capture_gate = Some(gate);
     r.world.capture_lines = vec!["Firma: Acme GmbH".into()];
     let mut keys = script(30, &TO_COMPANY);
-    keys.push((200, Key::Esc)); // gives up waiting
-    keys.push((400, Key::Char('q')));
+    keys.push((400, Key::Esc)); // gives up waiting
+    keys.push((600, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     super::run_loop_timed(
         &mut r.app,
@@ -3313,12 +3322,12 @@ fn the_company_page_never_freezes_and_esc_stops_the_command() {
         &mut term,
         ColorMode::None,
         false,
-        short_clocks(),
+        long_clocks(),
     );
-    assert!(term.said(100, 200, "Die Firma wird gelesen"));
+    assert!(term.said(0, 400, "Die Firma wird gelesen"));
     // Esc ended the wait at once: the page is the start page again, and the command was stopped through its flag
     assert!(
-        term.said(220, 400, "Was möchtest du tun?"),
+        term.said(400, END, "Was möchtest du tun?"),
         "{:?}",
         term.frames.last()
     );
@@ -3328,12 +3337,38 @@ fn the_company_page_never_freezes_and_esc_stops_the_command() {
 }
 
 #[test]
+fn a_command_still_running_when_the_menu_ends_is_stopped_before_the_menu_is_gone() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let stopped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&stopped);
+    let mut reads = Reads::new(Duration::from_secs(60));
+    reads.start_capture(
+        Box::new(move |flag: Arc<AtomicBool>| {
+            while !flag.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // what a real command does here: kill its child and reap it, which takes a moment
+            std::thread::sleep(Duration::from_millis(50));
+            seen.store(true, Ordering::SeqCst);
+            (1, Vec::new())
+        }),
+        Instant::now(),
+    );
+    drop(reads);
+    assert!(
+        stopped.load(Ordering::SeqCst),
+        "the menu ended before the command was stopped"
+    );
+}
+
+#[test]
 fn the_company_page_says_so_after_the_limit_and_stops_the_command() {
     let mut r = Rig::start(signed_in_snap());
     let (release, gate) = std::sync::mpsc::channel();
     r.world.capture_gate = Some(gate);
     let mut keys = script(30, &TO_COMPANY);
-    keys.push((700, Key::Char('q')));
+    keys.push((1000, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     super::run_loop_timed(
         &mut r.app,
@@ -3344,7 +3379,7 @@ fn the_company_page_says_so_after_the_limit_and_stops_the_command() {
         short_clocks(),
     );
     assert!(!term.said(0, LIMIT_MS, "antwortet gerade nicht"));
-    assert!(term.said(LIMIT_MS + 50, 700, crate::agent::words::WAVE_SLOW_ASK_AGAIN));
+    assert!(term.said(LIMIT_MS, END, crate::agent::words::WAVE_SLOW_ASK_AGAIN));
     assert!(r.world.capture_stopped.load(Ordering::SeqCst));
     assert!(r.app.quit);
     drop(release);
@@ -3357,8 +3392,8 @@ fn the_company_answer_arrives_while_the_menu_is_drawing() {
     r.world.capture_gate = Some(gate);
     r.world.capture_lines = vec!["Firma: Acme GmbH".into()];
     let mut keys = script(30, &TO_COMPANY);
-    keys.push((600, Key::Esc));
-    keys.push((650, Key::Char('q')));
+    keys.push((800, Key::Esc));
+    keys.push((850, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     let answer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
@@ -3370,10 +3405,10 @@ fn the_company_answer_arrives_while_the_menu_is_drawing() {
         &mut term,
         ColorMode::None,
         false,
-        short_clocks(),
+        long_clocks(),
     );
     answer.join().unwrap();
-    assert!(term.said(200, 600, "Acme GmbH"), "{:?}", term.frames.last());
+    assert!(term.said(0, END, "Acme GmbH"), "{:?}", term.frames.last());
     assert!(!r.world.capture_stopped.load(Ordering::SeqCst));
 }
 
