@@ -665,6 +665,13 @@ fn info_screen(app: &App, p: &P, area: Area) -> (Vec<String>, &'static str) {
             o.extend(p.paragraph(words::SIGN_IN_PROMPT));
             hint = words::HINT_SIGN_IN_BACK;
         }
+        // a Windows PC or a Mac: the one sentence of `platform`, nothing to press but back
+        Area::Server => o.extend(
+            p.paragraph(
+                super::start::not_a_server(app.snap.os)
+                    .unwrap_or(super::start::not_a_server_fallback()),
+            ),
+        ),
         _ => o.extend(p.paragraph(words::NO_KEYCHAIN)),
     }
     (o, hint)

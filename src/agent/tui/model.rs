@@ -1041,7 +1041,12 @@ impl App {
                 vec![Effect::Refresh]
             }
             Area::Server => {
-                self.stack.push(Screen::Server { cursor: 0 });
+                // not a Linux server: one calm page (the sentence of `platform`), nothing to choose and nothing that could start
+                if super::start::not_a_server(self.snap.os).is_some() {
+                    self.stack.push(Screen::Info(Area::Server));
+                } else {
+                    self.stack.push(Screen::Server { cursor: 0 });
+                }
                 vec![]
             }
             Area::SignIn => match self.snap.sign_in {
@@ -1364,12 +1369,26 @@ impl App {
         }
     }
 
+    /// A command said it is not for this computer: its sentence on a normal output page (no red line, no JSON).
+    fn show_not_here(&mut self, code: i32, lines: &[String]) {
+        let message = not_here(code, lines).unwrap_or_default();
+        self.stack.push(Screen::Output {
+            title: crate::agent::words::AREA_SERVER.into(),
+            lines: vec![message],
+            scroll: 0,
+        });
+    }
+
     /// The preview of `setup` or `revoke` is there: it is shown whole, followed by the question (Nein is the default).
     fn ask_after_preview(&mut self, what: ServerWhat, code: i32, lines: Vec<String>) {
         let (title, typed, done) = match what {
             ServerWhat::Revoke => ("Zugang sperren?", "revoke", "Das Sperren ist beendet."),
             _ => ("Server einrichten?", "setup", "Das Einrichten ist beendet."),
         };
+        if not_here(code, &lines).is_some() {
+            self.show_not_here(code, &lines);
+            return;
+        }
         if code != 0 {
             self.stack.push(Screen::Output {
                 title: title.into(),
@@ -2354,6 +2373,10 @@ impl App {
                     });
                     return vec![Effect::Refresh];
                 }
+                // "not here" (exit 4, or `applicable: false`): the sentence, calmly, whatever report was expected
+                Await::Report(_) if not_here(code, &lines).is_some() => {
+                    self.show_not_here(code, &lines)
+                }
                 Await::Report(kind) => match read_report(kind, &lines) {
                     Some(r) => {
                         if matches!(kind, ReportKind::Doctor | ReportKind::Health) {
@@ -2807,6 +2830,32 @@ pub enum ReportKind {
     Updates,
     Logs,
     Status,
+}
+
+/// What a captured command says when it is not for this computer: exit code 4 ([`crate::platform::EXIT_NOT_HERE`]) or JSON with
+/// `"applicable": false`. The sentence is its `message` (JSON), else the text it printed, else the one of this system.
+pub fn not_here(code: i32, lines: &[String]) -> Option<String> {
+    let json = serde_json::from_str::<serde_json::Value>(&lines.join(
+        "
+",
+    ))
+    .ok();
+    let said_so = json
+        .as_ref()
+        .is_some_and(|v| v.get("applicable").and_then(serde_json::Value::as_bool) == Some(false));
+    if code != i32::from(crate::platform::EXIT_NOT_HERE) && !said_so {
+        return None;
+    }
+    let message = json
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            let text = lines.join(" ");
+            (!text.trim().is_empty() && json.is_none()).then(|| text.trim().to_owned())
+        });
+    Some(message.unwrap_or_else(|| super::start::not_a_server_fallback().to_owned()))
 }
 
 pub fn read_report(kind: ReportKind, lines: &[String]) -> Option<Report> {

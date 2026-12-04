@@ -67,6 +67,8 @@ the server area (the agent commands refuse root anyway).
 
 ## The server area
 
+On a Windows PC or a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Windows-PC. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure. The rest of this section is the Linux server.
+
 Seven entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
 
 | Entry | Starts | Typed | Needs root |

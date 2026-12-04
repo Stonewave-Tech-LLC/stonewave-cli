@@ -762,10 +762,14 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
     t.expect("Was möchtest du tun?");
     t.expect("Werkzeug");
     let start = shown(&mut t);
-    // (the row to move to, a sentence the page shows)
+    // (the row to move to, a sentence the page shows); off Linux the Server area is one calm page
     let areas = [
         "Agenten auf diesem Computer",
-        "Zugang sperren …",
+        if cfg!(target_os = "linux") {
+            "Zugang sperren …"
+        } else {
+            "Server-Befehle sind für Linux-Server"
+        },
         "Dieser Computer hat keinen Schlüsselbund",
         "Dieser Computer hat keinen Schlüsselbund",
         "Dieser Computer hat keinen Schlüsselbund",
@@ -793,7 +797,12 @@ fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
         );
     }
     assert!(start.contains("Agenten") && start.contains("nicht angemeldet"));
-    assert!(pages[1].contains("Prüfen") && pages[1].contains("braucht root"));
+    if cfg!(target_os = "linux") {
+        assert!(pages[1].contains("Prüfen") && pages[1].contains("braucht root"));
+    } else {
+        assert!(!pages[1].contains("Prüfen"), "{}", pages[1]);
+        assert!(pages[1].contains("Esc oder q zurück"), "{}", pages[1]);
+    }
 }
 
 #[test]
@@ -807,6 +816,27 @@ fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
     t.expect("Was möchtest du tun?");
     t.send(DOWN);
     t.send(ENTER); // Server
+    // Not on Linux the server commands have nothing to look at: the area is one calm sentence, no list, no command, and Esc goes back.
+    if !cfg!(target_os = "linux") {
+        t.expect("Server-Befehle sind für Linux-Server");
+        let page = shown(&mut t);
+        assert!(page.contains("hier verbindest du Agenten"), "{page}");
+        for not in ["Gesundheit", "Updates", "Logs", "Ergebnis", "{"] {
+            assert!(!page.contains(not), "{not} in {page}");
+        }
+        assert!(page.contains("Esc oder q zurück"), "{page}");
+        t.send(ENTER); // nothing to press: the page stays (the screen does not change, so there is nothing new to wait for)
+        let again = shown(&mut t);
+        assert!(
+            again.contains("Server-Befehle sind für Linux-Server"),
+            "{again}"
+        );
+        t.send(ESC);
+        t.expect("Was möchtest du tun?");
+        t.send("q");
+        assert_eq!(t.finish(), Some(0));
+        return;
+    }
     t.expect("Gesundheit");
     let area = shown(&mut t);
     for row in ["Updates", "Logs"] {
@@ -824,15 +854,6 @@ fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
     // Enter on a result goes back one step (no dead end)
     t.send(ENTER);
     t.expect("stonewave server updates");
-    // Not on Linux the server commands say "not here" (exit 4, `applicable: false`) and there is no log page to look at; what the menu makes of
-    // that is the menu's own follow-up (it does not know exit code 4 yet), so here the walk ends: back to the start page and out.
-    if !cfg!(target_os = "linux") {
-        t.send(ESC);
-        t.expect("Was möchtest du tun?");
-        t.send("q");
-        assert_eq!(t.finish(), Some(0));
-        return;
-    }
     // Logs: the next entry; with the right it lists errors, without it says one sentence
     t.send(DOWN);
     t.expect("stonewave server logs");
