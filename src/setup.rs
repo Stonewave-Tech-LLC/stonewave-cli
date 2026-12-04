@@ -1317,13 +1317,6 @@ fn agent_leftovers(sys: &dyn Sys, manager: Option<&str>) -> Vec<String> {
 fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
     let mut ctx = Ctx::new(sys, dry);
     let name = "Agent sessions";
-    if user_exists(sys, AGENT_USER) {
-        // DELIBERATE RED (temporary): the whole step is skipped, CI must turn red
-        return StepReport {
-            name,
-            outcome: finish(ctx, "no agent session open"),
-        };
-    }
     if !user_exists(sys, AGENT_USER) {
         return StepReport {
             name,
