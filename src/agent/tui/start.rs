@@ -5,6 +5,7 @@
 //! every few seconds. Where a summary would need a sign-in it says "nicht angemeldet".
 
 use super::model::Snapshot;
+use crate::agent::dirs::Os;
 use crate::agent::menu::Lang;
 use crate::agent::signin::{FleetState, State};
 use crate::agent::words as w;
@@ -99,6 +100,9 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
             } else {
                 "this computer"
             };
+            // A PC or a Mac is not a server: it says what it is instead of "not set up". A server that was set up anyway (or whose
+            // state needs root) keeps the state, so nothing true is hidden.
+            let state = desktop_kind(s, de).unwrap_or(state);
             match server_note {
                 Some(n) => format!("{host} · {state} · {n}"),
                 None => format!("{host} · {state}"),
@@ -117,6 +121,20 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
             _ => signed_out(s, de),
         },
         Area::Tool => format!("Version {}", crate::VERSION),
+    }
+}
+
+/// What a computer without a server setup calls itself: only Windows and macOS, and only while the state says "not set up".
+/// The platform comes from the snapshot (`Snapshot::os`), not from the build, so a test can ask for each of the three.
+fn desktop_kind(s: &Snapshot, de: bool) -> Option<&'static str> {
+    if s.server != ServerState::NotSetUp {
+        return None;
+    }
+    match (s.os, de) {
+        (Os::Windows, true) => Some("Windows-PC"),
+        (Os::Windows, false) => Some("Windows PC"),
+        (Os::Mac, _) => Some("Mac"),
+        (Os::Linux, _) => None,
     }
 }
 

@@ -291,7 +291,10 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
     let mut lines: Vec<String> = Vec::new();
 
     // header
-    let big = h >= BIG_BANNER_MIN_HEIGHT && w >= MARGIN.len() + banner::WIDTH + 2;
+    // the big banner belongs to the start page only; every page below it has one quiet line
+    let big = matches!(app.top(), Screen::Start { .. })
+        && h >= BIG_BANNER_MIN_HEIGHT
+        && w >= MARGIN.len() + banner::WIDTH + 2;
     if big {
         for l in banner::frame(m, app.crest) {
             lines.push(format!("{MARGIN}{l}"));
@@ -306,7 +309,7 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
             m.fg(pal::GREY, &format!("{left}{}{right}", " ".repeat(gap)))
         ));
     } else {
-        lines.push(banner::compact(m, "Menü"));
+        lines.push(banner::compact(m, &page_name(app.top())));
     }
     lines.push(String::new());
     let header = lines.len();
@@ -349,6 +352,23 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
     lines.push(format!("{MARGIN}{}", p.dim(keys)));
     lines.truncate(h);
     lines
+}
+
+/// The short name of a page for the one-line header ("stonewave · Agenten").
+fn page_name(screen: &Screen) -> String {
+    match screen {
+        Screen::Start { .. } => "Menü".to_owned(),
+        Screen::Server { .. } | Screen::Report(_) => words::AREA_SERVER.to_owned(),
+        Screen::Info(area) => area.label(Lang::De).to_owned(),
+        Screen::Account { .. } => words::AREA_SIGN_IN.to_owned(),
+        Screen::Fleet { .. } => words::AREA_FLEET.to_owned(),
+        Screen::Tool { .. } => words::AREA_TOOL.to_owned(),
+        Screen::Main { .. } | Screen::Agent { .. } | Screen::Wizard(_) | Screen::Add(_) => {
+            words::AREA_AGENTS.to_owned()
+        }
+        Screen::Output { title, .. } => clip(title, 30),
+        Screen::Confirm(_) => "Rückfrage".to_owned(),
+    }
 }
 
 fn screen_body(app: &App, p: &P, rows: usize) -> (Vec<String>, &'static str) {
@@ -408,30 +428,56 @@ fn main_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'
     if s.agents.is_empty() {
         o.push(p.grey(words::NO_AGENT));
     }
+    // what the machine has, from the snapshot (read once when the menu started, never again per key)
+    let found = if s.agents.is_empty() {
+        engine_list(p, s)
+    } else {
+        Vec::new()
+    };
+    let found_rows = found.len();
+    o.extend(found);
     entries.push((false, words::ADD_AGENT.into()));
     entries.push((false, words::CONNECT_AGENT.into()));
     entries.push((false, words::STATUS.into()));
     entries.push((false, words::QUIT.into()));
-    let room = rows.saturating_sub(3);
+    let room = rows.saturating_sub(3 + found_rows).max(3);
     for i in window(entries.len(), cursor, room) {
         if i == s.agents.len() {
             o.push(String::new());
         }
         o.push(p.row(i == cursor, &entries[i].1));
     }
-    let back = if app.stack.len() > 1 {
-        "Esc zurück"
-    } else {
-        "q beenden"
-    };
     (
         o,
-        if back == "Esc zurück" {
-            "↑↓ wählen · Enter öffnen · Esc zurück"
+        if app.stack.len() > 1 {
+            words::HINT_PICK_BACK
         } else {
-            "↑↓ wählen · Enter öffnen · q beenden"
+            words::HINT_START
         },
     )
+}
+
+/// The coding agents of this computer as lines: found (with the version) or not found. The same facts as `stonewave agents --plain`.
+fn engine_list(p: &P, s: &Snapshot) -> Vec<String> {
+    if s.engines.is_empty() {
+        return Vec::new();
+    }
+    let mut o = vec![String::new(), p.grey(words::FOUND_HEADING)];
+    for e in &s.engines {
+        o.push(if e.found {
+            let state = e.version.as_ref().map_or(words::FOUND.to_owned(), |v| {
+                format!("{} ({v})", words::FOUND)
+            });
+            p.level(Level::Ok, &format!("{:<12} {state}", e.engine.label()))
+        } else {
+            format!(
+                "{} {}",
+                p.m.fg(pal::DIM, "○"),
+                p.dim(&format!("{:<12} {}", e.engine.label(), words::NOT_FOUND))
+            )
+        });
+    }
+    o
 }
 
 /// "Agent hinzufügen": the kind, the name, and what is missing for a hosted agent.
@@ -520,7 +566,7 @@ impl P {
                 "{} {}{pad}{}",
                 self.m.fg_bold(pal::CYAN, "›"),
                 self.m.fg_bold(pal::CYAN, label),
-                self.m.fg(pal::CYAN, &clip(note, room))
+                self.m.fg_bold(pal::CYAN, &clip(note, room))
             )
         } else {
             format!("  {label}{pad}{}", self.m.fg(pal::GREY, &clip(note, room)))
@@ -573,7 +619,7 @@ fn start_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &
     for i in window(entries.len(), cursor, room) {
         o.push(p.row2(i == cursor, 11, &entries[i].0, &entries[i].1));
     }
-    (o, "↑↓ wählen · Enter öffnen · q beenden")
+    (o, words::HINT_START)
 }
 
 fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
@@ -599,25 +645,25 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
     } else {
         o.extend(p.note(&format!("Als Befehl: stonewave server {}", e.typed)));
     }
-    (o, "↑↓ wählen · Enter öffnen · Esc zurück")
+    (o, words::HINT_PICK_BACK)
 }
 
 fn info_screen(app: &App, p: &P, area: Area) -> (Vec<String>, &'static str) {
     let mut o = vec![p.heading(area.label(Lang::De)), String::new()];
     let keychain = app.snap.sign_in != State::NoKeychain;
-    let mut hint = "Esc zurück";
+    let mut hint = words::HINT_BACK;
     match area {
         Area::Company if keychain => {
             o.extend(p.paragraph(words::COMPANY_SIGN_IN));
             o.push(String::new());
             o.extend(p.paragraph(words::SIGN_IN_PROMPT));
-            hint = "Enter anmelden · Esc zurück";
+            hint = words::HINT_SIGN_IN_BACK;
         }
         Area::Fleet if keychain => {
             o.extend(p.paragraph(words::FLEET_SIGN_IN));
             o.push(String::new());
             o.extend(p.paragraph(words::SIGN_IN_PROMPT));
-            hint = "Enter anmelden · Esc zurück";
+            hint = words::HINT_SIGN_IN_BACK;
         }
         _ => o.extend(p.paragraph(words::NO_KEYCHAIN)),
     }
@@ -677,9 +723,9 @@ fn fleet_screen(
     (
         o,
         if can_pick {
-            "↑↓ wählen · Enter Link zeigen · Esc zurück"
+            words::HINT_LINK_BACK
         } else {
-            "Esc zurück"
+            words::HINT_BACK
         },
     )
 }
@@ -700,7 +746,7 @@ fn account_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str
     o.extend(p.note(
         "Die Anmeldung liegt nur im Schlüsselbund dieses Computers. Als Befehl: stonewave logout",
     ));
-    (o, "↑↓ wählen · Enter öffnen · Esc zurück")
+    (o, words::HINT_PICK_BACK)
 }
 
 fn tool_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
@@ -716,7 +762,7 @@ fn tool_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
     o.push(p.row(cursor == 1, "Nach Updates suchen"));
     o.push(String::new());
     o.extend(p.note("Als Befehl: stonewave update --check"));
-    (o, "Enter öffnen · Esc zurück")
+    (o, words::HINT_OPEN_BACK)
 }
 
 fn report_screen(p: &P, r: &Report, rows: usize) -> (Vec<String>, &'static str) {
@@ -751,7 +797,7 @@ fn report_screen(p: &P, r: &Report, rows: usize) -> (Vec<String>, &'static str) 
     let room = rows.saturating_sub(2).max(1);
     let scroll = r.scroll.min(lines.len().saturating_sub(room));
     o.extend(lines.into_iter().skip(scroll).take(room));
-    (o, "↑↓ blättern · Enter oder Esc zurück")
+    (o, words::HINT_SCROLL_BACK)
 }
 
 fn agent_screen(
@@ -764,7 +810,7 @@ fn agent_screen(
     let Some(a) = app.snap.agent(name) else {
         return (
             vec![p.grey("Diesen Agenten gibt es nicht mehr.")],
-            "Esc zurück",
+            words::HINT_BACK,
         );
     };
     let mut o = vec![p.heading(&format!("{} · {}", a.name, engine_label(&a.engine)))];
@@ -802,7 +848,7 @@ fn agent_screen(
     for i in window(actions.len(), cursor, room) {
         o.push(p.row(i == cursor, actions[i].label()));
     }
-    (o, "↑↓ wählen · Enter ausführen · Esc zurück")
+    (o, words::HINT_RUN_BACK)
 }
 
 fn output_screen(
@@ -825,7 +871,7 @@ fn output_screen(
             ),
         );
     }
-    (o, "↑↓ blättern · Enter oder Esc zurück")
+    (o, words::HINT_SCROLL_BACK)
 }
 
 /// A text, then a question with two answers (the first is the default). A text that is longer than `rows` scrolls above the answers, which

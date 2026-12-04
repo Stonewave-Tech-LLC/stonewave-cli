@@ -24,7 +24,21 @@ pub const ROOT_SERVER: &str =
 
 // ------------------------------------------------------------------ the start page and its areas
 
-pub const TAGLINE: &str = "Dein Werkzeug für Wave";
+pub const TAGLINE: &str = "Dein Stonewave-Werkzeug";
+
+// The key hints at the bottom of the menu. Only keys that work on that page are named: on the start page q (and Esc) leaves the menu,
+// on every page below it Esc, q and the left arrow go back one page.
+pub const HINT_START: &str = "↑↓ wählen · Enter öffnen · q beenden";
+pub const HINT_PICK_BACK: &str = "↑↓ wählen · Enter öffnen · Esc oder q zurück";
+pub const HINT_BACK: &str = "Esc oder q zurück";
+pub const HINT_SIGN_IN_BACK: &str = "Enter anmelden · Esc oder q zurück";
+pub const HINT_LINK_BACK: &str = "↑↓ wählen · Enter Link zeigen · Esc oder q zurück";
+pub const HINT_SCROLL_BACK: &str = "↑↓ blättern · Enter, Esc oder q zurück";
+pub const HINT_RUN_BACK: &str = "↑↓ wählen · Enter ausführen · Esc oder q zurück";
+pub const HINT_OPEN_BACK: &str = "Enter öffnen · Esc oder q zurück";
+
+/// The agents page: what was found on this computer, under the sentence that nothing is connected.
+pub const FOUND_HEADING: &str = "Auf diesem Computer gefunden:";
 pub const START_HEADING: &str = "Was möchtest du tun?";
 pub const NOT_SIGNED_IN: &str = "nicht angemeldet";
 
