@@ -1148,46 +1148,7 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
         outcome: finish(ctx, "daemon and agent sshd already stopped"),
     });
 
-    let mut ctx = Ctx::new(sys, dry);
-    let mut stuck: Option<String> = None;
-    if user_exists(sys, AGENT_USER) {
-        let sessions = sys.run("loginctl", &["list-sessions", "--no-legend"]);
-        let has_session = sessions.ok && sessions.out.contains(AGENT_USER);
-        let procs = sys.run("pgrep", &["-u", AGENT_USER]);
-        if has_session || (procs.ok && !procs.out.trim().is_empty()) {
-            if has_session {
-                ctx.act(
-                    format!("end the login sessions of {AGENT_USER}"),
-                    "loginctl",
-                    &["terminate-user", AGENT_USER],
-                )?;
-            }
-            // Exactly this user's processes, nothing else.
-            let procs = sys.run("pgrep", &["-u", AGENT_USER]);
-            if procs.ok && !procs.out.trim().is_empty() && !dry {
-                let killed = sys.run("pkill", &["-KILL", "-u", AGENT_USER]);
-                // pkill answers "nothing matched" with a failure too, so look again instead of trusting its status.
-                let left = sys.run("pgrep", &["-u", AGENT_USER]);
-                if left.ok && !left.out.trim().is_empty() {
-                    stuck = Some(format!(
-                        "processes of {AGENT_USER} are still running after pkill ({}); end them by hand",
-                        killed.out.trim()
-                    ));
-                } else {
-                    ctx.note(format!("end the processes of {AGENT_USER}"));
-                }
-            } else if dry && procs.ok && !procs.out.trim().is_empty() {
-                ctx.note(format!("end the processes of {AGENT_USER}"));
-            }
-        }
-    }
-    reports.push(StepReport {
-        name: "Agent sessions",
-        outcome: match stuck {
-            Some(text) => Outcome::Attention(text),
-            None => finish(ctx, "no agent session open"),
-        },
-    });
+    reports.push(end_agent_sessions(sys, dry));
 
     // 2. Empty the trust list.
     let mut ctx = Ctx::new(sys, dry);
@@ -1290,6 +1251,182 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     Ok(reports)
 }
 
+/// How long `revoke` waits for the agent's processes to be gone after the kill: 20 looks, half a second apart.
+const WAIT_LOOKS: u32 = 20;
+const WAIT_STEP: &str = "0.5";
+
+/// Runs one command of the agent-sessions step. A failure does not stop the kill switch: it is kept, the next step still runs,
+/// and the step ends with "needs a look". Every command that ran is one line in the audit log.
+fn soft_step(
+    sys: &dyn Sys,
+    ctx: &mut Ctx,
+    problems: &mut Vec<String>,
+    what: String,
+    cmd: &str,
+    args: &[&str],
+) {
+    ctx.note(what.clone());
+    if ctx.dry {
+        return;
+    }
+    let r = sys.run(cmd, args);
+    let line = if r.ok {
+        format!("revoke: {what}")
+    } else {
+        problems.push(format!("{what} failed: {}", first_line(&r.out)));
+        format!("revoke: {what} FAILED")
+    };
+    // A missing log line must not stop the kill switch; the last step of revoke says so.
+    let _ = audit(sys, false, &line);
+}
+
+fn agent_pids(sys: &dyn Sys) -> Vec<String> {
+    let r = sys.run("pgrep", &["-u", AGENT_USER]);
+    if !r.ok {
+        return Vec::new();
+    }
+    r.out.split_whitespace().map(str::to_owned).collect()
+}
+
+fn agent_has_session(sys: &dyn Sys) -> bool {
+    let r = sys.run("loginctl", &["list-sessions", "--no-legend"]);
+    r.ok && r.out.contains(AGENT_USER)
+}
+
+/// What of the agent user is still there: processes, a login session, its systemd user manager.
+fn agent_leftovers(sys: &dyn Sys, manager: Option<&str>) -> Vec<String> {
+    let mut left = Vec::new();
+    let pids = agent_pids(sys);
+    if !pids.is_empty() {
+        left.push(format!("processes still running (pid {})", pids.join(", ")));
+    }
+    if agent_has_session(sys) {
+        left.push("a login session is still open".to_owned());
+    }
+    if let Some(unit) = manager
+        && is_active(sys, unit)
+    {
+        left.push(format!("the user manager {unit} is still running"));
+    }
+    left
+}
+
+/// The "Agent sessions" step of `revoke`. Order matters: the way in is already shut (services stopped), then lingering goes, the
+/// systemd user manager of the agent stops (it would start processes again), the sessions end, only then `pkill`, then a bounded
+/// wait until no process is left. Only a look at the real state, after all that, decides what is reported.
+fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
+    let mut ctx = Ctx::new(sys, dry);
+    let name = "Agent sessions";
+    if !user_exists(sys, AGENT_USER) {
+        return StepReport {
+            name,
+            outcome: finish(ctx, "no agent session open"),
+        };
+    }
+    let manager = passwd_field(sys, AGENT_USER, 2).map(|uid| format!("user@{uid}.service"));
+    let manager_running = manager.as_deref().is_some_and(|u| is_active(sys, u));
+    let linger_file = format!("/var/lib/systemd/linger/{AGENT_USER}");
+    let lingering = sys.exists(&linger_file);
+    let has_session = agent_has_session(sys);
+    let had_procs = !agent_pids(sys).is_empty();
+    if !(manager_running || lingering || has_session || had_procs) {
+        return StepReport {
+            name,
+            outcome: finish(ctx, "no agent session open"),
+        };
+    }
+    let mut problems = Vec::new();
+    if lingering {
+        soft_step(
+            sys,
+            &mut ctx,
+            &mut problems,
+            format!("turn off lingering for {AGENT_USER}"),
+            "loginctl",
+            &["disable-linger", AGENT_USER],
+        );
+    }
+    if let (true, Some(unit)) = (manager_running, manager.as_deref()) {
+        soft_step(
+            sys,
+            &mut ctx,
+            &mut problems,
+            format!("stop the user manager {unit}"),
+            "systemctl",
+            &["stop", unit],
+        );
+    }
+    if has_session || (!dry && agent_has_session(sys)) {
+        soft_step(
+            sys,
+            &mut ctx,
+            &mut problems,
+            format!("end the login sessions of {AGENT_USER}"),
+            "loginctl",
+            &["terminate-user", AGENT_USER],
+        );
+    }
+    // Exactly this user's processes, nothing else. pkill answers "nothing matched" with a failure too, so it is never
+    // trusted: the real state is looked at afterwards.
+    if dry {
+        if had_procs {
+            ctx.note(format!("end the processes of {AGENT_USER}"));
+        }
+    } else if !agent_pids(sys).is_empty() {
+        ctx.note(format!("end the processes of {AGENT_USER}"));
+        let killed = sys.run("pkill", &["-KILL", "-u", AGENT_USER]);
+        let _ = audit(
+            sys,
+            false,
+            &format!(
+                "revoke: pkill -KILL -u {AGENT_USER} ({})",
+                killed.out.trim()
+            ),
+        );
+        for _ in 0..WAIT_LOOKS {
+            if agent_pids(sys).is_empty() {
+                break;
+            }
+            sys.run("sleep", &[WAIT_STEP]);
+        }
+    }
+    if !dry {
+        let left = agent_leftovers(sys, manager.as_deref());
+        let _ = audit(
+            sys,
+            false,
+            &if left.is_empty() {
+                "revoke: agent sessions ended, nothing left".to_owned()
+            } else {
+                format!("revoke: left after all steps: {}", left.join("; "))
+            },
+        );
+        if !left.is_empty() || !problems.is_empty() {
+            let mut text = String::new();
+            if !left.is_empty() {
+                text.push_str(&format!(
+                    "still left of {AGENT_USER}: {}; end them by hand",
+                    left.join("; ")
+                ));
+            }
+            if !problems.is_empty() {
+                if !text.is_empty() {
+                    text.push_str(" · ");
+                }
+                text.push_str(&problems.join("; "));
+            }
+            return StepReport {
+                name,
+                outcome: Outcome::Attention(text),
+            };
+        }
+    }
+    StepReport {
+        name,
+        outcome: finish(ctx, "no agent session open"),
+    }
+}
+
 /// Whether any step wants a person to look at it (the summary must not say "revoked" then).
 pub fn needs_a_look(reports: &[StepReport]) -> bool {
     reports
@@ -1351,6 +1488,11 @@ pub mod fake {
         pub bad_sshd_config: bool,
         pub no_bin: bool,
         pub fail_pkill: bool,
+        /// The user manager cannot be stopped.
+        pub fail_stop_manager: bool,
+        /// After pkill the processes need this many more looks (pgrep calls) to be gone.
+        pub dying: RefCell<u32>,
+        pub killed: RefCell<bool>,
         pub fail_write: RefCell<Option<String>>,
         pub sessions: RefCell<bool>,
         pub procs: RefCell<bool>,
@@ -1479,6 +1621,7 @@ pub mod fake {
             let readonly = matches!(cmd, "id" | "getent" | "chage" | "pgrep")
                 || cmd == SSHD_BIN
                 || (cmd == "systemctl" && args.first().is_some_and(|a| a.starts_with("is-")))
+                || cmd == "sleep"
                 || (cmd == "loginctl" && args.first() == Some(&"list-sessions"));
             if !readonly {
                 self.log
@@ -1590,7 +1733,20 @@ pub mod fake {
                     self.active.borrow_mut().remove(*unit);
                     ok("")
                 }
+                ("systemctl", ["stop", unit]) if unit.starts_with("user@") => {
+                    if self.fail_stop_manager {
+                        return no("Failed to stop unit");
+                    }
+                    self.active.borrow_mut().remove(*unit);
+                    ok("")
+                }
                 ("systemctl", _) => ok(""),
+                ("loginctl", ["disable-linger", user]) => {
+                    self.files
+                        .borrow_mut()
+                        .remove(&format!("/var/lib/systemd/linger/{user}"));
+                    ok("")
+                }
                 ("loginctl", ["list-sessions", ..]) => {
                     if *self.sessions.borrow() {
                         ok("3 1000 stonewave-agent seat0")
@@ -1604,6 +1760,14 @@ pub mod fake {
                     ok("")
                 }
                 ("pgrep", _) => {
+                    if *self.procs.borrow() && *self.killed.borrow() {
+                        let mut d = self.dying.borrow_mut();
+                        if *d == 0 {
+                            *self.procs.borrow_mut() = false;
+                        } else {
+                            *d -= 1;
+                        }
+                    }
                     if *self.procs.borrow() {
                         ok("4242\n")
                     } else {
@@ -1614,7 +1778,10 @@ pub mod fake {
                     if self.fail_pkill {
                         return no("Operation not permitted");
                     }
-                    *self.procs.borrow_mut() = false;
+                    *self.killed.borrow_mut() = true;
+                    if *self.dying.borrow() == 0 {
+                        *self.procs.borrow_mut() = false;
+                    }
                     ok("")
                 }
                 _ => ok(""),
@@ -2191,11 +2358,142 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         let r = revoke(&fake, false, None).unwrap();
         let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
         match &s.outcome {
-            Outcome::Attention(t) => assert!(t.contains("still running"), "{t}"),
+            Outcome::Attention(t) => {
+                assert!(t.contains("processes still running (pid 4242)"), "{t}");
+                assert!(t.contains("end them by hand"), "{t}");
+            }
             other => panic!("pkill failure hidden: {other:?}"),
         }
         // the rest of the kill switch still ran
         assert_eq!(fake.users.borrow()[AGENT_USER], "/usr/sbin/nologin");
+    }
+
+    fn index_of(cmds: &[String], what: &str) -> usize {
+        cmds.iter()
+            .position(|c| c == what)
+            .unwrap_or_else(|| panic!("{what} never ran: {cmds:?}"))
+    }
+
+    #[test]
+    fn revoke_stops_the_user_manager_before_it_kills_and_logs_every_step() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        fake.active.borrow_mut().insert("user@999.service".into());
+        fake.files.borrow_mut().insert(
+            format!("/var/lib/systemd/linger/{AGENT_USER}"),
+            (String::new(), 0o644, "root".into(), "root".into()),
+        );
+        *fake.sessions.borrow_mut() = true;
+        *fake.procs.borrow_mut() = true;
+        let r = revoke(&fake, false, None).unwrap();
+        assert!(!needs_a_look(&r), "{r:#?}");
+        let cmds = fake.commands();
+        let linger = index_of(&cmds, "loginctl disable-linger stonewave-agent");
+        let manager = index_of(&cmds, "systemctl stop user@999.service");
+        let sessions = index_of(&cmds, "loginctl terminate-user stonewave-agent");
+        assert!(linger < manager && manager < sessions, "{cmds:?}");
+        // the way in (the services) was shut before any of it
+        let services = index_of(&cmds, "systemctl disable --now stonewave-sshd");
+        assert!(services < linger, "{cmds:?}");
+        assert!(!fake.active.borrow().contains("user@999.service"));
+        let log = fake.file(AUDIT).unwrap();
+        for line in [
+            "revoke: turn off lingering for stonewave-agent",
+            "revoke: stop the user manager user@999.service",
+            "revoke: end the login sessions of stonewave-agent",
+            "revoke: agent sessions ended, nothing left",
+        ] {
+            assert!(log.contains(line), "audit log lacks {line}: {log}");
+        }
+    }
+
+    #[test]
+    fn revoke_kills_only_after_the_user_manager_is_stopped() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        fake.active.borrow_mut().insert("user@999.service".into());
+        *fake.procs.borrow_mut() = true;
+        let r = revoke(&fake, false, None).unwrap();
+        assert!(!needs_a_look(&r), "{r:#?}");
+        let cmds = fake.commands();
+        let manager = index_of(&cmds, "systemctl stop user@999.service");
+        let kill = index_of(&cmds, "pkill -KILL -u stonewave-agent");
+        assert!(manager < kill, "{cmds:?}");
+        assert!(
+            fake.file(AUDIT)
+                .unwrap()
+                .contains("revoke: pkill -KILL -u stonewave-agent")
+        );
+    }
+
+    #[test]
+    fn revoke_waits_for_slow_processes_before_it_reports() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        *fake.procs.borrow_mut() = true;
+        *fake.dying.borrow_mut() = 5;
+        let r = revoke(&fake, false, None).unwrap();
+        assert!(!needs_a_look(&r), "{r:#?}");
+        assert!(!*fake.procs.borrow());
+    }
+
+    #[test]
+    fn revoke_gives_up_after_the_wait_and_names_what_is_left() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        fake.active.borrow_mut().insert("user@999.service".into());
+        *fake.procs.borrow_mut() = true;
+        *fake.dying.borrow_mut() = 1000;
+        let r = revoke(&fake, false, None).unwrap();
+        let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
+        match &s.outcome {
+            Outcome::Attention(t) => {
+                assert!(t.contains("processes still running (pid 4242)"), "{t}");
+                assert!(!t.contains("user manager"), "the manager was stopped: {t}");
+            }
+            other => panic!("leftovers hidden: {other:?}"),
+        }
+        assert!(
+            fake.file(AUDIT)
+                .unwrap()
+                .contains("revoke: left after all steps"),
+            "the log says what was left"
+        );
+    }
+
+    #[test]
+    fn revoke_reports_a_user_manager_that_cannot_be_stopped() {
+        let mut fake = Fake::new();
+        fake.fail_stop_manager = true;
+        run(&fake, false, vec![]);
+        fake.active.borrow_mut().insert("user@999.service".into());
+        let r = revoke(&fake, false, None).unwrap();
+        let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
+        match &s.outcome {
+            Outcome::Attention(t) => {
+                assert!(
+                    t.contains("the user manager user@999.service is still running"),
+                    "{t}"
+                );
+                assert!(t.contains("failed"), "{t}");
+            }
+            other => panic!("a running user manager was hidden: {other:?}"),
+        }
+        // the rest of the kill switch still ran
+        assert_eq!(fake.users.borrow()[AGENT_USER], "/usr/sbin/nologin");
+    }
+
+    #[test]
+    fn a_dry_revoke_runs_none_of_the_session_steps() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        fake.active.borrow_mut().insert("user@999.service".into());
+        *fake.sessions.borrow_mut() = true;
+        *fake.procs.borrow_mut() = true;
+        let r = revoke(&fake, true, None).unwrap();
+        let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
+        assert!(matches!(s.outcome, Outcome::Changed(_)), "{s:?}");
+        assert!(*fake.procs.borrow() && fake.active.borrow().contains("user@999.service"));
     }
 
     #[test]
