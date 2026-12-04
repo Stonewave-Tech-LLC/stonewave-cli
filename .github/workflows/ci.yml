@@ -375,7 +375,7 @@ jobs:
             mgr_before=$(systemctl is-active user@$(id -u stonewave-agent).service || true)
             sudo pkill -KILL -u stonewave-agent
             right_after=$(pgrep -u stonewave-agent | wc -l)
-            if [ "$right_after" -ne 0 ]; then ps -o pid,ppid,stat,cmd -u stonewave-agent; fresh=$((fresh+1)); fi
+            if [ "$right_after" -ne 0 ]; then ps -o pid,ppid,stat,cmd -u stonewave-agent || true; fresh=$((fresh+1)); fi
             n=0; while pgrep -u stonewave-agent >/dev/null; do sleep 0.1; n=$((n+1)); if [ $n -gt 100 ]; then break; fi; done
             echo "probe $i: processes before pkill=$before, user manager=$mgr_before, still listed right after pkill=$right_after, gone after $((n*100)) ms"
           done
