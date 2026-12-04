@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::banner;
 use crate::connect::{self, Account, ConnectError, Http, Pace, Wait};
+use crate::lang::Lang;
 use crate::relay::{self, ServerKey};
 use crate::setup;
 use crate::style::{ColorMode, pal};
@@ -192,47 +193,52 @@ fn dim_note(m: ColorMode, text: &str) -> String {
     format!("{MARGIN}{}", m.fg(pal::DIM, text))
 }
 
-fn yes_no_hint(m: ColorMode, question: &str) -> String {
+fn yes_no_hint(m: ColorMode, question: &str, lang: Lang) -> String {
     format!(
         "{DETAIL}{}  {} {}  {}  {} {}",
         m.bold(question),
-        m.fg_bold(pal::AMBER, "y"),
-        m.fg(pal::GREY, "yes"),
+        m.fg_bold(pal::AMBER, lang.pick("j", "y")),
+        m.fg(pal::GREY, lang.pick("ja", "yes")),
         m.fg(pal::DIM, "·"),
         m.fg_bold(pal::GREY, "n"),
-        m.fg(pal::GREY, "no")
+        m.fg(pal::GREY, lang.pick("nein", "no"))
     )
 }
 
 /// Shows the y/n hint, waits for the answer and echoes it on the prompt line.
 pub(crate) fn ask(term: &mut Term, question: &str) -> Result<bool> {
+    ask_in(term, question, Lang::En)
+}
+
+/// [`ask`] in the reader's language (the hint and the echoed answer: `j ja · n nein`; `y` still says yes).
+pub(crate) fn ask_in(term: &mut Term, question: &str, lang: Lang) -> Result<bool> {
     let m = term.mode();
     let prompt_mark = term.mark();
-    term.line(&yes_no_hint(m, question));
+    term.line(&yes_no_hint(m, question, lang));
     term.show_cursor();
     let yes = term.ask_yes_no()?;
     term.hide_cursor();
-    echo_answer(term, prompt_mark, question, yes)?;
+    echo_answer(term, prompt_mark, question, yes, lang)?;
     Ok(yes)
 }
 
 /// A question whose answer is *no* unless the person says yes: Enter, n and Esc are no. Nothing is asked of a script (no terminal: no).
-pub(crate) fn ask_default_no(term: &mut Term, question: &str) -> Result<bool> {
+pub(crate) fn ask_default_no(term: &mut Term, question: &str, lang: Lang) -> Result<bool> {
     let m = term.mode();
     let prompt_mark = term.mark();
     term.line(&format!(
         "{DETAIL}{}  {} {}  {}  {} {}",
         m.bold(question),
-        m.fg_bold(pal::AMBER, "y"),
-        m.fg(pal::GREY, "yes"),
+        m.fg_bold(pal::AMBER, lang.pick("j", "y")),
+        m.fg(pal::GREY, lang.pick("ja", "yes")),
         m.fg(pal::DIM, "·"),
-        m.fg_bold(pal::GREY, "n or Enter"),
-        m.fg(pal::GREY, "no")
+        m.fg_bold(pal::GREY, lang.pick("n oder Enter", "n or Enter")),
+        m.fg(pal::GREY, lang.pick("nein", "no"))
     ));
     term.show_cursor();
     let yes = term.ask_yes_no_with(Some(false))?;
     term.hide_cursor();
-    echo_answer(term, prompt_mark, question, yes)?;
+    echo_answer(term, prompt_mark, question, yes, lang)?;
     Ok(yes)
 }
 
@@ -251,19 +257,20 @@ fn no_terminal_note(term: &mut Term) {
 }
 
 /// Shows the answer on the prompt line for a moment, so the choice is visible.
-fn echo_answer(term: &mut Term, mark: usize, question: &str, yes: bool) -> Result<()> {
+fn echo_answer(term: &mut Term, mark: usize, question: &str, yes: bool, lang: Lang) -> Result<()> {
+    let (yes_word, no_word) = (lang.pick("ja", "yes"), lang.pick("nein", "no"));
     if !term.caps.live {
         term.line(&format!(
             "{DETAIL}{question}  {}",
-            if yes { "yes" } else { "no" }
+            if yes { yes_word } else { no_word }
         ));
         return Ok(());
     }
     let m = term.mode();
     let answer = if yes {
-        m.fg_bold(pal::AMBER, "yes")
+        m.fg_bold(pal::AMBER, yes_word)
     } else {
-        m.fg_bold(pal::GREY, "no")
+        m.fg_bold(pal::GREY, no_word)
     };
     term.repaint(mark, &[format!("{DETAIL}{}  {answer}", m.bold(question))]);
     term.wait(Duration::from_millis(350))?;
@@ -286,7 +293,7 @@ pub fn load_trust_files(
     term: &mut Term,
     files: &[String],
 ) -> std::result::Result<Vec<crate::setup::TrustKey>, ()> {
-    crate::setup_flow::load_trust(term, files)
+    crate::setup_flow::load_trust(term, files, Lang::En)
 }
 
 pub fn connect_real(
@@ -491,6 +498,8 @@ fn enrol_and_set_up(
 
     let sys = crate::realsys::RealSys;
     let cfg = setup::Config {
+        // the connect screens are still English; their setup steps say the same
+        lang: Lang::En,
         version: crate::VERSION,
         trust: enrol.trust.clone(),
         restart_daemon: true,
@@ -500,7 +509,7 @@ fn enrol_and_set_up(
     match result {
         Ok(done) => {
             for r in &done {
-                for line in crate::setup_flow::row(m, r, false) {
+                for line in crate::setup_flow::row(m, r, false, Lang::En) {
                     term.line(&line);
                 }
             }
@@ -538,7 +547,7 @@ fn enrol_and_set_up(
         }
         Err((done, e)) => {
             for r in &done {
-                for line in crate::setup_flow::row(m, r, false) {
+                for line in crate::setup_flow::row(m, r, false, Lang::En) {
                     term.line(&line);
                 }
             }

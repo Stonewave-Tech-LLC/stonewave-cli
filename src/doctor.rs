@@ -503,7 +503,7 @@ fn outbound(p: &dyn Probe) -> Finding {
                         r.as_millis()
                     ),
                     format!(
-                        "Stonewave-Konto {} ms · Relay {} ms (Port {port})",
+                        "Stonewave-Konto {} ms · Leitung zu Wave {} ms (Port {port})",
                         d.as_millis(),
                         r.as_millis()
                     ),
@@ -516,7 +516,7 @@ fn outbound(p: &dyn Probe) -> Finding {
                         with_dns_hint(&why)
                     ),
                     format!(
-                        "Konto erreichbar ({} ms) · Relay {host}:{port} nicht erreichbar ({}): der Stonewave-Dienst braucht es",
+                        "Konto erreichbar ({} ms) · Leitung zu Wave {host}:{port} nicht erreichbar ({}): der Stonewave-Dienst braucht es",
                         d.as_millis(),
                         with_dns_hint_de(&why)
                     ),
@@ -656,6 +656,167 @@ pub fn run_all(p: &dyn Probe) -> Vec<Check> {
         .iter()
         .map(|&(id, label, label_de, f)| to_check(id, label, label_de, f(p)))
         .collect()
+}
+
+/// The English sentence of a check (what the daemon reports in its health report) as the German `stonewave status` says it, or `None` when
+/// the sentence is not one of this file's. `status` then shows it after a German lead-in instead of mixing the languages. The guard test
+/// `status_knows_every_sentence_of_every_check` runs every made-up server through it and compares with what [`run_all`] says in German.
+pub fn detail_de(id: &str, en: &str) -> Option<String> {
+    let exact = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .find(|(e, _)| *e == en)
+            .map(|(_, d)| (*d).to_owned())
+    };
+    match id {
+        "os" => exact(&[(
+            "no /etc/os-release: not a Linux server",
+            "/etc/os-release fehlt: kein Linux-Server",
+        )])
+        .or_else(|| {
+            let name = en.strip_suffix(" · not tested yet (Ubuntu 22.04–26.04, Debian 12–13)")?;
+            Some(format!(
+                "{name} · noch nicht getestet (Ubuntu 22.04–26.04, Debian 12–13)"
+            ))
+        }),
+        "arch" => exact(&[
+            (
+                "aarch64 (reported as arm64)",
+                "aarch64 (als arm64 gemeldet)",
+            ),
+            (
+                "unknown (uname failed)",
+                "unbekannt (uname ist fehlgeschlagen)",
+            ),
+        ])
+        .or_else(|| {
+            let other = en.strip_suffix(" · only x86_64 and aarch64")?;
+            Some(format!("{other} · nur x86_64 und aarch64"))
+        }),
+        "root" => exact(&[
+            (
+                "yes · needed once, for setup",
+                "ja · wird einmal für die Einrichtung gebraucht",
+            ),
+            (
+                "no · doctor works, setup needs sudo once",
+                "nein · doctor geht auch so, die Einrichtung braucht einmal sudo",
+            ),
+            ("unknown", "unbekannt"),
+        ]),
+        "systemd" => exact(&[
+            ("running", "läuft"),
+            (
+                "not running · the daemon needs systemd",
+                "läuft nicht · der Stonewave-Dienst braucht systemd",
+            ),
+        ]),
+        "openssh" => exact(&[
+            (
+                "no sshd · setup would install openssh-server",
+                "kein sshd · die Einrichtung würde openssh-server installieren",
+            ),
+            (
+                "sshd found, version unknown",
+                "sshd gefunden, Version unbekannt",
+            ),
+        ])
+        .or_else(|| {
+            let v = en.strip_prefix("sshd ")?;
+            if let Some(v) = v.strip_suffix(" or newer") {
+                let (have, need) = v.split_once(" · needs ")?;
+                return Some(format!("sshd {have} · braucht {need} oder neuer"));
+            }
+            let have = v.strip_suffix(" · certificates supported")?;
+            Some(format!("sshd {have} · Zertifikate werden unterstützt"))
+        }),
+        "clock" => exact(&[
+            ("synchronized", "synchron"),
+            (
+                "not synchronized · certificates depend on the time",
+                "nicht synchron · Zertifikate hängen von der Uhrzeit ab",
+            ),
+            (
+                "unknown (timedatectl not available)",
+                "unbekannt (timedatectl nicht verfügbar)",
+            ),
+        ]),
+        "outbound" => outbound_de(en),
+        "disk" => {
+            exact(&[("unknown (df failed)", "unbekannt (df ist fehlgeschlagen)")]).or_else(|| {
+                if let Some(mb) = en
+                    .strip_prefix("only ")
+                    .and_then(|r| r.strip_suffix(" MB free on /var"))
+                {
+                    return Some(format!("nur {mb} MB frei auf /var"));
+                }
+                let mb = en.strip_suffix(" MB free on /var")?;
+                Some(format!("{mb} MB frei auf /var"))
+            })
+        }
+        "firewall" => exact(&[
+            (
+                "ufw on · setup keeps it as it is",
+                "ufw ist an · die Einrichtung lässt es, wie es ist",
+            ),
+            (
+                "ufw installed but off · setup would propose basics, you confirm",
+                "ufw ist installiert, aber aus · die Einrichtung schlägt Grundregeln vor, du bestätigst",
+            ),
+            (
+                "no ufw · setup would propose basics, you confirm",
+                "kein ufw · die Einrichtung schlägt Grundregeln vor, du bestätigst",
+            ),
+        ]),
+        "existing" => exact(&[
+            (
+                "already set up · setup checks and keeps it",
+                "schon eingerichtet · die Einrichtung prüft es und lässt es, wie es ist",
+            ),
+            ("not set up yet", "noch nicht eingerichtet"),
+        ]),
+        _ => None,
+    }
+}
+
+/// The reason of a failed connection as `with_dns_hint` wrote it, without the hint.
+fn why_of(with_hint: &str) -> &str {
+    with_hint
+        .strip_suffix("; DNS cache? try again in a few minutes")
+        .unwrap_or(with_hint)
+}
+
+fn outbound_de(en: &str) -> Option<String> {
+    if let Some(r) = en.strip_prefix("account reachable (") {
+        let (ms, r) = r.split_once(" ms) · relay ")?;
+        let (addr, r) = r.split_once(" not reachable (")?;
+        let why = r.strip_suffix("): the daemon needs it")?;
+        return Some(format!(
+            "Konto erreichbar ({ms} ms) · Leitung zu Wave {addr} nicht erreichbar ({}): der Stonewave-Dienst braucht es",
+            with_dns_hint_de(why_of(why))
+        ));
+    }
+    if let Some(r) = en.strip_prefix("no direct connection (") {
+        let why = r.strip_suffix(") · a proxy is set; the daemon must use it")?;
+        return Some(format!(
+            "keine direkte Verbindung ({}) · ein Proxy ist gesetzt; der Stonewave-Dienst muss ihn nutzen",
+            with_dns_hint_de(why_of(why))
+        ));
+    }
+    if let Some(r) = en.strip_prefix(&format!("{OUTBOUND_HOST}:443 not reachable (")) {
+        let why = r.strip_suffix(") · the daemon only connects outbound")?;
+        return Some(format!(
+            "{OUTBOUND_HOST}:443 nicht erreichbar ({}) · der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+            with_dns_hint_de(why_of(why))
+        ));
+    }
+    let r = en.strip_prefix("account ")?;
+    let (d, r) = r.split_once(" ms · relay ")?;
+    let (rt, port) = r.split_once(" ms (port ")?;
+    let port = port.strip_suffix(')')?;
+    Some(format!(
+        "Stonewave-Konto {d} ms · Leitung zu Wave {rt} ms (Port {port})"
+    ))
 }
 
 /// Whether setup could go ahead: no check failed.
@@ -1304,5 +1465,116 @@ PRETTY_NAME=\"Fedora 41\"
         assert!(with_dns_hint_de("name not resolved").starts_with("Name nicht gefunden"));
         assert_eq!(with_dns_hint_de("timed out"), "keine Antwort in der Zeit");
         assert_eq!(with_dns_hint_de("some other kind"), "fehlgeschlagen");
+    }
+    /// A server that only differs in the way the network fails.
+    struct Net {
+        account: Option<&'static str>,
+        relay: Option<&'static str>,
+        proxy: bool,
+    }
+
+    impl Probe for Net {
+        fn read(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn connect(&self, host: &str, _: u16) -> std::result::Result<Duration, String> {
+            let err = if host == OUTBOUND_HOST {
+                self.account
+            } else {
+                self.relay
+            };
+            err.map_or(Ok(Duration::from_millis(7)), |e| Err(e.to_owned()))
+        }
+        fn env(&self, name: &str) -> Option<String> {
+            (self.proxy && name == "https_proxy").then(|| "http://p:1".to_owned())
+        }
+    }
+
+    /// The guard of `stonewave status`: it says the daemon's sentences in German by this table, so every sentence a check can report (every
+    /// warn and fail of every made-up server, every way the network can fail) must map to exactly the German `run_all` says.
+    #[test]
+    fn status_knows_every_sentence_of_every_check() {
+        let mut probes: Vec<Box<dyn Probe>> = servers()
+            .into_iter()
+            .map(|s| Box::new(s) as Box<dyn Probe>)
+            .collect();
+        for why in [
+            "name not resolved",
+            "name lookup timed out",
+            "timed out",
+            "connection refused",
+            "network unreachable",
+            "host unreachable",
+            "connection reset",
+            "permission denied",
+            "no address",
+            "something the system said",
+        ] {
+            probes.push(Box::new(Net {
+                account: None,
+                relay: Some(why),
+                proxy: false,
+            }));
+            probes.push(Box::new(Net {
+                account: Some(why),
+                relay: Some(why),
+                proxy: false,
+            }));
+            probes.push(Box::new(Net {
+                account: Some(why),
+                relay: Some(why),
+                proxy: true,
+            }));
+        }
+        let mut seen = 0;
+        for p in &probes {
+            // `status` shows what is not fine; a plain `ok` sentence (the name of the system, the architecture) is never mapped
+            for c in run_all(p.as_ref())
+                .into_iter()
+                .filter(|c| matches!(c.level, Level::Warn | Level::Fail | Level::Info))
+            {
+                let said = detail_de(c.id, &c.detail);
+                assert_eq!(
+                    said.as_deref(),
+                    Some(c.detail_de.as_str()),
+                    "{}: {}",
+                    c.id,
+                    c.detail
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 100, "{seen}");
+        // a sentence from the future is not guessed at
+        assert_eq!(detail_de("disk", "only 2 GB left"), None);
+        assert_eq!(detail_de("nothing", "running"), None);
+    }
+
+    #[test]
+    fn the_german_screens_say_no_relay_and_no_bare_line() {
+        for p in servers() {
+            for c in run_all(&p) {
+                assert!(!c.detail_de.contains("Relay"), "{}", c.detail_de);
+            }
+        }
+        let net = Net {
+            account: None,
+            relay: Some("timed out"),
+            proxy: false,
+        };
+        let out = run_all(&net);
+        let t = out.iter().find(|c| c.id == "outbound").unwrap();
+        assert!(t.detail_de.contains("Leitung zu Wave"), "{}", t.detail_de);
+        assert!(
+            t.detail.contains("relay"),
+            "the English words stay: {}",
+            t.detail
+        );
     }
 }

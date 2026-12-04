@@ -11,6 +11,7 @@
 
 use crate::b64;
 use crate::doctor::{Check, Level};
+use crate::lang::Lang;
 
 pub const BIN: &str = "/usr/local/bin/stonewave";
 pub const ETC: &str = "/etc/stonewave";
@@ -105,16 +106,19 @@ pub enum Outcome {
 pub struct Ctx<'a> {
     pub sys: &'a dyn Sys,
     pub dry: bool,
+    /// The language of the lines a person reads (the changes, the errors). Log lines and files are always English.
+    pub lang: Lang,
     pub changes: Vec<Change>,
 }
 
 type R<T> = Result<T, String>;
 
 impl<'a> Ctx<'a> {
-    pub fn new(sys: &'a dyn Sys, dry: bool) -> Ctx<'a> {
+    pub fn new(sys: &'a dyn Sys, dry: bool, lang: Lang) -> Ctx<'a> {
         Ctx {
             sys,
             dry,
+            lang,
             changes: Vec::new(),
         }
     }
@@ -152,8 +156,9 @@ impl<'a> Ctx<'a> {
     /// make root change the owner or mode of something else, so such a path is refused.
     fn refuse_symlink(&self, path: &str) -> R<()> {
         if self.sys.is_symlink(path) {
-            return Err(format!(
-                "{path} is a symbolic link: refused (remove it and run again)"
+            return Err(self.lang.pick(
+                format!("{path} ist ein symbolischer Link: abgelehnt (entferne ihn und starte noch einmal)"),
+                format!("{path} is a symbolic link: refused (remove it and run again)"),
             ));
         }
         Ok(())
@@ -182,12 +187,13 @@ impl<'a> Ctx<'a> {
         if same && self.matches(path, mode, owner) {
             return Ok(false);
         }
-        let verb = if self.sys.exists(path) {
-            "update"
-        } else {
-            "create"
-        };
-        self.note(format!("{verb} {path}"));
+        let exists = self.sys.exists(path);
+        self.note(match (exists, self.lang) {
+            (true, Lang::De) => format!("aktualisieren: {path}"),
+            (false, Lang::De) => format!("anlegen: {path}"),
+            (true, Lang::En) => format!("update {path}"),
+            (false, Lang::En) => format!("create {path}"),
+        });
         if self.dry {
             return Ok(true);
         }
@@ -216,9 +222,15 @@ impl<'a> Ctx<'a> {
         let tested = check(&candidate);
         if !tested.ok {
             self.sys.remove(&candidate);
-            return Err(format!(
-                "the new {path} does not pass its check: {}",
-                first_line(&tested.out)
+            return Err(self.lang.pick(
+                format!(
+                    "die neue Datei {path} besteht ihre Prüfung nicht: {}",
+                    first_line(&tested.out)
+                ),
+                format!(
+                    "the new {path} does not pass its check: {}",
+                    first_line(&tested.out)
+                ),
             ));
         }
         self.sys.remove(&candidate);
@@ -229,12 +241,13 @@ impl<'a> Ctx<'a> {
         if self.sys.exists(path) && self.matches(path, mode, owner) {
             return Ok(false);
         }
-        let verb = if self.sys.exists(path) {
-            "fix rights of"
-        } else {
-            "create"
-        };
-        self.note(format!("{verb} {path}/"));
+        let exists = self.sys.exists(path);
+        self.note(match (exists, self.lang) {
+            (true, Lang::De) => format!("Rechte korrigieren: {path}/"),
+            (false, Lang::De) => format!("anlegen: {path}/"),
+            (true, Lang::En) => format!("fix rights of {path}/"),
+            (false, Lang::En) => format!("create {path}/"),
+        });
         if self.dry {
             return Ok(true);
         }
@@ -289,21 +302,50 @@ fn clean_device(raw: &str) -> String {
 /// `type base64 [device name]`. The key is checked for real: its own length-prefixed type name must
 /// match the type in front of it, so a line cannot carry something else than it says.
 pub fn parse_key_line(line: &str, fallback_name: &str) -> R<TrustKey> {
+    parse_key_line_in(line, fallback_name, Lang::En)
+}
+
+/// [`parse_key_line`] with the reason in the reader's language.
+pub fn parse_key_line_in(line: &str, fallback_name: &str, lang: Lang) -> R<TrustKey> {
     let mut parts = line.split_whitespace();
-    let kind = parts.next().ok_or("empty line")?;
-    let key = parts.next().ok_or("no key after the key type")?;
+    let kind = parts
+        .next()
+        .ok_or_else(|| lang.pick("leere Zeile", "empty line").to_owned())?;
+    let key = parts.next().ok_or_else(|| {
+        lang.pick(
+            "nach dem Schlüsseltyp fehlt der Schlüssel",
+            "no key after the key type",
+        )
+        .to_owned()
+    })?;
     if !KEY_TYPES.contains(&kind) {
-        return Err(format!(
-            "key type {kind} is not allowed (ecdsa-sha2-nistp256 or ssh-ed25519 only)"
+        return Err(lang.pick(
+            format!(
+                "Schlüsseltyp {kind} ist nicht erlaubt (nur ecdsa-sha2-nistp256 oder ssh-ed25519)"
+            ),
+            format!("key type {kind} is not allowed (ecdsa-sha2-nistp256 or ssh-ed25519 only)"),
         ));
     }
-    let blob = b64::decode(key).ok_or("the key is not valid base64")?;
+    let blob = b64::decode(key).ok_or_else(|| {
+        lang.pick(
+            "der Schlüssel ist kein gültiges Base64",
+            "the key is not valid base64",
+        )
+        .to_owned()
+    })?;
     if blob.len() < 4 {
-        return Err("the key is too short".into());
+        return Err(lang
+            .pick("der Schlüssel ist zu kurz", "the key is too short")
+            .to_owned());
     }
     let n = u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
     if blob.get(4..4 + n) != Some(kind.as_bytes()) {
-        return Err("the key does not belong to its key type".into());
+        return Err(lang
+            .pick(
+                "der Schlüssel passt nicht zu seinem Schlüsseltyp",
+                "the key does not belong to its key type",
+            )
+            .to_owned());
     }
     let rest: Vec<&str> = parts.collect();
     let joined = rest.join(" ");
@@ -319,15 +361,20 @@ pub fn parse_key_line(line: &str, fallback_name: &str) -> R<TrustKey> {
 }
 
 /// A file with one public key per line (`#` starts a comment).
-pub fn parse_trust_file(text: &str) -> R<Vec<TrustKey>> {
+pub fn parse_trust_file(text: &str, lang: Lang) -> R<Vec<TrustKey>> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let k = parse_key_line(line, &format!("device-{}", out.len() + 1))
-            .map_err(|e| format!("line {}: {e}", i + 1))?;
+        let k =
+            parse_key_line_in(line, &format!("device-{}", out.len() + 1), lang).map_err(|e| {
+                lang.pick(
+                    format!("Zeile {}: {e}", i + 1),
+                    format!("line {}: {e}", i + 1),
+                )
+            })?;
         out.push(k);
     }
     Ok(out)
@@ -356,15 +403,37 @@ pub fn foreign_lines(text: &str) -> Vec<usize> {
         .collect()
 }
 
-fn foreign_message(lines: &[usize]) -> String {
-    format!(
-        "{TRUST} has line(s) {} that stonewave does not understand (not an ssh-ed25519 or ecdsa-sha2-nistp256 key without options). It was left as it is: fix or remove them by hand",
-        lines
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
+/// The trust file has lines stonewave cannot read. `revoking`: the step is a revoke, which keeps those lines and says that this server
+/// still trusts them.
+fn foreign_message(lines: &[usize], lang: Lang, revoking: bool) -> String {
+    let nums = lines
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match (lang, revoking) {
+        (Lang::De, false) => format!(
+            "In {TRUST} stehen Zeilen ({nums}), die Stonewave nicht versteht (kein ssh-ed25519- oder ecdsa-sha2-nistp256-Schlüssel ohne Optionen). Die Datei wurde nicht verändert: korrigiere oder entferne sie von Hand"
+        ),
+        (Lang::De, true) => format!(
+            "In {TRUST} stehen Zeilen ({nums}), die Stonewave nicht versteht (kein ssh-ed25519- oder ecdsa-sha2-nistp256-Schlüssel ohne Optionen). Sie wurden behalten: korrigiere oder entferne sie von Hand; bis dahin vertraut dieser Server ihnen noch als Zertifizierungsstellen"
+        ),
+        (Lang::En, false) => format!(
+            "{TRUST} has line(s) {nums} that stonewave does not understand (not an ssh-ed25519 or ecdsa-sha2-nistp256 key without options). It was left as it is: fix or remove them by hand"
+        ),
+        (Lang::En, true) => format!(
+            "{TRUST} has line(s) {nums} that stonewave does not understand (not an ssh-ed25519 or ecdsa-sha2-nistp256 key without options). They were kept: fix or remove them by hand; until then this server still trusts them as certificate authorities"
+        ),
+    }
+}
+
+/// "1 Admin-Gerät" / "2 Admin-Geräte" (English: "admin device(s)").
+fn admin_devices(n: usize, lang: Lang) -> String {
+    match (lang, n) {
+        (Lang::De, 1) => "1 Admin-Gerät".to_owned(),
+        (Lang::De, n) => format!("{n} Admin-Geräte"),
+        (Lang::En, n) => format!("{n} admin device(s)"),
+    }
 }
 
 /// The trust file without the keys stonewave itself manages; comments and every line it does not understand stay.
@@ -547,6 +616,8 @@ pub fn state_json(version: &str, revoked: bool) -> String {
 
 /// What a run of setup is asked to do.
 pub struct Config<'a> {
+    /// The language of what a person reads.
+    pub lang: Lang,
     pub version: &'a str,
     /// Keys to add to the trust list (the list on the server is never shortened here).
     pub trust: Vec<TrustKey>,
@@ -565,13 +636,41 @@ pub const STEP_NAMES: [&str; 8] = [
     "Health",
 ];
 
+/// The name of a step in the reader's language. The reports carry the English name; the screens say this one.
+pub fn step_name(lang: Lang, en: &str) -> &'static str {
+    let (de, en) = match en {
+        "Precheck" => ("Vorprüfung", "Precheck"),
+        "Users" => ("Benutzer", "Users"),
+        "Admin keys" => ("Admin-Schlüssel", "Admin keys"),
+        "Agent SSH" => ("Zugang für Agenten (SSH)", "Agent SSH"),
+        "Daemon" => ("Stonewave-Dienst", "Daemon"),
+        "Firewall" => ("Firewall", "Firewall"),
+        "Logbook" => ("Protokoll", "Logbook"),
+        "Health" => ("Funktionsprüfung", "Health"),
+        "Own logs" => ("Eigene Logs", "Own logs"),
+        "Services" => ("Dienste", "Services"),
+        "Agent sessions" => ("Agenten-Sitzungen", "Agent sessions"),
+        "Agent user" => ("Agenten-Benutzer", "Agent user"),
+        "Audit log" => ("Protokoll", "Audit log"),
+        _ => ("", ""),
+    };
+    if de.is_empty() {
+        "?"
+    } else {
+        lang.pick(de, en)
+    }
+}
+
 /// Step 0. Changes nothing. Outbound access is not needed for the local setup: the account and the
 /// relay are only needed once the server connects, so a failed `outbound` is only a note here.
-pub fn precheck(checks: &[Check]) -> Outcome {
+pub fn precheck(checks: &[Check], lang: Lang) -> Outcome {
     let blocking: Vec<String> = checks
         .iter()
         .filter(|c| c.level == Level::Fail && c.id != "outbound")
-        .map(|c| format!("{}: {}", c.label, c.detail))
+        .map(|c| match lang {
+            Lang::De => format!("{}: {}", c.label_de, c.detail_de),
+            Lang::En => format!("{}: {}", c.label, c.detail),
+        })
         .collect();
     if !blocking.is_empty() {
         return Outcome::Attention(blocking.join("; "));
@@ -580,10 +679,22 @@ pub fn precheck(checks: &[Check]) -> Outcome {
         .iter()
         .filter(|c| c.level == Level::Warn && c.id != "outbound")
         .count();
-    Outcome::Kept(if warns == 0 {
-        "this server can be set up".into()
-    } else {
-        format!("can be set up · {warns} thing(s) worth a look (stonewave doctor)")
+    Outcome::Kept(match (warns, lang) {
+        (0, _) => lang
+            .pick(
+                "dieser Server lässt sich einrichten",
+                "this server can be set up",
+            )
+            .to_owned(),
+        (1, Lang::De) => {
+            "lässt sich einrichten · 1 Punkt sollte angesehen werden (stonewave doctor)".to_owned()
+        }
+        (n, Lang::De) => {
+            format!(
+                "lässt sich einrichten · {n} Punkte sollten angesehen werden (stonewave doctor)"
+            )
+        }
+        (n, Lang::En) => format!("can be set up · {n} thing(s) worth a look (stonewave doctor)"),
     })
 }
 
@@ -600,11 +711,16 @@ fn passwd_field(sys: &dyn Sys, name: &str, index: usize) -> Option<String> {
 }
 
 /// Step 1: the agent user (no password, no sudo) and the daemon user.
-pub fn users(sys: &dyn Sys, dry: bool) -> R<Outcome> {
-    let mut ctx = Ctx::new(sys, dry);
+pub fn users(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
     if !user_exists(sys, DAEMON_USER) {
         ctx.act(
-            format!("create user {DAEMON_USER} (no shell, no home, no sudo)"),
+            lang.pick(
+                format!(
+                    "Benutzer {DAEMON_USER} anlegen (keine Shell, kein Home-Ordner, kein sudo)"
+                ),
+                format!("create user {DAEMON_USER} (no shell, no home, no sudo)"),
+            ),
             "useradd",
             &[
                 "--system",
@@ -622,7 +738,10 @@ pub fn users(sys: &dyn Sys, dry: bool) -> R<Outcome> {
     }
     if !user_exists(sys, AGENT_USER) {
         ctx.act(
-            format!("create user {AGENT_USER} (no password, no sudo)"),
+            lang.pick(
+                format!("Benutzer {AGENT_USER} anlegen (kein Passwort, kein sudo)"),
+                format!("create user {AGENT_USER} (no password, no sudo)"),
+            ),
             "useradd",
             &[
                 "--system",
@@ -641,7 +760,12 @@ pub fn users(sys: &dyn Sys, dry: bool) -> R<Outcome> {
         // A user a revoke locked (nologin shell, expired account) is opened again by a new setup.
         if passwd_field(sys, AGENT_USER, 6).is_some_and(|s| s != "/bin/sh") {
             ctx.act(
-                format!("restore the shell of {AGENT_USER} (it was locked by a revoke)"),
+                lang.pick(
+                    format!(
+                        "Shell von {AGENT_USER} wiederherstellen (ein revoke hatte sie gesperrt)"
+                    ),
+                    format!("restore the shell of {AGENT_USER} (it was locked by a revoke)"),
+                ),
                 "usermod",
                 &["--shell", "/bin/sh", AGENT_USER],
             )?;
@@ -655,7 +779,10 @@ pub fn users(sys: &dyn Sys, dry: bool) -> R<Outcome> {
                 .is_some_and(|l| !l.contains("never"));
         if expired {
             ctx.act(
-                format!("clear the expiry of {AGENT_USER} (it was locked by a revoke)"),
+                lang.pick(
+                    format!("Ablaufdatum von {AGENT_USER} löschen (ein revoke hatte es gesetzt)"),
+                    format!("clear the expiry of {AGENT_USER} (it was locked by a revoke)"),
+                ),
                 "usermod",
                 &["--expiredate", "", AGENT_USER],
             )?;
@@ -670,27 +797,36 @@ pub fn users(sys: &dyn Sys, dry: bool) -> R<Outcome> {
             .filter(|g| FORBIDDEN_GROUPS.contains(g))
             .collect();
         if !bad.is_empty() {
-            return Ok(Outcome::Attention(format!(
-                "{AGENT_USER} is in group(s) {}: it would have more than reading rights. Remove it from them",
-                bad.join(", ")
+            return Ok(Outcome::Attention(lang.pick(
+                format!(
+                    "{AGENT_USER} gehört zu diesen Gruppen: {}. Damit hätte er mehr als Leserechte. Nimm ihn aus diesen Gruppen heraus",
+                    bad.join(", ")
+                ),
+                format!(
+                    "{AGENT_USER} is in group(s) {}: it would have more than reading rights. Remove it from them",
+                    bad.join(", ")
+                ),
             )));
         }
     }
     if user_exists(sys, AGENT_USER) || !dry {
         ctx.dir(AGENT_HOME, 0o700, (AGENT_USER, AGENT_USER))?;
     }
-    Ok(finish(ctx, "users in place"))
+    Ok(finish(
+        ctx,
+        lang.pick("Benutzer sind eingerichtet", "users in place"),
+    ))
 }
 
 /// Step 2: the trust list. Keys are added, never taken away here (that is `revoke`).
-pub fn admin_keys(sys: &dyn Sys, dry: bool, wanted: &[TrustKey]) -> R<Outcome> {
-    let mut ctx = Ctx::new(sys, dry);
+pub fn admin_keys(sys: &dyn Sys, dry: bool, wanted: &[TrustKey], lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
     ctx.dir(ETC, 0o755, ("root", "root"))?;
     ctx.dir(ETC_SSH, 0o755, ("root", "root"))?;
     let existing_text = sys.read(TRUST).unwrap_or_default();
     let foreign = foreign_lines(&existing_text);
     if !foreign.is_empty() {
-        return Ok(Outcome::Attention(foreign_message(&foreign)));
+        return Ok(Outcome::Attention(foreign_message(&foreign, lang, false)));
     }
     let mut keys = read_trust(&existing_text);
     for k in wanted {
@@ -698,20 +834,30 @@ pub fn admin_keys(sys: &dyn Sys, dry: bool, wanted: &[TrustKey]) -> R<Outcome> {
             continue;
         }
         keys.push(k.clone());
-        ctx.note(format!("trust admin device \"{}\"", k.device));
+        ctx.note(lang.pick(
+            format!(
+                "Admin-Gerät „{}“ eintragen (darf Zugänge freigeben)",
+                k.device
+            ),
+            format!("trust admin device \"{}\"", k.device),
+        ));
     }
     ctx.file(TRUST, &render_trust(&keys), 0o644, ("root", "root"))?;
     if keys.is_empty() {
-        let msg = "no admin device is trusted yet · the agent cannot log in until one is added (stonewave setup --trust-file <file>)";
+        let msg = lang.pick(
+            "noch kein Admin-Gerät eingetragen · der Agent kann sich erst anmelden, wenn eines eingetragen ist (stonewave setup --trust-file <Datei>)",
+            "no admin device is trusted yet · the agent cannot log in until one is added (stonewave setup --trust-file <file>)",
+        );
         if ctx.changes.is_empty() {
             return Ok(Outcome::Kept(msg.into()));
         }
-        ctx.note(format!("note: {msg}"));
+        ctx.note(format!("{}: {msg}", lang.pick("Hinweis", "note")));
     }
-    Ok(finish(
-        ctx,
-        &format!("{} admin device(s) trusted", keys.len()),
-    ))
+    let kept = match lang {
+        Lang::De => format!("{} eingetragen", admin_devices(keys.len(), lang)),
+        Lang::En => format!("{} trusted", admin_devices(keys.len(), lang)),
+    };
+    Ok(finish(ctx, &kept))
 }
 
 fn is_active(sys: &dyn Sys, unit: &str) -> bool {
@@ -723,11 +869,15 @@ fn is_enabled(sys: &dyn Sys, unit: &str) -> bool {
 }
 
 /// Step 3: the agent sshd on 127.0.0.1, with its own host key, principals file, revocation list and unit.
-pub fn agent_ssh(sys: &dyn Sys, dry: bool) -> R<Outcome> {
-    let mut ctx = Ctx::new(sys, dry);
+pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
     if !sys.exists(SSHD_BIN) {
         return Ok(Outcome::Attention(
-            "no OpenSSH server installed · install it first (apt install openssh-server)".into(),
+            lang.pick(
+                "kein OpenSSH-Server installiert · installiere ihn zuerst (apt install openssh-server)",
+                "no OpenSSH server installed · install it first (apt install openssh-server)",
+            )
+            .into(),
         ));
     }
     ctx.dir(PRINCIPALS_DIR, 0o755, ("root", "root"))?;
@@ -739,7 +889,10 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool) -> R<Outcome> {
     )?;
     if !sys.exists(HOST_KEY) {
         ctx.act(
-            "make the host key of the agent sshd (ed25519, own key, not the server's)",
+            lang.pick(
+                "Host-Schlüssel für den SSH-Zugang der Agenten erzeugen (ed25519, ein eigener, nicht der des Servers)",
+                "make the host key of the agent sshd (ed25519, own key, not the server's)",
+            ),
             "ssh-keygen",
             &[
                 "-q",
@@ -756,7 +909,7 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool) -> R<Outcome> {
     }
     if !sys.exists(KRL) {
         ctx.act(
-            "make an empty revocation list",
+            lang.pick("leere Sperrliste anlegen", "make an empty revocation list"),
             "ssh-keygen",
             &["-q", "-k", "-f", KRL],
         )?;
@@ -773,38 +926,55 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool) -> R<Outcome> {
     )?;
     let unit_changed = ctx.file(SSHD_UNIT, &sshd_unit(), 0o644, ("root", "root"))?;
     if unit_changed {
-        ctx.act("reload systemd", "systemctl", &["daemon-reload"])?;
+        ctx.act(
+            lang.pick("systemd neu laden", "reload systemd"),
+            "systemctl",
+            &["daemon-reload"],
+        )?;
     }
     let name = "stonewave-sshd";
     if !is_enabled(sys, name) || !is_active(sys, name) {
         if !is_enabled(sys, name) {
-            ctx.note(format!("enable {name}"));
+            ctx.note(lang.pick(format!("{name} einschalten"), format!("enable {name}")));
         }
         if !is_active(sys, name) {
-            ctx.note(format!("start {name}"));
+            ctx.note(lang.pick(format!("{name} starten"), format!("start {name}")));
         }
         if !dry {
             let r = sys.run("systemctl", &["enable", "--now", name]);
             if !r.ok {
-                return Err(format!("could not start {name}: {}", first_line(&r.out)));
+                return Err(lang.pick(
+                    format!("{name} ließ sich nicht starten: {}", first_line(&r.out)),
+                    format!("could not start {name}: {}", first_line(&r.out)),
+                ));
             }
         }
     } else if config_changed || unit_changed {
         ctx.act(
-            format!("restart {name} for the new configuration"),
+            lang.pick(
+                format!("{name} neu starten (neue Konfiguration)"),
+                format!("restart {name} for the new configuration"),
+            ),
             "systemctl",
             &["restart", name],
         )?;
     }
-    Ok(finish(ctx, "agent sshd in place on 127.0.0.1:2222"))
+    Ok(finish(
+        ctx,
+        lang.pick(
+            "SSH-Zugang der Agenten ist eingerichtet auf 127.0.0.1:2222",
+            "agent sshd in place on 127.0.0.1:2222",
+        ),
+    ))
 }
 
 /// Step 4: the daemon service. It runs from the installed binary, so that one has to exist.
-pub fn daemon(sys: &dyn Sys, dry: bool, version: &str, restart: bool) -> R<Outcome> {
-    let mut ctx = Ctx::new(sys, dry);
+pub fn daemon(sys: &dyn Sys, dry: bool, version: &str, restart: bool, lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
     if !sys.exists(BIN) {
-        return Ok(Outcome::Attention(format!(
-            "stonewave is not installed at {BIN} · install it with the command from Wave (install.sh), then run setup again"
+        return Ok(Outcome::Attention(lang.pick(
+            format!("Unter {BIN} fehlt stonewave: installiere es mit dem Befehl aus Wave (install.sh) und starte setup danach noch einmal"),
+            format!("stonewave is not installed at {BIN} · install it with the command from Wave (install.sh), then run setup again"),
         )));
     }
     ctx.dir(VAR_LIB, 0o750, (DAEMON_USER, DAEMON_USER))?;
@@ -815,16 +985,30 @@ pub fn daemon(sys: &dyn Sys, dry: bool, version: &str, restart: bool) -> R<Outco
             // This folder belongs to the daemon's user: a link planted there must not make root change another file.
             ctx.refuse_symlink(file)?;
             ctx.act(
-                format!("give {file} to {DAEMON_USER} (mode 600)"),
+                lang.pick(
+                    format!("{file} an {DAEMON_USER} übergeben (Modus 600)"),
+                    format!("give {file} to {DAEMON_USER} (mode 600)"),
+                ),
                 "chown",
                 &["-h", &format!("{DAEMON_USER}:{DAEMON_USER}"), file],
             )?;
-            ctx.chmod(format!("close {file} to everybody else"), 0o600, file)?;
+            ctx.chmod(
+                lang.pick(
+                    format!("{file} für alle anderen schließen"),
+                    format!("close {file} to everybody else"),
+                ),
+                0o600,
+                file,
+            )?;
         }
     }
     let unit_changed = ctx.file(DAEMON_UNIT, &daemon_unit(), 0o644, ("root", "root"))?;
     if unit_changed {
-        ctx.act("reload systemd", "systemctl", &["daemon-reload"])?;
+        ctx.act(
+            lang.pick("systemd neu laden", "reload systemd"),
+            "systemctl",
+            &["daemon-reload"],
+        )?;
     }
     // The running daemon must be the installed version.
     let installed_version = sys
@@ -835,46 +1019,65 @@ pub fn daemon(sys: &dyn Sys, dry: bool, version: &str, restart: bool) -> R<Outco
     let name = "stonewaved";
     if !is_enabled(sys, name) || !is_active(sys, name) {
         if !is_enabled(sys, name) {
-            ctx.note(format!("enable {name}"));
+            ctx.note(lang.pick(format!("{name} einschalten"), format!("enable {name}")));
         }
         if !is_active(sys, name) {
-            ctx.note(format!("start {name}"));
+            ctx.note(lang.pick(format!("{name} starten"), format!("start {name}")));
         }
         if !dry {
             let r = sys.run("systemctl", &["enable", "--now", name]);
             if !r.ok {
-                return Err(format!("could not start {name}: {}", first_line(&r.out)));
+                return Err(lang.pick(
+                    format!("{name} ließ sich nicht starten: {}", first_line(&r.out)),
+                    format!("could not start {name}: {}", first_line(&r.out)),
+                ));
             }
         }
     } else if unit_changed || outdated || restart {
         ctx.act(
-            format!("restart {name} (new unit, new version or new server key)"),
+            lang.pick(
+                format!("{name} neu starten (neue Dienstdatei, neue Version oder neuer Server-Schlüssel)"),
+                format!("restart {name} (new unit, new version or new server key)"),
+            ),
             "systemctl",
             &["restart", name],
         )?;
     }
-    Ok(finish(ctx, "daemon in place"))
+    Ok(finish(
+        ctx,
+        lang.pick("Stonewave-Dienst ist eingerichtet", "daemon in place"),
+    ))
 }
 
 /// Step 5: the firewall. This build never changes it: a wrong rule can lock the admin out of their
 /// own server, and the daemon needs no inbound port. It says what it found.
-pub fn firewall(sys: &dyn Sys) -> Outcome {
+pub fn firewall(sys: &dyn Sys, lang: Lang) -> Outcome {
     let ufw = sys.read("/etc/ufw/ufw.conf").unwrap_or_default();
     if ufw
         .lines()
         .any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"))
     {
-        Outcome::Kept("ufw is on · left as it is".into())
+        Outcome::Kept(
+            lang.pick(
+                "ufw ist an · bleibt, wie es ist",
+                "ufw is on · left as it is",
+            )
+            .into(),
+        )
     } else {
         Outcome::Kept(
-            "no active firewall seen · not changed by this build; the agent sshd listens on 127.0.0.1 only".into(),
+            lang.pick(
+                "keine aktive Firewall gefunden · diese Version ändert nichts daran; der SSH-Zugang der Agenten lauscht nur auf 127.0.0.1",
+                "no active firewall seen · not changed by this build; the agent sshd listens on 127.0.0.1 only",
+            )
+            .into(),
         )
     }
 }
 
 /// Step 6: the audit log and its rotation. The log stays after a revoke.
-pub fn logbook(sys: &dyn Sys, dry: bool) -> R<Outcome> {
-    let mut ctx = Ctx::new(sys, dry);
+pub fn logbook(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
     ctx.dir(VAR_LOG, 0o755, ("root", "root"))?;
     // The agent shell appends to it as its own user; the daemon reads it through the group.
     if !sys.exists(AUDIT) {
@@ -882,14 +1085,27 @@ pub fn logbook(sys: &dyn Sys, dry: bool) -> R<Outcome> {
     } else if !ctx.matches(AUDIT, 0o640, (AGENT_USER, DAEMON_USER)) {
         ctx.refuse_symlink(AUDIT)?;
         ctx.act(
-            format!("fix rights of {AUDIT}"),
+            lang.pick(
+                format!("Rechte von {AUDIT} korrigieren"),
+                format!("fix rights of {AUDIT}"),
+            ),
             "chown",
             &["-h", &format!("{AGENT_USER}:{DAEMON_USER}"), AUDIT],
         )?;
-        ctx.chmod(format!("fix mode of {AUDIT}"), 0o640, AUDIT)?;
+        ctx.chmod(
+            lang.pick(
+                format!("Modus von {AUDIT} korrigieren"),
+                format!("fix mode of {AUDIT}"),
+            ),
+            0o640,
+            AUDIT,
+        )?;
     }
     ctx.file(LOGROTATE, &logrotate(), 0o644, ("root", "root"))?;
-    Ok(finish(ctx, "audit log in place"))
+    Ok(finish(
+        ctx,
+        lang.pick("Protokoll ist eingerichtet", "audit log in place"),
+    ))
 }
 
 /// Whether the optional own-logs step is in place (its drop-ins exist).
@@ -903,12 +1119,23 @@ fn own_log_file(ctx: &mut Ctx<'_>, path: &str) -> R<()> {
         ctx.file(path, "", 0o640, ("root", AGENT_USER))?;
     } else if !ctx.matches(path, 0o640, ("root", AGENT_USER)) {
         ctx.refuse_symlink(path)?;
+        let lang = ctx.lang;
         ctx.act(
-            format!("fix rights of {path}"),
+            lang.pick(
+                format!("Rechte von {path} korrigieren"),
+                format!("fix rights of {path}"),
+            ),
             "chown",
             &["-h", &format!("root:{AGENT_USER}"), path],
         )?;
-        ctx.chmod(format!("fix mode of {path}"), 0o640, path)?;
+        ctx.chmod(
+            lang.pick(
+                format!("Modus von {path} korrigieren"),
+                format!("fix mode of {path}"),
+            ),
+            0o640,
+            path,
+        )?;
     }
     Ok(())
 }
@@ -916,20 +1143,25 @@ fn own_log_file(ctx: &mut Ctx<'_>, path: &str) -> R<()> {
 /// The optional step "own logs": the daemon and the agent sshd write to `/var/log/stonewave/`, rotated, readable for the agent user's
 /// group only, so `agent-shell logs` can show them. Not a part of [`run_steps`]: it is a question with *no* as the answer. `want` is the
 /// answer; a step that is already in place is kept up to date whatever `want` says (and `revoke` takes it away again).
-pub fn own_logs(sys: &dyn Sys, dry: bool, want: bool) -> R<StepReport> {
+pub fn own_logs(sys: &dyn Sys, dry: bool, want: bool, lang: Lang) -> R<StepReport> {
     let name = "Own logs";
     let report = |outcome| StepReport { name, outcome };
     if !want && !own_logs_enabled(sys) {
         return Ok(report(Outcome::Kept(
-            "off (optional) · the agent reads only audit.jsonl".into(),
+            lang.pick(
+                "aus (freiwillig) · der Agent liest nur audit.jsonl",
+                "off (optional) · the agent reads only audit.jsonl",
+            )
+            .into(),
         )));
     }
     if !dry && !user_exists(sys, AGENT_USER) {
-        return Ok(report(Outcome::Attention(format!(
-            "{AGENT_USER} does not exist yet: run setup first"
+        return Ok(report(Outcome::Attention(lang.pick(
+            format!("{AGENT_USER} gibt es noch nicht: starte zuerst setup"),
+            format!("{AGENT_USER} does not exist yet: run setup first"),
         ))));
     }
-    let mut ctx = Ctx::new(sys, dry);
+    let mut ctx = Ctx::new(sys, dry, lang);
     ctx.dir(VAR_LOG, 0o755, ("root", "root"))?;
     ctx.dir(LOG_OLD_DIR, 0o700, ("root", "root"))?;
     own_log_file(&mut ctx, DAEMON_LOG)?;
@@ -944,27 +1176,39 @@ pub fn own_logs(sys: &dyn Sys, dry: bool, want: bool) -> R<StepReport> {
     }
     ctx.file(LOGROTATE_OWN, &logrotate_own(), 0o644, ("root", "root"))?;
     if units_changed {
-        ctx.act("reload systemd", "systemctl", &["daemon-reload"])?;
+        ctx.act(
+            lang.pick("systemd neu laden", "reload systemd"),
+            "systemctl",
+            &["daemon-reload"],
+        )?;
         for unit in ["stonewaved", "stonewave-sshd"] {
             if dry || is_active(sys, unit) {
                 ctx.act(
-                    format!("restart {unit} (if it runs) so that it writes to its file"),
+                    lang.pick(
+                        format!(
+                            "{unit} neu starten (wenn er läuft), damit er in seine Datei schreibt"
+                        ),
+                        format!("restart {unit} (if it runs) so that it writes to its file"),
+                    ),
                     "systemctl",
                     &["restart", unit],
                 )?;
             }
         }
     }
-    Ok(report(finish(ctx, "own logs in place")))
+    Ok(report(finish(
+        ctx,
+        lang.pick("eigene Logs sind eingerichtet", "own logs in place"),
+    )))
 }
 
 /// What `revoke` does to the own-logs step: the drop-ins and the rotation go, the two files stay, and only root can read them.
-fn revoke_own_logs(sys: &dyn Sys, dry: bool) -> R<StepReport> {
-    let mut ctx = Ctx::new(sys, dry);
+fn revoke_own_logs(sys: &dyn Sys, dry: bool, lang: Lang) -> R<StepReport> {
+    let mut ctx = Ctx::new(sys, dry, lang);
     let mut removed = false;
     for f in [DAEMON_DROPIN, SSHD_DROPIN, LOGROTATE_OWN] {
         if sys.exists(f) {
-            ctx.note(format!("remove {f}"));
+            ctx.note(lang.pick(format!("entfernen: {f}"), format!("remove {f}")));
             if !dry {
                 sys.remove(f);
             }
@@ -972,54 +1216,95 @@ fn revoke_own_logs(sys: &dyn Sys, dry: bool) -> R<StepReport> {
         }
     }
     if removed {
-        ctx.act("reload systemd", "systemctl", &["daemon-reload"])?;
+        ctx.act(
+            lang.pick("systemd neu laden", "reload systemd"),
+            "systemctl",
+            &["daemon-reload"],
+        )?;
     }
     for f in [DAEMON_LOG, SSHD_LOG] {
         if sys.exists(f) && !ctx.matches(f, 0o600, ("root", "root")) {
             ctx.refuse_symlink(f)?;
             ctx.act(
-                format!("take the read right of {AGENT_USER} from {f} (the file stays)"),
+                lang.pick(
+                    format!("{AGENT_USER} das Leserecht an {f} nehmen (die Datei bleibt)"),
+                    format!("take the read right of {AGENT_USER} from {f} (the file stays)"),
+                ),
                 "chown",
                 &["-h", "root:root", f],
             )?;
-            ctx.chmod(format!("close {f} to everybody but root"), 0o600, f)?;
+            ctx.chmod(
+                lang.pick(
+                    format!("{f} für alle außer root schließen"),
+                    format!("close {f} to everybody but root"),
+                ),
+                0o600,
+                f,
+            )?;
         }
     }
     Ok(StepReport {
         name: "Own logs",
-        outcome: finish(ctx, "no own-log rights to take back"),
+        outcome: finish(
+            ctx,
+            lang.pick(
+                "keine Rechte an eigenen Logs zurückzunehmen",
+                "no own-log rights to take back",
+            ),
+        ),
     })
 }
 
 /// Step 7: does it work? Reads only.
-pub fn health(sys: &dyn Sys, checks: &[Check]) -> Outcome {
+pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
     let mut problems = Vec::new();
     for unit in ["stonewave-sshd", "stonewaved"] {
         if !is_active(sys, unit) {
-            problems.push(format!("{unit} is not running"));
+            problems.push(lang.pick(
+                format!("{unit} läuft nicht"),
+                format!("{unit} is not running"),
+            ));
         }
     }
     if !sys.listening(AGENT_PORT) {
-        problems.push(format!("nothing listens on 127.0.0.1:{AGENT_PORT}"));
+        problems.push(lang.pick(
+            format!("nichts lauscht auf 127.0.0.1:{AGENT_PORT}"),
+            format!("nothing listens on 127.0.0.1:{AGENT_PORT}"),
+        ));
     }
     if !sys.run(SSHD_BIN, &["-t", "-f", SSHD_CONFIG]).ok {
-        problems.push("the agent sshd configuration does not pass sshd -t".into());
+        problems.push(
+            lang.pick(
+                "die Konfiguration des SSH-Zugangs für Agenten besteht sshd -t nicht",
+                "the agent sshd configuration does not pass sshd -t",
+            )
+            .into(),
+        );
     }
     for c in checks {
         if (c.id == "disk" || c.id == "clock") && c.level != Level::Ok {
-            problems.push(format!("{}: {}", c.label, c.detail));
+            problems.push(match lang {
+                Lang::De => format!("{}: {}", c.label_de, c.detail_de),
+                Lang::En => format!("{}: {}", c.label, c.detail),
+            });
         }
     }
     if problems.is_empty() {
-        Outcome::Kept("agent sshd and daemon run · disk and clock fine".into())
+        Outcome::Kept(
+            lang.pick(
+                "SSH-Zugang der Agenten und Stonewave-Dienst laufen · Festplatte und Uhr in Ordnung",
+                "agent sshd and daemon run · disk and clock fine",
+            )
+            .into(),
+        )
     } else {
         Outcome::Attention(problems.join("; "))
     }
 }
 
 /// Writes the state file at the end of a successful apply.
-pub fn write_state(sys: &dyn Sys, version: &str) -> R<()> {
-    let mut ctx = Ctx::new(sys, false);
+pub fn write_state(sys: &dyn Sys, version: &str, lang: Lang) -> R<()> {
+    let mut ctx = Ctx::new(sys, false, lang);
     ctx.file(
         STATE,
         &state_json(version, false),
@@ -1046,19 +1331,26 @@ pub fn run_steps(
     mut on_step: impl FnMut(&StepReport),
 ) -> Result<Vec<StepReport>, (Vec<StepReport>, String)> {
     let mut reports: Vec<StepReport> = Vec::new();
+    let lang = cfg.lang;
     for (i, name) in STEP_NAMES.iter().enumerate() {
         let result = match i {
-            0 => Ok(precheck(checks)),
-            1 => users(sys, dry),
-            2 => admin_keys(sys, dry, &cfg.trust),
-            3 => agent_ssh(sys, dry),
-            4 => daemon(sys, dry, cfg.version, cfg.restart_daemon),
-            5 => Ok(firewall(sys)),
-            6 => logbook(sys, dry),
+            0 => Ok(precheck(checks, lang)),
+            1 => users(sys, dry, lang),
+            2 => admin_keys(sys, dry, &cfg.trust, lang),
+            3 => agent_ssh(sys, dry, lang),
+            4 => daemon(sys, dry, cfg.version, cfg.restart_daemon, lang),
+            5 => Ok(firewall(sys, lang)),
+            6 => logbook(sys, dry, lang),
             _ => Ok(if dry {
-                Outcome::Kept("checked after the changes (not in a dry run)".into())
+                Outcome::Kept(
+                    lang.pick(
+                        "wird nach den Änderungen geprüft (nicht bei --dry-run)",
+                        "checked after the changes (not in a dry run)",
+                    )
+                    .into(),
+                )
             } else {
-                health(sys, checks)
+                health(sys, checks, lang)
             }),
         };
         match result {
@@ -1068,14 +1360,28 @@ pub fn run_steps(
                 on_step(&r);
                 reports.push(r);
                 if stop {
-                    return Err((reports, format!("{name} needs a look first")));
+                    return Err((
+                        reports,
+                        lang.pick(
+                            format!(
+                                "{}: das muss zuerst angesehen werden",
+                                step_name(lang, name)
+                            ),
+                            format!("{name} needs a look first"),
+                        ),
+                    ));
                 }
             }
-            Err(e) => return Err((reports, format!("{name}: {e}"))),
+            Err(e) => return Err((reports, format!("{}: {e}", step_name(lang, name)))),
         }
     }
     if !dry {
-        write_state(sys, cfg.version).map_err(|e| (reports.clone(), format!("state file: {e}")))?;
+        write_state(sys, cfg.version, lang).map_err(|e| {
+            (
+                reports.clone(),
+                lang.pick(format!("Statusdatei: {e}"), format!("state file: {e}")),
+            )
+        })?;
     }
     Ok(reports)
 }
@@ -1091,32 +1397,34 @@ pub fn has_changes(reports: &[StepReport]) -> bool {
 
 /// The local kill switch: ends agent sessions, empties the trust list (or removes one device), stops
 /// the services and locks the agent user. The audit log stays. Needs no internet.
-pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepReport>> {
+pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>, lang: Lang) -> R<Vec<StepReport>> {
     let mut reports = Vec::new();
     if let Some(name) = device {
-        let mut ctx = Ctx::new(sys, dry);
+        let mut ctx = Ctx::new(sys, dry, lang);
         let text = sys.read(TRUST).unwrap_or_default();
         let foreign = foreign_lines(&text);
         if !foreign.is_empty() {
-            return Err(foreign_message(&foreign));
+            return Err(foreign_message(&foreign, lang, false));
         }
         let mut keys = read_trust(&text);
         let before = keys.len();
         keys.retain(|k| !k.device.eq_ignore_ascii_case(name));
         if keys.len() == before {
-            return Err(format!(
-                "no admin device called \"{name}\" in the trust list"
+            return Err(lang.pick(
+                format!("in der Liste gibt es kein Admin-Gerät namens „{name}“"),
+                format!("no admin device called \"{name}\" in the trust list"),
             ));
         }
-        ctx.note(format!(
-            "remove admin device \"{name}\" from the trust list"
+        ctx.note(lang.pick(
+            format!("Admin-Gerät „{name}“ aus der Liste entfernen"),
+            format!("remove admin device \"{name}\" from the trust list"),
         ));
         if !dry {
             ctx.file(TRUST, &render_trust(&keys), 0o644, ("root", "root"))?;
             // sshd reads the trust list on every login: nothing to restart. Sessions this device
             // signed keep running until their certificate ends (at most one hour).
         }
-        let logged = audit(sys, dry, &format!("revoke-device {name}"));
+        let logged = audit(sys, dry, &format!("revoke-device {name}"), lang);
         reports.push(StepReport {
             name: "Admin keys",
             outcome: Outcome::Changed(ctx.changes),
@@ -1124,8 +1432,11 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
         if let Err(e) = logged {
             reports.push(StepReport {
                 name: "Audit log",
-                outcome: Outcome::Attention(format!(
-                    "the device is removed, but the log has no line about it: {e}"
+                outcome: Outcome::Attention(lang.pick(
+                    format!(
+                        "das Gerät ist entfernt, aber im Protokoll steht keine Zeile dazu: {e}"
+                    ),
+                    format!("the device is removed, but the log has no line about it: {e}"),
                 )),
             });
         }
@@ -1133,11 +1444,14 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     }
 
     // 1. Stop the way in first, then end what is open.
-    let mut ctx = Ctx::new(sys, dry);
+    let mut ctx = Ctx::new(sys, dry, lang);
     for unit in ["stonewaved", "stonewave-sshd"] {
         if is_active(sys, unit) || is_enabled(sys, unit) {
             ctx.act(
-                format!("stop and disable {unit}"),
+                lang.pick(
+                    format!("{unit} anhalten und ausschalten"),
+                    format!("stop and disable {unit}"),
+                ),
                 "systemctl",
                 &["disable", "--now", unit],
             )?;
@@ -1145,13 +1459,19 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     }
     reports.push(StepReport {
         name: "Services",
-        outcome: finish(ctx, "daemon and agent sshd already stopped"),
+        outcome: finish(
+            ctx,
+            lang.pick(
+                "Stonewave-Dienst und SSH-Zugang der Agenten sind schon angehalten",
+                "daemon and agent sshd already stopped",
+            ),
+        ),
     });
 
-    reports.push(end_agent_sessions(sys, dry));
+    reports.push(end_agent_sessions(sys, dry, lang));
 
     // 2. Empty the trust list.
-    let mut ctx = Ctx::new(sys, dry);
+    let mut ctx = Ctx::new(sys, dry, lang);
     let trust_text = sys.read(TRUST).unwrap_or_default();
     // Hand-added lines (someone's work, or a key type stonewave does not know) are kept as they are, and the kill switch is
     // not complete while they stand: our own keys go, the rest stays, and the step says it needs a look.
@@ -1159,9 +1479,15 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     let keys = read_trust(&trust_text);
     if !foreign.is_empty() {
         if !keys.is_empty() {
-            ctx.note(format!(
-                "remove {} admin device(s) from the trust list, keep the line(s) stonewave does not know",
-                keys.len()
+            ctx.note(lang.pick(
+                format!(
+                    "{} aus der Liste entfernen, die Zeilen behalten, die Stonewave nicht kennt",
+                    admin_devices(keys.len(), lang)
+                ),
+                format!(
+                    "remove {} from the trust list, keep the line(s) stonewave does not know",
+                    admin_devices(keys.len(), lang)
+                ),
             ));
             if !dry {
                 ctx.file(
@@ -1172,19 +1498,20 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
                 )?;
             }
         }
-        let mut text = foreign_message(&foreign).replace(
-            "It was left as it is: fix or remove them by hand",
-            "They were kept: fix or remove them by hand",
-        );
-        text.push_str("; until then this server still trusts them as certificate authorities");
         reports.push(StepReport {
             name: "Admin keys",
-            outcome: Outcome::Attention(text),
+            outcome: Outcome::Attention(foreign_message(&foreign, lang, true)),
         });
     } else if !keys.is_empty() {
-        ctx.note(format!(
-            "remove {} admin device(s) from the trust list",
-            keys.len()
+        ctx.note(lang.pick(
+            format!(
+                "{} aus der Liste entfernen",
+                admin_devices(keys.len(), lang)
+            ),
+            format!(
+                "remove {} from the trust list",
+                admin_devices(keys.len(), lang)
+            ),
         ));
         if !dry {
             ctx.file(TRUST, &render_trust(&[]), 0o644, ("root", "root"))?;
@@ -1193,17 +1520,23 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     if foreign.is_empty() {
         reports.push(StepReport {
             name: "Admin keys",
-            outcome: finish(ctx, "trust list already empty"),
+            outcome: finish(
+                ctx,
+                lang.pick("die Liste ist schon leer", "trust list already empty"),
+            ),
         });
     }
 
     // 3. Lock the agent user.
-    let mut ctx = Ctx::new(sys, dry);
+    let mut ctx = Ctx::new(sys, dry, lang);
     if user_exists(sys, AGENT_USER)
         && passwd_field(sys, AGENT_USER, 6).is_none_or(|s| s != "/usr/sbin/nologin")
     {
         ctx.act(
-            format!("lock {AGENT_USER} (no shell, account expired)"),
+            lang.pick(
+                format!("{AGENT_USER} sperren (keine Shell, Konto abgelaufen)"),
+                format!("lock {AGENT_USER} (no shell, account expired)"),
+            ),
             "usermod",
             &[
                 "--shell",
@@ -1217,16 +1550,22 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     }
     reports.push(StepReport {
         name: "Agent user",
-        outcome: finish(ctx, "agent user already locked"),
+        outcome: finish(
+            ctx,
+            lang.pick(
+                "der Agenten-Benutzer ist schon gesperrt",
+                "agent user already locked",
+            ),
+        ),
     });
 
     // 3b. Take the read right on our own log files away (the files stay).
-    reports.push(revoke_own_logs(sys, dry)?);
+    reports.push(revoke_own_logs(sys, dry, lang)?);
 
     // 4. Note it in the log, which stays.
-    let logged = audit(sys, dry, "revoke-all");
+    let logged = audit(sys, dry, "revoke-all", lang);
     if !dry && sys.exists(STATE) {
-        let mut ctx = Ctx::new(sys, false);
+        let mut ctx = Ctx::new(sys, false, lang);
         let version = sys
             .read(STATE)
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -1242,9 +1581,16 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>) -> R<Vec<StepRepor
     reports.push(StepReport {
         name: "Audit log",
         outcome: match logged {
-            Ok(()) => Outcome::Kept("revoke noted · log kept".into()),
-            Err(e) => Outcome::Attention(format!(
-                "everything is revoked, but the log has no line about it: {e}"
+            Ok(()) => Outcome::Kept(
+                lang.pick(
+                    "revoke ist vermerkt · das Protokoll bleibt",
+                    "revoke noted · log kept",
+                )
+                .into(),
+            ),
+            Err(e) => Outcome::Attention(lang.pick(
+                format!("alles ist widerrufen, aber im Protokoll steht keine Zeile dazu: {e}"),
+                format!("everything is revoked, but the log has no line about it: {e}"),
             )),
         },
     });
@@ -1261,38 +1607,49 @@ fn soft_step(
     sys: &dyn Sys,
     ctx: &mut Ctx,
     problems: &mut Vec<String>,
-    what: String,
+    what: (String, String),
     cmd: &str,
     args: &[&str],
 ) {
-    ctx.note(what.clone());
+    let (en, de) = what;
+    let lang = ctx.lang;
+    ctx.note(lang.pick(de.clone(), en.clone()));
     if ctx.dry {
         return;
     }
     let r = sys.run(cmd, args);
     let line = if r.ok {
-        format!("revoke: {what}")
+        format!("revoke: {en}")
     } else {
-        problems.push(format!("{what} failed: {}", first_line(&r.out)));
-        format!("revoke: {what} FAILED")
+        problems.push(lang.pick(
+            format!("{de} ist fehlgeschlagen: {}", first_line(&r.out)),
+            format!("{en} failed: {}", first_line(&r.out)),
+        ));
+        format!("revoke: {en} FAILED")
     };
     // A missing log line must not stop the kill switch; the last step of revoke says so.
-    let _ = audit(sys, false, &line);
+    let _ = audit(sys, false, &line, Lang::En);
 }
 
-/// Why a look at the machine failed, in one line.
-fn could_not(cmd: &str, r: &Run) -> String {
-    let line = first_line(&r.out);
-    if line.trim().is_empty() {
-        format!("{cmd} failed")
+/// Why a look at the machine failed: the command and what it said (nothing, when it said nothing).
+type Why = (String, String);
+
+fn could_not(cmd: &str, r: &Run) -> Why {
+    (cmd.to_owned(), first_line(&r.out))
+}
+
+/// [`Why`] in one line: what the command said, or that it failed.
+fn why_text(w: &Why, lang: Lang) -> String {
+    if w.1.trim().is_empty() {
+        lang.pick(format!("{} fehlgeschlagen", w.0), format!("{} failed", w.0))
     } else {
-        line
+        w.1.clone()
     }
 }
 
 /// The agent's processes. pgrep answers "none" with a failure and no output at all; any other failure (an error, no pgrep,
 /// a timeout) leaves a message and is `Err`: not being able to look never counts as "no processes".
-fn agent_pids(sys: &dyn Sys) -> Result<Vec<String>, String> {
+fn agent_pids(sys: &dyn Sys) -> Result<Vec<String>, Why> {
     let r = sys.run("pgrep", &["-u", AGENT_USER]);
     if r.ok {
         Ok(r.out.split_whitespace().map(str::to_owned).collect())
@@ -1304,7 +1661,7 @@ fn agent_pids(sys: &dyn Sys) -> Result<Vec<String>, String> {
 }
 
 /// Whether the agent has a login session. `Err` when loginctl could not tell: that never counts as "no session".
-fn agent_has_session(sys: &dyn Sys) -> Result<bool, String> {
+fn agent_has_session(sys: &dyn Sys) -> Result<bool, Why> {
     let r = sys.run("loginctl", &["list-sessions", "--no-legend"]);
     if r.ok {
         Ok(r.out.contains(AGENT_USER))
@@ -1315,7 +1672,7 @@ fn agent_has_session(sys: &dyn Sys) -> Result<bool, String> {
 
 /// Whether the agent's user manager runs. `systemctl is-active --quiet` says "not running" with a failure and no output;
 /// a failure with a message (no systemd bus, a timeout) is `Err`.
-fn user_manager_state(sys: &dyn Sys, unit: &str) -> Result<bool, String> {
+fn user_manager_state(sys: &dyn Sys, unit: &str) -> Result<bool, Why> {
     let r = sys.run("systemctl", &["is-active", "--quiet", unit]);
     if r.ok {
         Ok(true)
@@ -1328,24 +1685,60 @@ fn user_manager_state(sys: &dyn Sys, unit: &str) -> Result<bool, String> {
 
 /// What of the agent user is still there: processes, a login session, its systemd user manager. Whatever could not be
 /// looked at is named too, so `revoke` never says "nothing left" without having seen it.
-fn agent_leftovers(sys: &dyn Sys, manager: Option<&str>) -> Vec<String> {
-    let mut left = Vec::new();
+/// Each thing that is left, in English (for the audit log) and in the reader's language.
+fn agent_leftovers(sys: &dyn Sys, manager: Option<&str>, lang: Lang) -> Vec<(String, String)> {
+    let mut left: Vec<(String, String)> = Vec::new();
     match agent_pids(sys) {
         Ok(pids) if pids.is_empty() => {}
-        Ok(pids) => left.push(format!("processes still running (pid {})", pids.join(", "))),
-        Err(e) => left.push(format!("could not check for processes ({e})")),
+        Ok(pids) => left.push((
+            format!("processes still running (pid {})", pids.join(", ")),
+            format!("Prozesse laufen noch (pid {})", pids.join(", ")),
+        )),
+        Err(e) => left.push((
+            format!("could not check for processes ({})", why_text(&e, Lang::En)),
+            format!("Prozesse ließen sich nicht prüfen ({})", why_text(&e, lang)),
+        )),
     }
     match agent_has_session(sys) {
         Ok(false) => {}
-        Ok(true) => left.push("a login session is still open".to_owned()),
-        Err(e) => left.push(format!("could not check for login sessions ({e})")),
+        Ok(true) => left.push((
+            "a login session is still open".to_owned(),
+            "eine Anmeldung ist noch offen".to_owned(),
+        )),
+        Err(e) => left.push((
+            format!(
+                "could not check for login sessions ({})",
+                why_text(&e, Lang::En)
+            ),
+            format!(
+                "Anmeldungen ließen sich nicht prüfen ({})",
+                why_text(&e, lang)
+            ),
+        )),
     }
     match manager.map(|unit| (unit, user_manager_state(sys, unit))) {
         Some((_, Ok(false))) => {}
-        Some((unit, Ok(true))) => left.push(format!("the user manager {unit} is still running")),
-        Some((unit, Err(e))) => left.push(format!("could not check the user manager {unit} ({e})")),
-        None => left.push(format!(
-            "could not find the user id of {AGENT_USER}, so its user manager was not checked"
+        Some((unit, Ok(true))) => left.push((
+            format!("the user manager {unit} is still running"),
+            format!("der Benutzer-Manager {unit} läuft noch"),
+        )),
+        Some((unit, Err(e))) => left.push((
+            format!(
+                "could not check the user manager {unit} ({})",
+                why_text(&e, Lang::En)
+            ),
+            format!(
+                "der Benutzer-Manager {unit} ließ sich nicht prüfen ({})",
+                why_text(&e, lang)
+            ),
+        )),
+        None => left.push((
+            format!(
+                "could not find the user id of {AGENT_USER}, so its user manager was not checked"
+            ),
+            format!(
+                "die Benutzer-ID von {AGENT_USER} wurde nicht gefunden, darum wurde sein Benutzer-Manager nicht geprüft"
+            ),
         )),
     }
     left
@@ -1354,13 +1747,14 @@ fn agent_leftovers(sys: &dyn Sys, manager: Option<&str>) -> Vec<String> {
 /// The "Agent sessions" step of `revoke`. Order matters: the way in is already shut (services stopped), then lingering goes, the
 /// systemd user manager of the agent stops (it would start processes again), the sessions end, only then `pkill`, then a bounded
 /// wait until no process is left. Only a look at the real state, after all that, decides what is reported.
-fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
-    let mut ctx = Ctx::new(sys, dry);
+fn end_agent_sessions(sys: &dyn Sys, dry: bool, lang: Lang) -> StepReport {
+    let mut ctx = Ctx::new(sys, dry, lang);
     let name = "Agent sessions";
+    let none_open = lang.pick("keine Agenten-Sitzung offen", "no agent session open");
     if !user_exists(sys, AGENT_USER) {
         return StepReport {
             name,
-            outcome: finish(ctx, "no agent session open"),
+            outcome: finish(ctx, none_open),
         };
     }
     let manager = passwd_field(sys, AGENT_USER, 2).map(|uid| format!("user@{uid}.service"));
@@ -1375,7 +1769,7 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
     if !(manager_running || lingering || has_session || had_procs) {
         return StepReport {
             name,
-            outcome: finish(ctx, "no agent session open"),
+            outcome: finish(ctx, none_open),
         };
     }
     let mut problems = Vec::new();
@@ -1384,7 +1778,10 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
             sys,
             &mut ctx,
             &mut problems,
-            format!("turn off lingering for {AGENT_USER}"),
+            (
+                format!("turn off lingering for {AGENT_USER}"),
+                format!("Weiterlaufen nach dem Abmelden (Lingering) für {AGENT_USER} ausschalten"),
+            ),
             "loginctl",
             &["disable-linger", AGENT_USER],
         );
@@ -1394,7 +1791,10 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
             sys,
             &mut ctx,
             &mut problems,
-            format!("stop the user manager {unit}"),
+            (
+                format!("stop the user manager {unit}"),
+                format!("den Benutzer-Manager {unit} anhalten"),
+            ),
             "systemctl",
             &["stop", unit],
         );
@@ -1404,7 +1804,10 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
             sys,
             &mut ctx,
             &mut problems,
-            format!("end the login sessions of {AGENT_USER}"),
+            (
+                format!("end the login sessions of {AGENT_USER}"),
+                format!("die Anmeldungen von {AGENT_USER} beenden"),
+            ),
             "loginctl",
             &["terminate-user", AGENT_USER],
         );
@@ -1413,10 +1816,16 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
     // trusted: the real state is looked at afterwards.
     if dry {
         if had_procs {
-            ctx.note(format!("end the processes of {AGENT_USER}"));
+            ctx.note(lang.pick(
+                format!("die Prozesse von {AGENT_USER} beenden"),
+                format!("end the processes of {AGENT_USER}"),
+            ));
         }
     } else if agent_pids(sys).map_or(true, |p| !p.is_empty()) {
-        ctx.note(format!("end the processes of {AGENT_USER}"));
+        ctx.note(lang.pick(
+            format!("die Prozesse von {AGENT_USER} beenden"),
+            format!("end the processes of {AGENT_USER}"),
+        ));
         let killed = sys.run("pkill", &["-KILL", "-u", AGENT_USER]);
         let _ = audit(
             sys,
@@ -1425,6 +1834,7 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
                 "revoke: pkill -KILL -u {AGENT_USER} ({})",
                 killed.out.trim()
             ),
+            Lang::En,
         );
         for _ in 0..WAIT_LOOKS {
             if agent_pids(sys).is_ok_and(|p| p.is_empty()) {
@@ -1434,22 +1844,34 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
         }
     }
     if !dry {
-        let left = agent_leftovers(sys, manager.as_deref());
+        let left = agent_leftovers(sys, manager.as_deref(), lang);
+        let left_en: Vec<&str> = left.iter().map(|l| l.0.as_str()).collect();
+        let left_shown: Vec<&str> = left
+            .iter()
+            .map(|l| lang.pick(l.1.as_str(), l.0.as_str()))
+            .collect();
         let _ = audit(
             sys,
             false,
             &if left.is_empty() {
                 "revoke: agent sessions ended, nothing left".to_owned()
             } else {
-                format!("revoke: left after all steps: {}", left.join("; "))
+                format!("revoke: left after all steps: {}", left_en.join("; "))
             },
+            Lang::En,
         );
         if !left.is_empty() || !problems.is_empty() {
             let mut text = String::new();
             if !left.is_empty() {
-                text.push_str(&format!(
-                    "still left of {AGENT_USER}: {}; end them by hand",
-                    left.join("; ")
+                text.push_str(&lang.pick(
+                    format!(
+                        "von {AGENT_USER} ist noch etwas übrig: {}; beende es von Hand",
+                        left_shown.join("; ")
+                    ),
+                    format!(
+                        "still left of {AGENT_USER}: {}; end them by hand",
+                        left_shown.join("; ")
+                    ),
                 ));
             }
             if !problems.is_empty() {
@@ -1466,7 +1888,7 @@ fn end_agent_sessions(sys: &dyn Sys, dry: bool) -> StepReport {
     }
     StepReport {
         name,
-        outcome: finish(ctx, "no agent session open"),
+        outcome: finish(ctx, none_open),
     }
 }
 
@@ -1479,7 +1901,7 @@ pub fn needs_a_look(reports: &[StepReport]) -> bool {
 
 /// Appends one line to the audit log. A revoke must not fail because of the log, so the caller decides what to do with
 /// the error (revoke reports it as a step that needs a look instead of saying "done").
-pub fn audit(sys: &dyn Sys, dry: bool, event: &str) -> Result<(), String> {
+pub fn audit(sys: &dyn Sys, dry: bool, event: &str, lang: Lang) -> Result<(), String> {
     if dry || !sys.exists(AUDIT) {
         return Ok(());
     }
@@ -1494,16 +1916,27 @@ pub fn audit(sys: &dyn Sys, dry: bool, event: &str) -> Result<(), String> {
         ),
         mode,
     )
-    .map_err(|e| format!("could not write {AUDIT}: {e}"))?;
+    .map_err(|e| {
+        lang.pick(
+            format!("konnte {AUDIT} nicht schreiben: {e}"),
+            format!("could not write {AUDIT}: {e}"),
+        )
+    })?;
     if !sys.is_symlink(AUDIT) {
         let r = sys.run(
             "chown",
             &["-h", &format!("{AGENT_USER}:{DAEMON_USER}"), AUDIT],
         );
         if !r.ok {
-            return Err(format!(
-                "could not give {AUDIT} back to the daemon: {}",
-                r.out.trim()
+            return Err(lang.pick(
+                format!(
+                    "konnte {AUDIT} nicht an den Stonewave-Dienst zurückgeben: {}",
+                    r.out.trim()
+                ),
+                format!(
+                    "could not give {AUDIT} back to the daemon: {}",
+                    r.out.trim()
+                ),
             ));
         }
     }
@@ -1899,6 +2332,7 @@ mod tests {
 
     fn cfg(trust: Vec<TrustKey>) -> Config<'static> {
         Config {
+            lang: Lang::En,
             version: "0.2.0",
             trust,
             restart_daemon: false,
@@ -1916,7 +2350,7 @@ mod tests {
             ed25519_line(1, "Office PC"),
             ed25519_line(2, "")
         );
-        let keys = parse_trust_file(&text).unwrap();
+        let keys = parse_trust_file(&text, Lang::En).unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].device, "Office PC");
         assert_eq!(keys[1].device, "device-2", "a missing name gets a number");
@@ -1943,7 +2377,7 @@ mod tests {
             ),
             ("ssh-ed25519".to_owned(), "no key"),
         ] {
-            assert!(parse_trust_file(&line).is_err(), "{why}: {line}");
+            assert!(parse_trust_file(&line, Lang::En).is_err(), "{why}: {line}");
         }
     }
 
@@ -2080,7 +2514,7 @@ mod tests {
             hand,
             "the file stays as the admin left it"
         );
-        assert!(revoke(&fake, false, Some("Office PC")).is_err());
+        assert!(revoke(&fake, false, Some("Office PC"), Lang::En).is_err());
         assert_eq!(fake.file(TRUST).unwrap(), hand);
     }
 
@@ -2091,7 +2525,7 @@ mod tests {
         fake.set_file(SERVER_KEY, "x", 0o777, "stonewave", "stonewave");
         fake.links.borrow_mut().insert(SERVER_KEY.to_owned());
         fake.clear_log();
-        let err = daemon(&fake, false, "0.2.0", false).unwrap_err();
+        let err = daemon(&fake, false, "0.2.0", false, Lang::En).unwrap_err();
         assert!(err.contains("symbolic link"), "{err}");
         assert!(
             !fake
@@ -2111,7 +2545,7 @@ mod tests {
         fake.links.borrow_mut().insert(AUDIT.to_owned());
         fake.set_file(AUDIT, "", 0o777, "stonewave", "stonewave");
         fake.clear_log();
-        let err = logbook(&fake, false).unwrap_err();
+        let err = logbook(&fake, false, Lang::En).unwrap_err();
         assert!(err.contains("symbolic link"), "{err}");
         assert!(
             !fake
@@ -2127,7 +2561,7 @@ mod tests {
             VAR_LOG.to_owned(),
             (0o777, "stonewave".into(), "stonewave".into()),
         );
-        assert!(logbook(&fake, false).is_err());
+        assert!(logbook(&fake, false, Lang::En).is_err());
     }
 
     #[test]
@@ -2154,7 +2588,7 @@ mod tests {
         let mut broken = Fake::new();
         broken.bad_sshd_config = true;
         broken.set_file(SSHD_CONFIG, &before, 0o644, "root", "root");
-        let mut c = Ctx::new(&broken, false);
+        let mut c = Ctx::new(&broken, false, Lang::En);
         let r = c.file_checked(SSHD_CONFIG, "new text", 0o644, ("root", "root"), &|p| {
             broken.run(SSHD_BIN, &["-t", "-f", p])
         });
@@ -2185,9 +2619,12 @@ mod tests {
 
     #[test]
     fn precheck_stops_on_a_failed_check_but_not_on_outbound() {
-        assert!(matches!(precheck(&checks(Level::Ok)), Outcome::Kept(_)));
         assert!(matches!(
-            precheck(&checks(Level::Fail)),
+            precheck(&checks(Level::Ok), Lang::En),
+            Outcome::Kept(_)
+        ));
+        assert!(matches!(
+            precheck(&checks(Level::Fail), Lang::En),
             Outcome::Attention(_)
         ));
     }
@@ -2214,14 +2651,14 @@ mod tests {
         assert!(fake.active.borrow().contains("stonewaved"));
         fake.clear_log();
         // same unit, same version: nothing to do
-        daemon(&fake, false, "0.2.0", false).unwrap();
+        daemon(&fake, false, "0.2.0", false, Lang::En).unwrap();
         assert!(
             !fake.commands().iter().any(|c| c.contains("restart")),
             "{:?}",
             fake.commands()
         );
         // `connect` replaced the key: the daemon holds the old one in memory
-        daemon(&fake, false, "0.2.0", true).unwrap();
+        daemon(&fake, false, "0.2.0", true, Lang::En).unwrap();
         assert!(
             fake.commands()
                 .iter()
@@ -2231,7 +2668,7 @@ mod tests {
         );
         // a dry run only says it
         fake.clear_log();
-        let plan = daemon(&fake, true, "0.2.0", true).unwrap();
+        let plan = daemon(&fake, true, "0.2.0", true, Lang::En).unwrap();
         assert!(matches!(plan, Outcome::Changed(_)));
         assert!(fake.commands().is_empty());
     }
@@ -2242,7 +2679,7 @@ mod tests {
         run(&fake, false, vec![]);
         fake.set_file(SERVER_KEY, "x", 0o644, "root", "root");
         fake.clear_log();
-        daemon(&fake, false, "0.2.0", false).unwrap();
+        daemon(&fake, false, "0.2.0", false, Lang::En).unwrap();
         assert_eq!(fake.stat(SERVER_KEY).unwrap().mode, 0o600);
         assert!(
             fake.commands()
@@ -2264,7 +2701,7 @@ mod tests {
         );
         *fake.sessions.borrow_mut() = true;
         *fake.procs.borrow_mut() = true;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(
             r.iter()
                 .all(|s| !matches!(s.outcome, Outcome::Attention(_)))
@@ -2297,8 +2734,8 @@ mod tests {
         let fake = Fake::new();
         let trust = vec![parse_key_line(&ed25519_line(1, "Office PC"), "d").unwrap()];
         run(&fake, false, trust.clone());
-        revoke(&fake, false, None).unwrap();
-        let again = revoke(&fake, false, None).unwrap();
+        revoke(&fake, false, None, Lang::En).unwrap();
+        let again = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(!has_changes(&again), "second revoke: {again:#?}");
         run(&fake, false, trust);
         assert_eq!(fake.users.borrow()[AGENT_USER], "/bin/sh");
@@ -2312,7 +2749,7 @@ mod tests {
         let a = parse_key_line(&ed25519_line(1, "Office PC"), "d").unwrap();
         let b = parse_key_line(&ed25519_line(2, "iPhone"), "d").unwrap();
         run(&fake, false, vec![a.clone(), b.clone()]);
-        revoke(&fake, false, Some("office pc")).unwrap();
+        revoke(&fake, false, Some("office pc"), Lang::En).unwrap();
         let list = read_trust(&fake.file(TRUST).unwrap());
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].key, b.key);
@@ -2320,7 +2757,7 @@ mod tests {
             fake.active.borrow().contains("stonewave-sshd"),
             "services keep running"
         );
-        assert!(revoke(&fake, false, Some("nobody")).is_err());
+        assert!(revoke(&fake, false, Some("nobody"), Lang::En).is_err());
     }
 
     #[test]
@@ -2333,7 +2770,7 @@ mod tests {
         );
         fake.clear_log();
         *fake.procs.borrow_mut() = true;
-        let plan = revoke(&fake, true, None).unwrap();
+        let plan = revoke(&fake, true, None, Lang::En).unwrap();
         assert!(has_changes(&plan));
         assert!(fake.commands().is_empty(), "{:?}", fake.commands());
         assert_eq!(read_trust(&fake.file(TRUST).unwrap()).len(), 1);
@@ -2350,7 +2787,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
             TRUST.into(),
             (hand.into(), 0o644, "root".into(), "root".into()),
         );
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let keys = r.iter().find(|s| s.name == "Admin keys").unwrap();
         match &keys.outcome {
             Outcome::Attention(t) => {
@@ -2387,7 +2824,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
                 "root".into(),
             ),
         );
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let after = fake.file(TRUST).unwrap();
         assert!(read_trust(&after).is_empty(), "our key is gone: {after}");
         assert!(after.contains(foreign), "the foreign line stays: {after}");
@@ -2399,7 +2836,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         );
         assert!(needs_a_look(&r));
         // a second run changes nothing more but still says it
-        let again = revoke(&fake, false, None).unwrap();
+        let again = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(needs_a_look(&again));
         assert_eq!(fake.file(TRUST).unwrap(), after);
     }
@@ -2408,7 +2845,9 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
     fn a_clean_revoke_needs_no_look() {
         let fake = Fake::new();
         run(&fake, false, vec![]);
-        assert!(!needs_a_look(&revoke(&fake, false, None).unwrap()));
+        assert!(!needs_a_look(
+            &revoke(&fake, false, None, Lang::En).unwrap()
+        ));
     }
 
     #[test]
@@ -2417,7 +2856,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         fake.fail_pkill = true;
         run(&fake, false, vec![]);
         *fake.procs.borrow_mut() = true;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
         match &s.outcome {
             Outcome::Attention(t) => {
@@ -2447,7 +2886,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         );
         *fake.sessions.borrow_mut() = true;
         *fake.procs.borrow_mut() = true;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(!needs_a_look(&r), "{r:#?}");
         let cmds = fake.commands();
         let linger = index_of(&cmds, "loginctl disable-linger stonewave-agent");
@@ -2475,7 +2914,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         run(&fake, false, vec![]);
         fake.active.borrow_mut().insert("user@999.service".into());
         *fake.procs.borrow_mut() = true;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(!needs_a_look(&r), "{r:#?}");
         let cmds = fake.commands();
         let manager = index_of(&cmds, "systemctl stop user@999.service");
@@ -2494,7 +2933,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         run(&fake, false, vec![]);
         *fake.procs.borrow_mut() = true;
         *fake.dying.borrow_mut() = 5;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(!needs_a_look(&r), "{r:#?}");
         assert!(!*fake.procs.borrow());
     }
@@ -2506,7 +2945,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         fake.active.borrow_mut().insert("user@999.service".into());
         *fake.procs.borrow_mut() = true;
         *fake.dying.borrow_mut() = 1000;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
         match &s.outcome {
             Outcome::Attention(t) => {
@@ -2529,7 +2968,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         fake.fail_stop_manager = true;
         run(&fake, false, vec![]);
         fake.active.borrow_mut().insert("user@999.service".into());
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
         match &s.outcome {
             Outcome::Attention(t) => {
@@ -2558,7 +2997,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         let mut fake = Fake::new();
         fake.fail_pgrep = true;
         run(&fake, false, vec![]);
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(needs_a_look(&r), "{r:#?}");
         let t = sessions_attention(&r);
         assert!(
@@ -2579,7 +3018,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         let mut fake = Fake::new();
         fake.fail_list_sessions = true;
         run(&fake, false, vec![]);
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let t = sessions_attention(&r);
         assert!(
             t.contains("could not check for login sessions (Failed to connect to bus)"),
@@ -2597,7 +3036,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         let mut fake = Fake::new();
         run(&fake, false, vec![]);
         fake.fail_getent = true;
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let t = sessions_attention(&r);
         assert!(t.contains("its user manager was not checked"), "{t}");
     }
@@ -2609,7 +3048,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         fake.active.borrow_mut().insert("user@999.service".into());
         *fake.sessions.borrow_mut() = true;
         *fake.procs.borrow_mut() = true;
-        let r = revoke(&fake, true, None).unwrap();
+        let r = revoke(&fake, true, None, Lang::En).unwrap();
         let s = r.iter().find(|s| s.name == "Agent sessions").unwrap();
         assert!(matches!(s.outcome, Outcome::Changed(_)), "{s:?}");
         assert!(*fake.procs.borrow() && fake.active.borrow().contains("user@999.service"));
@@ -2620,7 +3059,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         let fake = Fake::new();
         run(&fake, false, vec![]);
         *fake.fail_write.borrow_mut() = Some(AUDIT.into());
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         let s = r.iter().find(|s| s.name == "Audit log").unwrap();
         match &s.outcome {
             Outcome::Attention(t) => assert!(t.contains("no line about it"), "{t}"),
@@ -2686,7 +3125,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         let fake = Fake::new();
         set_up(&fake);
         fake.clear_log();
-        let r = own_logs(&fake, false, false).unwrap();
+        let r = own_logs(&fake, false, false, Lang::En).unwrap();
         assert!(
             matches!(r.outcome, Outcome::Kept(ref t) if t.starts_with("off")),
             "{r:?}"
@@ -2697,7 +3136,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         // the normal steps never touch it either, not even the run of a whole setup
         assert!(fake.file(LOGROTATE_OWN).is_none());
         // the preview of a "yes" is a plan and changes nothing
-        let plan = own_logs(&fake, true, true).unwrap();
+        let plan = own_logs(&fake, true, true, Lang::En).unwrap();
         assert!(
             matches!(plan.outcome, Outcome::Changed(ref c) if c.len() >= 6),
             "{plan:?}"
@@ -2710,7 +3149,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
     fn own_logs_with_a_yes_writes_the_files_readable_for_the_agent_group_only() {
         let fake = Fake::new();
         set_up(&fake);
-        let r = own_logs(&fake, false, true).unwrap();
+        let r = own_logs(&fake, false, true, Lang::En).unwrap();
         assert!(matches!(r.outcome, Outcome::Changed(_)), "{r:?}");
         for log in [DAEMON_LOG, SSHD_LOG] {
             let st = fake.stat(log).unwrap();
@@ -2747,12 +3186,12 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         assert!(own_logs_enabled(&fake));
         // a second run, with no answer at all, keeps it and changes nothing
         fake.clear_log();
-        let again = own_logs(&fake, false, false).unwrap();
+        let again = own_logs(&fake, false, false, Lang::En).unwrap();
         assert!(matches!(again.outcome, Outcome::Kept(_)), "{again:?}");
         assert!(fake.commands().is_empty(), "{:?}", fake.commands());
         // an existing log keeps its content, only the rights are fixed
         fake.set_file(DAEMON_LOG, "a line\n", 0o644, "root", "root");
-        own_logs(&fake, false, false).unwrap();
+        own_logs(&fake, false, false, Lang::En).unwrap();
         assert_eq!(fake.file(DAEMON_LOG).unwrap(), "a line\n");
         assert_eq!(fake.stat(DAEMON_LOG).unwrap().mode, 0o640);
         assert_eq!(fake.stat(DAEMON_LOG).unwrap().group, AGENT_USER);
@@ -2762,9 +3201,9 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
     fn revoke_takes_the_read_right_back_and_keeps_the_files() {
         let fake = Fake::new();
         set_up(&fake);
-        own_logs(&fake, false, true).unwrap();
+        own_logs(&fake, false, true, Lang::En).unwrap();
         fake.set_file(DAEMON_LOG, "daemon line\n", 0o640, "root", AGENT_USER);
-        let r = revoke(&fake, false, None).unwrap();
+        let r = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(
             r.iter()
                 .all(|s| !matches!(s.outcome, Outcome::Attention(_))),
@@ -2786,7 +3225,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
         assert!(!own_logs_enabled(&fake));
         assert!(fake.file(LOGROTATE_OWN).is_none());
         // a revoke dry run changes nothing, a second revoke has nothing left to do for this step
-        let again = revoke(&fake, false, None).unwrap();
+        let again = revoke(&fake, false, None, Lang::En).unwrap();
         assert!(
             again
                 .iter()
@@ -2830,5 +3269,303 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
             "the old ExecStart is cleared first"
         );
         assert!(!sshd_logs_dropin().contains(" -e "));
+    }
+
+    // ---- the two languages
+
+    fn trust_one() -> Vec<TrustKey> {
+        vec![parse_key_line(&ed25519_line(1, "Office PC"), "d").unwrap()]
+    }
+
+    fn run_in(fake: &Fake, dry: bool, trust: Vec<TrustKey>, lang: Lang) -> Vec<StepReport> {
+        let cfg = Config { lang, ..cfg(trust) };
+        run_steps(fake, dry, &cfg, &checks(Level::Ok), |_| {}).expect("setup runs")
+    }
+
+    /// The screen of the reports, as `stonewave setup` and `stonewave revoke` print them (no colours).
+    fn screen(reports: &[StepReport], dry: bool, lang: Lang) -> String {
+        let mut out = String::new();
+        for r in reports {
+            for l in crate::setup_flow::row(crate::style::ColorMode::None, r, dry, lang) {
+                out.push_str(&l);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Whole English words that must not stand in a German screen, and German words that must not stand in an English one.
+    const ENGLISH: [&str; 28] = [
+        "create",
+        "update",
+        "enable",
+        "start",
+        "stop",
+        "remove",
+        "restart",
+        "reload",
+        "lock",
+        "would",
+        "changed",
+        "trusted",
+        "installed",
+        "running",
+        "already",
+        "the",
+        "is",
+        "not",
+        "no",
+        "and",
+        "to",
+        "of",
+        "for",
+        "with",
+        "kept",
+        "stays",
+        "run",
+        "left",
+    ];
+    const GERMAN: [&str; 22] = [
+        "anlegen",
+        "ist",
+        "nicht",
+        "und",
+        "von",
+        "oder",
+        "der",
+        "die",
+        "das",
+        "wurde",
+        "würde",
+        "geändert",
+        "Benutzer",
+        "Dienst",
+        "eingerichtet",
+        "entfernen",
+        "starten",
+        "sperren",
+        "kein",
+        "keine",
+        "schon",
+        "Protokoll",
+    ];
+
+    fn words(text: &str) -> Vec<String> {
+        // paths and names of units are not prose
+        text.split_whitespace()
+            .filter(|t| {
+                !t.contains('/') && !t.contains('@') && !t.starts_with('-') && !t.starts_with('`')
+            })
+            .flat_map(|t| t.split(|c: char| !c.is_alphabetic()))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn assert_pure(de: &str, en: &str, what: &str) {
+        let de_words = words(de);
+        for w in ENGLISH {
+            assert!(
+                !de_words.iter().any(|x| x.eq_ignore_ascii_case(w)),
+                "{what}: English `{w}` in the German screen\n{de}"
+            );
+        }
+        let en_words = words(en);
+        for w in GERMAN {
+            assert!(
+                !en_words.iter().any(|x| x == w),
+                "{what}: German `{w}` in the English screen\n{en}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_and_revoke_speak_one_language_in_every_state() {
+        let mut samples: Vec<(String, String, String)> = Vec::new();
+        let mut add = |what: &str, reports: (Vec<StepReport>, Vec<StepReport>), dry: bool| {
+            let de = screen(&reports.0, dry, Lang::De);
+            let en = screen(&reports.1, dry, Lang::En);
+            assert_ne!(de, en, "{what}");
+            assert_eq!(de.lines().count(), en.lines().count(), "{what}");
+            assert_pure(&de, &en, what);
+            samples.push((what.to_owned(), de, en));
+        };
+        // the first plan, the first run, the second run
+        add(
+            "setup, dry run on a new server",
+            (
+                run_in(&Fake::new(), true, trust_one(), Lang::De),
+                run_in(&Fake::new(), true, trust_one(), Lang::En),
+            ),
+            true,
+        );
+        let (a, b) = (Fake::new(), Fake::new());
+        add(
+            "setup, first run",
+            (
+                run_in(&a, false, trust_one(), Lang::De),
+                run_in(&b, false, trust_one(), Lang::En),
+            ),
+            false,
+        );
+        add(
+            "setup, second run changes nothing",
+            (
+                run_in(&a, false, trust_one(), Lang::De),
+                run_in(&b, false, trust_one(), Lang::En),
+            ),
+            false,
+        );
+        // no trusted device yet
+        add(
+            "setup without a trusted device",
+            (
+                run_in(&Fake::new(), true, vec![], Lang::De),
+                run_in(&Fake::new(), true, vec![], Lang::En),
+            ),
+            true,
+        );
+        // the optional step: off, planned, in place
+        let (a, b) = (Fake::new(), Fake::new());
+        set_up(&a);
+        set_up(&b);
+        add(
+            "own logs: off",
+            (
+                vec![own_logs(&a, false, false, Lang::De).unwrap()],
+                vec![own_logs(&b, false, false, Lang::En).unwrap()],
+            ),
+            false,
+        );
+        add(
+            "own logs: plan",
+            (
+                vec![own_logs(&a, true, true, Lang::De).unwrap()],
+                vec![own_logs(&b, true, true, Lang::En).unwrap()],
+            ),
+            true,
+        );
+        add(
+            "own logs: on",
+            (
+                vec![own_logs(&a, false, true, Lang::De).unwrap()],
+                vec![own_logs(&b, false, true, Lang::En).unwrap()],
+            ),
+            false,
+        );
+        // revoke: the plan, the work, again, one device
+        add(
+            "revoke, dry run",
+            (
+                revoke(&a, true, None, Lang::De).unwrap(),
+                revoke(&b, true, None, Lang::En).unwrap(),
+            ),
+            true,
+        );
+        *a.sessions.borrow_mut() = true;
+        *a.procs.borrow_mut() = true;
+        *b.sessions.borrow_mut() = true;
+        *b.procs.borrow_mut() = true;
+        add(
+            "revoke, with an open session",
+            (
+                revoke(&a, false, None, Lang::De).unwrap(),
+                revoke(&b, false, None, Lang::En).unwrap(),
+            ),
+            false,
+        );
+        add(
+            "revoke again",
+            (
+                revoke(&a, false, None, Lang::De).unwrap(),
+                revoke(&b, false, None, Lang::En).unwrap(),
+            ),
+            false,
+        );
+        let (a, b) = (Fake::new(), Fake::new());
+        set_up(&a);
+        set_up(&b);
+        add(
+            "revoke one device",
+            (
+                revoke(&a, false, Some("office pc"), Lang::De).unwrap(),
+                revoke(&b, false, Some("office pc"), Lang::En).unwrap(),
+            ),
+            false,
+        );
+        for (what, de, en) in samples {
+            if matches!(
+                what.as_str(),
+                "setup, dry run on a new server" | "own logs: plan" | "revoke, dry run"
+            ) {
+                println!("--- {what}, de\n{de}--- {what}, en\n{en}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_goes_wrong_is_said_in_one_language_too() {
+        // a server that setup cannot work on
+        let bad = checks(Level::Fail);
+        for (lang, word) in [(Lang::De, "System"), (Lang::En, "System")] {
+            match precheck(&bad, lang) {
+                Outcome::Attention(t) => assert!(t.contains(word), "{t}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // a trust file with a line we cannot read, setup and revoke
+        let fake = Fake::new();
+        set_up(&fake);
+        fake.set_file(TRUST, "ssh-rsa AAAA hand-made\n", 0o644, "root", "root");
+        for lang in [Lang::De, Lang::En] {
+            let plan = run_steps(
+                &fake,
+                true,
+                &Config {
+                    lang,
+                    ..cfg(vec![])
+                },
+                &checks(Level::Ok),
+                |_| {},
+            )
+            .unwrap();
+            let text = screen(&plan, true, lang);
+            assert!(text.contains(TRUST) && text.contains('1'), "{text}");
+            let r = revoke(&fake, true, None, lang).unwrap();
+            let t = screen(&r, true, lang);
+            assert!(t.contains("1"), "{t}");
+            assert!(revoke(&fake, true, Some("x"), lang).is_err());
+        }
+        let de = revoke(&fake, true, Some("x"), Lang::De).unwrap_err();
+        let en = revoke(&fake, true, Some("x"), Lang::En).unwrap_err();
+        assert_pure(&de, &en, "foreign trust line");
+        // wrong keys say why in German
+        let good = ed25519_line(1, "x");
+        let key = good.split(' ').nth(1).unwrap();
+        let de = parse_trust_file(&format!("ssh-rsa {key} x\n"), Lang::De).unwrap_err();
+        let en = parse_trust_file(&format!("ssh-rsa {key} x\n"), Lang::En).unwrap_err();
+        assert!(
+            de.starts_with("Zeile 1: Schlüsseltyp ssh-rsa ist nicht erlaubt"),
+            "{de}"
+        );
+        assert!(
+            en.starts_with("line 1: key type ssh-rsa is not allowed"),
+            "{en}"
+        );
+        // the audit log and the files stay English whatever the screen says
+        let (a, b) = (Fake::new(), Fake::new());
+        run_in(&a, false, trust_one(), Lang::De);
+        run_in(&b, false, trust_one(), Lang::En);
+        *a.procs.borrow_mut() = true;
+        *b.procs.borrow_mut() = true;
+        revoke(&a, false, None, Lang::De).unwrap();
+        revoke(&b, false, None, Lang::En).unwrap();
+        assert_eq!(
+            a.file(AUDIT),
+            b.file(AUDIT),
+            "the audit log does not depend on the language"
+        );
+        assert_eq!(a.file(TRUST), b.file(TRUST));
+        assert_eq!(a.file(SSHD_CONFIG), b.file(SSHD_CONFIG));
     }
 }

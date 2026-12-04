@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::doctor::{Probe, parse_euid};
+use crate::lang::Lang;
 
 /// The schema name of the JSON. Changes that break readers get a new number.
 pub const SCHEMA: &str = "stonewave.health/1";
@@ -156,11 +157,15 @@ pub struct Finding {
     /// Stable between runs for the same thing (`storage:disk:/data`, `units:nginx.service`): what a diff of two runs compares.
     pub key: String,
     pub severity: Severity,
+    /// The English words are what the JSON carries, in every language; the `_de` twins are only for the text a person reads.
     pub title: String,
+    pub title_de: String,
     /// Where on the machine, e.g. `systemd · nginx.service`.
     pub location: String,
     pub description: String,
+    pub description_de: String,
     pub recommendation: String,
+    pub recommendation_de: String,
     pub trust: Trust,
     pub source: Source,
     pub evidence: Vec<String>,
@@ -170,16 +175,23 @@ pub struct Finding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gap {
     pub what: String,
+    pub what_de: String,
     pub reason: String,
+    pub reason_de: String,
     /// What would make it readable (a right or a package), if known.
     pub needs: Option<String>,
+    pub needs_de: Option<String>,
 }
+
+/// The same words in English (what the JSON carries) and in German (what a person reads).
+type Bi<'a> = (&'a str, &'a str);
 
 /// One check: its facts, its findings and its gaps.
 #[derive(Clone, Debug)]
 pub struct Area {
     pub id: &'static str,
     pub title: &'static str,
+    pub title_de: &'static str,
     pub data: Value,
     pub findings: Vec<Finding>,
     pub gaps: Vec<Gap>,
@@ -189,10 +201,11 @@ pub struct Area {
 }
 
 impl Area {
-    fn new(id: &'static str, title: &'static str) -> Self {
+    fn new(id: &'static str, title: &'static str, title_de: &'static str) -> Self {
         Area {
             id,
             title,
+            title_de,
             data: json!({}),
             findings: Vec::new(),
             gaps: Vec::new(),
@@ -204,11 +217,14 @@ impl Area {
         self.read_ok += 1;
     }
 
-    fn gap(&mut self, what: &str, reason: &str, needs: Option<&str>) {
+    fn gap(&mut self, what: Bi, reason: Bi, needs: Option<Bi>) {
         self.gaps.push(Gap {
-            what: what.to_owned(),
-            reason: reason.to_owned(),
-            needs: needs.map(str::to_owned),
+            what: what.0.to_owned(),
+            what_de: what.1.to_owned(),
+            reason: reason.0.to_owned(),
+            reason_de: reason.1.to_owned(),
+            needs: needs.map(|n| n.0.to_owned()),
+            needs_de: needs.map(|n| n.1.to_owned()),
         });
     }
 
@@ -292,19 +308,22 @@ fn finding(
     key: String,
     severity: Severity,
     trust: Trust,
-    title: String,
+    (title, title_de): (String, String),
     location: String,
-    description: String,
-    recommendation: &str,
+    (description, description_de): (String, String),
+    recommendation: Bi,
     (source, evidence): (Source, Vec<String>),
 ) -> Finding {
     Finding {
         key,
         severity,
         title,
+        title_de,
         location,
         description,
-        recommendation: recommendation.to_owned(),
+        description_de,
+        recommendation: recommendation.0.to_owned(),
+        recommendation_de: recommendation.1.to_owned(),
         trust,
         source,
         evidence,
@@ -616,14 +635,17 @@ fn plausible_unit(name: &str) -> bool {
 
 // ---------------------------------------------------------------- the checks
 
-const NOT_DEBIAN: &str = "this check knows Debian and Ubuntu (no /var/lib/dpkg/status)";
+const NOT_DEBIAN: Bi = (
+    "this check knows Debian and Ubuntu (no /var/lib/dpkg/status)",
+    "diese Prüfung kennt nur Debian und Ubuntu (/var/lib/dpkg/status fehlt)",
+);
 
 fn is_debian_like(p: &dyn Probe) -> bool {
     p.exists("/var/lib/dpkg/status")
 }
 
 fn system(p: &dyn Probe) -> Area {
-    let mut a = Area::new("system", "Uptime and kernel");
+    let mut a = Area::new("system", "Uptime and kernel", "Laufzeit und Kernel");
     let uptime = p.read("/proc/uptime").as_deref().and_then(uptime_seconds);
     let kernel = p
         .read("/proc/sys/kernel/osrelease")
@@ -633,12 +655,19 @@ fn system(p: &dyn Probe) -> Area {
         a.got();
     }
     if uptime.is_none() {
-        a.gap("uptime", "/proc/uptime not readable", None);
+        a.gap(
+            ("uptime", "Laufzeit"),
+            ("/proc/uptime not readable", "/proc/uptime ist nicht lesbar"),
+            None,
+        );
     }
     if kernel.is_none() {
         a.gap(
-            "kernel version",
-            "/proc/sys/kernel/osrelease not readable",
+            ("kernel version", "Kernel-Version"),
+            (
+                "/proc/sys/kernel/osrelease not readable",
+                "/proc/sys/kernel/osrelease ist nicht lesbar",
+            ),
             None,
         );
     }
@@ -647,7 +676,11 @@ fn system(p: &dyn Probe) -> Area {
 }
 
 fn units(p: &dyn Probe) -> Area {
-    let mut a = Area::new("units", "Failed systemd units");
+    let mut a = Area::new(
+        "units",
+        "Failed systemd units",
+        "Ausgefallene systemd-Dienste",
+    );
     let cmd = "systemctl list-units --type=service --state=failed --no-legend --plain";
     let args = [
         "list-units",
@@ -657,7 +690,14 @@ fn units(p: &dyn Probe) -> Area {
         "--plain",
     ];
     let Some(out) = p.run("systemctl", &args) else {
-        a.gap("failed units", "systemctl did not run (no systemd?)", None);
+        a.gap(
+            ("failed units", "ausgefallene Dienste"),
+            (
+                "systemctl did not run (no systemd?)",
+                "systemctl lief nicht (kein systemd?)",
+            ),
+            None,
+        );
         a.data = json!({ "failed": Value::Null });
         return a;
     };
@@ -677,7 +717,14 @@ fn units(p: &dyn Probe) -> Area {
     }
     if odd && failed.is_empty() {
         // the output was an error text, not a list
-        a.gap("failed units", "unexpected output from systemctl", None);
+        a.gap(
+            ("failed units", "ausgefallene Dienste"),
+            (
+                "unexpected output from systemctl",
+                "unerwartete Ausgabe von systemctl",
+            ),
+            None,
+        );
         a.data = json!({ "failed": Value::Null });
         return a;
     }
@@ -690,10 +737,19 @@ fn units(p: &dyn Probe) -> Area {
             format!("units:{name}"),
             Severity::Medium,
             Trust::Measured,
-            format!("systemd unit {name} failed"),
+            (
+                format!("systemd unit {name} failed"),
+                format!("systemd-Dienst {name} ist ausgefallen"),
+            ),
             format!("systemd · {name}"),
-            "The unit is in the state failed and not active. It may be a leftover of a change.".into(),
-            "Check whether the unit is needed; if not, disable or remove it (root), so the failed state does not hide real problems. If it is needed, read its journal.",
+            (
+                "The unit is in the state failed and not active. It may be a leftover of a change.".into(),
+                "Der Dienst steht auf „failed“ und läuft nicht. Vielleicht ist es ein Rest einer Änderung.".into(),
+            ),
+            (
+                "Check whether the unit is needed; if not, disable or remove it (root), so the failed state does not hide real problems. If it is needed, read its journal.",
+                "Prüfe, ob du den Dienst brauchst. Wenn nicht, schalte ihn ab oder entferne ihn (als root), damit der Fehlerstand echte Probleme nicht verdeckt. Wenn du ihn brauchst, lies sein Journal.",
+            ),
             src,
         ));
     }
@@ -702,9 +758,13 @@ fn units(p: &dyn Probe) -> Area {
 }
 
 fn reboot(p: &dyn Probe) -> Area {
-    let mut a = Area::new("reboot", "Reboot after updates");
+    let mut a = Area::new("reboot", "Reboot after updates", "Neustart nach Updates");
     if !is_debian_like(p) {
-        a.gap("reboot after updates", NOT_DEBIAN, None);
+        a.gap(
+            ("reboot after updates", "Neustart nach Updates"),
+            NOT_DEBIAN,
+            None,
+        );
         a.data = json!({ "required": Value::Null, "packages": [] });
         return a;
     }
@@ -729,17 +789,27 @@ fn reboot(p: &dyn Probe) -> Area {
     if let Some(f) = file {
         let mut description =
             "The system says a reboot is needed (for example a new kernel).".to_owned();
+        let mut description_de =
+            "Das System meldet, dass ein Neustart nötig ist (zum Beispiel für einen neuen Kernel)."
+                .to_owned();
         if !packages.is_empty() {
             description.push_str(&format!(" Packages: {}.", packages.join(", ")));
+            description_de.push_str(&format!(" Pakete: {}.", packages.join(", ")));
         }
         a.findings.push(finding(
             "reboot:required".to_owned(),
             Severity::Medium,
             Trust::Measured,
-            "Reboot after updates pending".into(),
+            (
+                "Reboot after updates pending".into(),
+                "Ein Neustart nach Updates steht aus".into(),
+            ),
             format!("host · {f}"),
-            description,
-            "Plan a reboot in a maintenance window, not while a disk or RAID problem is open.",
+            (description, description_de),
+            (
+                "Plan a reboot in a maintenance window, not while a disk or RAID problem is open.",
+                "Plane den Neustart für ein Wartungsfenster, nicht solange ein Platten- oder RAID-Problem offen ist.",
+            ),
             (
                 Source {
                     kind: "file",
@@ -755,19 +825,26 @@ fn reboot(p: &dyn Probe) -> Area {
 }
 
 fn updates(p: &dyn Probe, now: u64) -> Area {
-    let mut a = Area::new("updates", "Pending updates");
+    let mut a = Area::new("updates", "Pending updates", "Ausstehende Updates");
     let cmd = "apt list --upgradable";
     let Some(out) = p.run_slow("apt", &["list", "--upgradable"]) else {
         a.gap(
-            "pending updates",
-            "apt did not run (not a Debian or Ubuntu system?)",
+            ("pending updates", "ausstehende Updates"),
+            (
+                "apt did not run (not a Debian or Ubuntu system?)",
+                "apt lief nicht (kein Debian oder Ubuntu?)",
+            ),
             None,
         );
         a.data = json!({ "total": Value::Null, "security": Value::Null });
         return a;
     };
     if !out.lines().any(|l| l.starts_with("Listing")) {
-        a.gap("pending updates", "unexpected output from apt", None);
+        a.gap(
+            ("pending updates", "ausstehende Updates"),
+            ("unexpected output from apt", "unerwartete Ausgabe von apt"),
+            None,
+        );
         a.data = json!({ "total": Value::Null, "security": Value::Null });
         return a;
     }
@@ -777,14 +854,28 @@ fn updates(p: &dyn Probe, now: u64) -> Area {
     if !security.is_empty() {
         let names: Vec<&str> = security.iter().take(12).map(|r| r.0.as_str()).collect();
         let more = if security.len() > 12 { " ..." } else { "" };
+        let n = security.len();
         a.findings.push(finding(
             "updates:security".to_owned(),
             Severity::High,
             Trust::Measured,
-            format!("{} security updates available", security.len()),
+            (
+                format!("{n} security updates available"),
+                if n == 1 {
+                    "1 Sicherheits-Update verfügbar".to_owned()
+                } else {
+                    format!("{n} Sicherheits-Updates verfügbar")
+                },
+            ),
             "host · apt".into(),
-            format!("Packages: {}{more}.", names.join(", ")),
-            "Apply soon (apt-get upgrade as root); after kernel, libc or openssl updates plan a reboot.",
+            (
+                format!("Packages: {}{more}.", names.join(", ")),
+                format!("Pakete: {}{more}.", names.join(", ")),
+            ),
+            (
+                "Apply soon (apt-get upgrade as root); after kernel, libc or openssl updates plan a reboot.",
+                "Spiele sie bald ein (apt-get upgrade als root). Nach Updates von Kernel, libc oder openssl plane einen Neustart.",
+            ),
             command_source(cmd, &out, |l| l.contains("-security")),
         ));
     }
@@ -797,9 +888,15 @@ fn updates(p: &dyn Probe, now: u64) -> Area {
         .map(|m| (now - m) / 86_400);
     if lists_age_days.is_none() {
         a.gap(
-            "age of the package lists",
-            "no update stamp or list file could be read",
-            Some("read access to /var/lib/apt"),
+            ("age of the package lists", "Alter der Paketlisten"),
+            (
+                "no update stamp or list file could be read",
+                "weder ein Update-Stempel noch eine Listendatei war lesbar",
+            ),
+            Some((
+                "read access to /var/lib/apt",
+                "Lesezugriff auf /var/lib/apt",
+            )),
         );
     }
     if let Some(days) = lists_age_days.filter(|d| *d > STALE_LISTS_DAYS) {
@@ -807,10 +904,19 @@ fn updates(p: &dyn Probe, now: u64) -> Area {
             "updates:lists-stale".to_owned(),
             Severity::Low,
             Trust::Derived,
-            format!("Package lists are {days} days old"),
+            (
+                format!("Package lists are {days} days old"),
+                format!("Die Paketlisten sind {days} Tage alt"),
+            ),
             "host · /var/lib/apt/lists".into(),
-            "The update counts above come from old lists and may be too low.".into(),
-            "Check that apt-daily.timer runs (systemctl status apt-daily.timer).",
+            (
+                "The update counts above come from old lists and may be too low.".into(),
+                "Die Zahlen der Updates oben stammen aus alten Listen und sind vielleicht zu niedrig.".into(),
+            ),
+            (
+                "Check that apt-daily.timer runs (systemctl status apt-daily.timer).",
+                "Prüfe, ob apt-daily.timer läuft (systemctl status apt-daily.timer).",
+            ),
             (
                 Source {
                     kind: "command",
@@ -831,9 +937,20 @@ fn updates(p: &dyn Probe, now: u64) -> Area {
 }
 
 fn autoupdates(p: &dyn Probe) -> Area {
-    let mut a = Area::new("autoupdates", "Automatic security updates");
+    let mut a = Area::new(
+        "autoupdates",
+        "Automatic security updates",
+        "Automatische Sicherheits-Updates",
+    );
     if !is_debian_like(p) {
-        a.gap("automatic security updates", NOT_DEBIAN, None);
+        a.gap(
+            (
+                "automatic security updates",
+                "automatische Sicherheits-Updates",
+            ),
+            NOT_DEBIAN,
+            None,
+        );
         a.data =
             json!({ "installed": Value::Null, "periodic": Value::Null, "active": Value::Null });
         return a;
@@ -847,12 +964,19 @@ fn autoupdates(p: &dyn Probe) -> Area {
         .and_then(|t| periodic_flag(t, "Unattended-Upgrade"));
     let active = installed && flag.is_some_and(|f| f >= 1);
     if !active {
-        let why = match (installed, flag) {
-            (false, _) => "unattended-upgrades is not installed",
-            (true, None) => {
-                "unattended-upgrades is installed but not switched on in 20auto-upgrades"
-            }
-            (true, Some(_)) => "unattended-upgrades is switched off in 20auto-upgrades",
+        let (why, why_de) = match (installed, flag) {
+            (false, _) => (
+                "unattended-upgrades is not installed",
+                "unattended-upgrades ist nicht installiert",
+            ),
+            (true, None) => (
+                "unattended-upgrades is installed but not switched on in 20auto-upgrades",
+                "unattended-upgrades ist installiert, aber in 20auto-upgrades nicht eingeschaltet",
+            ),
+            (true, Some(_)) => (
+                "unattended-upgrades is switched off in 20auto-upgrades",
+                "unattended-upgrades ist in 20auto-upgrades ausgeschaltet",
+            ),
         };
         let src = match conf.as_deref() {
             Some(t) => file_source(conf_path, t, |l| l.contains("Unattended-Upgrade")),
@@ -869,10 +993,19 @@ fn autoupdates(p: &dyn Probe) -> Area {
             "autoupdates:off".to_owned(),
             Severity::Medium,
             Trust::Derived,
-            "No automatic security updates (unattended-upgrades not active)".into(),
+            (
+                "No automatic security updates (unattended-upgrades not active)".into(),
+                "Keine automatischen Sicherheits-Updates (unattended-upgrades ist nicht aktiv)".into(),
+            ),
             "host · apt".into(),
-            format!("{why}; security updates are only applied by hand."),
-            "Switch on unattended-upgrades for the security origin (root), or fix a manual update rhythm.",
+            (
+                format!("{why}; security updates are only applied by hand."),
+                format!("{why_de}; Sicherheits-Updates werden nur von Hand eingespielt."),
+            ),
+            (
+                "Switch on unattended-upgrades for the security origin (root), or fix a manual update rhythm.",
+                "Schalte unattended-upgrades für die Sicherheits-Quelle ein (als root) oder lege einen festen Rhythmus für Updates von Hand fest.",
+            ),
             src,
         ));
     }
@@ -881,7 +1014,11 @@ fn autoupdates(p: &dyn Probe) -> Area {
 }
 
 fn storage(p: &dyn Probe) -> Area {
-    let mut a = Area::new("storage", "Disk, inodes and mounts");
+    let mut a = Area::new(
+        "storage",
+        "Disk, inodes and mounts",
+        "Festplatte, Inodes und eingebundene Laufwerke",
+    );
     const EXCLUDE: [&str; 10] = [
         "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs", "-x", "overlay", "-x", "efivarfs",
     ];
@@ -895,7 +1032,14 @@ fn storage(p: &dyn Probe) -> Area {
     let df = p.run("df", &df_args);
     let mut rows = df.as_deref().map(parse_df_bytes).unwrap_or_default();
     if df.is_none() || rows.is_empty() {
-        a.gap("file systems", "df gave no usable output", None);
+        a.gap(
+            ("file systems", "Dateisysteme"),
+            (
+                "df gave no usable output",
+                "df gab keine brauchbare Ausgabe",
+            ),
+            None,
+        );
     } else {
         a.got();
     }
@@ -903,7 +1047,11 @@ fn storage(p: &dyn Probe) -> Area {
     match dfi.as_deref() {
         Some(t) if !rows.is_empty() => merge_inodes(&mut rows, t),
         Some(_) => {}
-        None => a.gap("inode use", "df -i gave no output", None),
+        None => a.gap(
+            ("inode use", "Inode-Belegung"),
+            ("df -i gave no output", "df -i gab keine Ausgabe"),
+            None,
+        ),
     }
     let df_text = df.unwrap_or_default();
     let dfi_text = dfi.unwrap_or_default();
@@ -913,13 +1061,25 @@ fn storage(p: &dyn Probe) -> Area {
                 format!("storage:disk:{}", r.mount),
                 sev,
                 Trust::Measured,
-                format!("{} is {} % full ({} free of {})", r.mount, r.percent, human(r.free), human(r.total)),
-                format!("{} · {}", r.device, r.mount),
-                format!(
-                    "{} of {} used, {} free ({}). Limits: from 85 % high, from 95 % critical; for file systems of 50 GiB and more also under 20 GiB free high and under 5 GiB free critical.",
-                    human(r.used), human(r.total), human(r.free), r.fstype
+                (
+                    format!("{} is {} % full ({} free of {})", r.mount, r.percent, human(r.free), human(r.total)),
+                    format!("{} ist zu {} % voll ({} frei von {})", r.mount, r.percent, human(r.free), human(r.total)),
                 ),
-                "Look at the biggest directories and Docker volumes (du -xh --max-depth=2) and clean up; think of backups and build artefacts on a shared file system.",
+                format!("{} · {}", r.device, r.mount),
+                (
+                    format!(
+                        "{} of {} used, {} free ({}). Limits: from 85 % high, from 95 % critical; for file systems of 50 GiB and more also under 20 GiB free high and under 5 GiB free critical.",
+                        human(r.used), human(r.total), human(r.free), r.fstype
+                    ),
+                    format!(
+                        "{} von {} belegt, {} frei ({}). Grenzen: ab 85 % „hoch“, ab 95 % „kritisch“; bei Dateisystemen ab 50 GiB auch unter 20 GiB frei „hoch“ und unter 5 GiB frei „kritisch“.",
+                        human(r.used), human(r.total), human(r.free), r.fstype
+                    ),
+                ),
+                (
+                    "Look at the biggest directories and Docker volumes (du -xh --max-depth=2) and clean up; think of backups and build artefacts on a shared file system.",
+                    "Sieh dir die größten Ordner und Docker-Volumes an (du -xh --max-depth=2) und räume auf. Denk an Sicherungen und Build-Reste auf einem gemeinsamen Dateisystem.",
+                ),
                 command_source(df_cmd, &df_text, |l| clean(l.split_whitespace().last().unwrap_or("")) == r.mount && l.contains('%')),
             ));
         }
@@ -931,14 +1091,27 @@ fn storage(p: &dyn Probe) -> Area {
                 format!("storage:inodes:{}", r.mount),
                 sev,
                 Trust::Measured,
-                format!("{}: {pct} % of the inodes used", r.mount),
-                format!("{} · {}", r.device, r.mount),
-                format!(
-                    "{} of {} inodes used. A file system can be full while bytes are still free.",
-                    r.inodes_used.unwrap_or(0),
-                    r.inodes_total.unwrap_or(0)
+                (
+                    format!("{}: {pct} % of the inodes used", r.mount),
+                    format!("{}: {pct} % der Inodes belegt", r.mount),
                 ),
-                "Find directories with very many small files and clean them up.",
+                format!("{} · {}", r.device, r.mount),
+                (
+                    format!(
+                        "{} of {} inodes used. A file system can be full while bytes are still free.",
+                        r.inodes_used.unwrap_or(0),
+                        r.inodes_total.unwrap_or(0)
+                    ),
+                    format!(
+                        "{} von {} Inodes belegt. Ein Dateisystem kann voll sein, obwohl noch Bytes frei sind.",
+                        r.inodes_used.unwrap_or(0),
+                        r.inodes_total.unwrap_or(0)
+                    ),
+                ),
+                (
+                    "Find directories with very many small files and clean them up.",
+                    "Suche Ordner mit sehr vielen kleinen Dateien und räume sie auf.",
+                ),
                 command_source(dfi_cmd, &dfi_text, |l| {
                     clean(l.split_whitespace().last().unwrap_or("")) == r.mount && l.contains('%')
                 }),
@@ -967,19 +1140,36 @@ fn storage(p: &dyn Probe) -> Area {
                     format!("storage:ro:{target}"),
                     sev,
                     Trust::Measured,
-                    format!("{target} is mounted read only (ro)"),
-                    format!("{} · {target}", clean(c[1])),
-                    format!(
-                        "The {} file system on {} is on ro. A file system that should be rw often turns ro after file system or disk errors.",
-                        clean(c[2]),
-                        clean(c[1])
+                    (
+                        format!("{target} is mounted read only (ro)"),
+                        format!("{target} ist nur lesbar eingebunden (ro)"),
                     ),
-                    "Find the cause first (kernel log, file system errors, disk); do not just remount while a RAID or disk is unhealthy.",
+                    format!("{} · {target}", clean(c[1])),
+                    (
+                        format!(
+                            "The {} file system on {} is on ro. A file system that should be rw often turns ro after file system or disk errors.",
+                            clean(c[2]),
+                            clean(c[1])
+                        ),
+                        format!(
+                            "Das Dateisystem {} auf {} steht auf ro. Ein Dateisystem, das rw sein sollte, wird oft nach Dateisystem- oder Plattenfehlern ro.",
+                            clean(c[2]),
+                            clean(c[1])
+                        ),
+                    ),
+                    (
+                        "Find the cause first (kernel log, file system errors, disk); do not just remount while a RAID or disk is unhealthy.",
+                        "Such zuerst die Ursache (Kernel-Log, Dateisystemfehler, Platte). Binde nicht einfach neu ein, solange ein RAID oder eine Platte nicht gesund ist.",
+                    ),
                     command_source(fm_cmd, &t, |x| x.split(' ').next().map(clean).as_deref() == Some(target.as_str())),
                 ));
             }
         }
-        None => a.gap("mount options", "findmnt did not run", None),
+        None => a.gap(
+            ("mount options", "Einbindungs-Optionen"),
+            ("findmnt did not run", "findmnt lief nicht"),
+            None,
+        ),
     }
     a.data = json!({
         "file_systems": rows.iter().take(50).map(|r| json!({
@@ -993,15 +1183,21 @@ fn storage(p: &dyn Probe) -> Area {
 }
 
 fn raid(p: &dyn Probe) -> Area {
-    let mut a = Area::new("raid", "Software RAID");
+    let mut a = Area::new("raid", "Software RAID", "Software-RAID");
     let path = "/proc/mdstat";
     let Some(text) = p.read(path).filter(|t| !t.trim().is_empty()) else {
         if p.exists(path) {
             // the file is there but could not be read (or is empty): we did not look
             a.gap(
-                "software RAID state",
-                "/proc/mdstat exists but could not be read",
-                Some("read access to /proc/mdstat"),
+                ("software RAID state", "Zustand des Software-RAID"),
+                (
+                    "/proc/mdstat exists but could not be read",
+                    "/proc/mdstat ist da, war aber nicht lesbar",
+                ),
+                Some((
+                    "read access to /proc/mdstat",
+                    "Lesezugriff auf /proc/mdstat",
+                )),
             );
             a.data = json!({ "present": Value::Null, "arrays": [] });
         } else {
@@ -1030,20 +1226,42 @@ fn raid(p: &dyn Probe) -> Area {
             format!("raid:degraded:{}", r.name),
             Severity::Critical,
             Trust::Measured,
-            format!("Software RAID {} is degraded: a member failed", r.name),
-            format!("host · {path}"),
-            format!(
-                "The array {} ({}) runs without redundancy (pattern [{}]{}). If the remaining disk fails, the data is gone.",
-                r.name,
-                r.level,
-                r.pattern,
-                if r.failed.is_empty() {
-                    String::new()
-                } else {
-                    format!(", failed: {}", r.failed.join(", "))
-                }
+            (
+                format!("Software RAID {} is degraded: a member failed", r.name),
+                format!(
+                    "Software-RAID {} ist beeinträchtigt: ein Mitglied ist ausgefallen",
+                    r.name
+                ),
             ),
-            "Order the disk replacement at once and save a current backup somewhere else first. Do not run mdadm by yourself.",
+            format!("host · {path}"),
+            (
+                format!(
+                    "The array {} ({}) runs without redundancy (pattern [{}]{}). If the remaining disk fails, the data is gone.",
+                    r.name,
+                    r.level,
+                    r.pattern,
+                    if r.failed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", failed: {}", r.failed.join(", "))
+                    }
+                ),
+                format!(
+                    "Das Array {} ({}) läuft ohne Redundanz (Muster [{}]{}). Fällt die übrige Platte aus, sind die Daten weg.",
+                    r.name,
+                    r.level,
+                    r.pattern,
+                    if r.failed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", ausgefallen: {}", r.failed.join(", "))
+                    }
+                ),
+            ),
+            (
+                "Order the disk replacement at once and save a current backup somewhere else first. Do not run mdadm by yourself.",
+                "Bestelle sofort Ersatz für die Platte und sichere vorher eine aktuelle Kopie an einem anderen Ort. Starte mdadm nicht auf eigene Faust.",
+            ),
             (
                 Source {
                     kind: "file",
@@ -1073,21 +1291,24 @@ fn smart_device(name: &str) -> bool {
 }
 
 fn smart(p: &dyn Probe, root: bool) -> Area {
-    let mut a = Area::new("smart", "SMART disk health");
+    let mut a = Area::new("smart", "SMART disk health", "SMART-Zustand der Platten");
     if !root {
         a.gap(
-            "SMART health of the disks",
-            "reading SMART needs root",
-            Some("run as root (sudo stonewave doctor --health) and install smartmontools"),
+            ("SMART health of the disks", "SMART-Zustand der Platten"),
+            ("reading SMART needs root", "für SMART braucht es root"),
+            Some((
+                "run as root (sudo stonewave doctor --health) and install smartmontools",
+                "als root starten, mit sudo stonewave doctor --health, und smartmontools installieren",
+            )),
         );
         a.data = json!({ "devices": Value::Null });
         return a;
     }
     let Some(scan) = p.run_slow("smartctl", &["--scan"]) else {
         a.gap(
-            "SMART health of the disks",
-            "smartctl did not run",
-            Some("install smartmontools"),
+            ("SMART health of the disks", "SMART-Zustand der Platten"),
+            ("smartctl did not run", "smartctl lief nicht"),
+            Some(("install smartmontools", "smartmontools installieren")),
         );
         a.data = json!({ "devices": Value::Null });
         return a;
@@ -1104,8 +1325,11 @@ fn smart(p: &dyn Probe, root: bool) -> Area {
         };
         if !smart_device(dev) {
             a.gap(
-                "a scanned device",
-                "its name is not a plain /dev/<name> and was not asked",
+                ("a scanned device", "ein gefundenes Gerät"),
+                (
+                    "its name is not a plain /dev/<name> and was not asked",
+                    "sein Name ist kein einfaches /dev/<name>, es wurde nicht gefragt",
+                ),
                 None,
             );
             continue;
@@ -1116,8 +1340,14 @@ fn smart(p: &dyn Probe, root: bool) -> Area {
     let mut results = Vec::new();
     if devices.len() > MAX_SMART_DEVICES {
         a.gap(
-            "more disks than the check asks",
-            &format!("only the first {MAX_SMART_DEVICES} are asked"),
+            (
+                "more disks than the check asks",
+                "mehr Platten, als die Prüfung abfragt",
+            ),
+            (
+                &format!("only the first {MAX_SMART_DEVICES} are asked"),
+                &format!("nur die ersten {MAX_SMART_DEVICES} werden abgefragt"),
+            ),
             None,
         );
     }
@@ -1130,8 +1360,14 @@ fn smart(p: &dyn Probe, root: bool) -> Area {
         let cmd = format!("smartctl {}", args.join(" "));
         let Some(out) = p.run_slow("smartctl", &args) else {
             a.gap(
-                &format!("SMART health of {dev}"),
-                "smartctl did not answer in time",
+                (
+                    &format!("SMART health of {dev}"),
+                    &format!("SMART-Zustand von {dev}"),
+                ),
+                (
+                    "smartctl did not answer in time",
+                    "smartctl hat nicht rechtzeitig geantwortet",
+                ),
                 None,
             );
             results.push(json!({ "device": dev, "health": Value::Null }));
@@ -1145,10 +1381,19 @@ fn smart(p: &dyn Probe, root: bool) -> Area {
                 format!("smart:failed:{dev}"),
                 Severity::Critical,
                 Trust::Measured,
-                format!("SMART reports FAILED for {dev}"),
+                (
+                    format!("SMART reports FAILED for {dev}"),
+                    format!("SMART meldet FAILED für {dev}"),
+                ),
                 format!("host · {dev}"),
-                "The disk does not pass its own health test.".into(),
-                "Plan the replacement and save the data first; do not run mdadm by yourself.",
+                (
+                    "The disk does not pass its own health test.".into(),
+                    "Die Platte besteht ihren eigenen Gesundheitstest nicht.".into(),
+                ),
+                (
+                    "Plan the replacement and save the data first; do not run mdadm by yourself.",
+                    "Plane den Austausch und sichere zuerst die Daten. Starte mdadm nicht auf eigene Faust.",
+                ),
                 command_source(&cmd, &out, |l| {
                     l.contains("test result") || l.contains("Health Status")
                 }),
@@ -1158,11 +1403,21 @@ fn smart(p: &dyn Probe, root: bool) -> Area {
             results.push(json!({ "device": dev, "health": "passed" }));
         } else {
             let reason = if out.to_ascii_lowercase().contains("permission denied") {
-                "permission denied"
+                ("permission denied", "nicht erlaubt")
             } else {
-                "no health line in the output"
+                (
+                    "no health line in the output",
+                    "keine Zeile zum Zustand in der Ausgabe",
+                )
             };
-            a.gap(&format!("SMART health of {dev}"), reason, None);
+            a.gap(
+                (
+                    &format!("SMART health of {dev}"),
+                    &format!("SMART-Zustand von {dev}"),
+                ),
+                reason,
+                None,
+            );
             results.push(json!({ "device": dev, "health": Value::Null }));
         }
     }
@@ -1171,10 +1426,14 @@ fn smart(p: &dyn Probe, root: bool) -> Area {
 }
 
 fn ports(p: &dyn Probe, root: bool) -> Area {
-    let mut a = Area::new("ports", "Listening ports");
+    let mut a = Area::new("ports", "Listening ports", "Ports, die lauschen");
     let cmd = "ss -lntupH";
     let Some(out) = p.run("ss", &["-lntupH"]) else {
-        a.gap("listening sockets", "ss did not run", None);
+        a.gap(
+            ("listening sockets", "lauschende Verbindungen"),
+            ("ss did not run", "ss lief nicht"),
+            None,
+        );
         a.data = json!({ "listeners": Value::Null, "public": Value::Null });
         return a;
     };
@@ -1193,13 +1452,28 @@ fn ports(p: &dyn Probe, root: bool) -> Area {
             "ports:public".to_owned(),
             Severity::Info,
             Trust::Measured,
-            format!("{} ports listen on all interfaces", public_keys.len()),
-            format!("host · {cmd}"),
-            format!(
-                "Bound to a wildcard or public address (not loopback, private or Docker bridge): {}. Whether they are reachable from outside depends on the firewall, which this check does not see.",
-                public_keys.join(", ")
+            (
+                format!("{} ports listen on all interfaces", public_keys.len()),
+                format!(
+                    "{} Ports lauschen auf allen Schnittstellen",
+                    public_keys.len()
+                ),
             ),
-            "Check every entry against the list of what should be open; bind what is only needed locally to 127.0.0.1.",
+            format!("host · {cmd}"),
+            (
+                format!(
+                    "Bound to a wildcard or public address (not loopback, private or Docker bridge): {}. Whether they are reachable from outside depends on the firewall, which this check does not see.",
+                    public_keys.join(", ")
+                ),
+                format!(
+                    "An eine Wildcard- oder öffentliche Adresse gebunden (nicht Loopback, privat oder Docker-Bridge): {}. Ob man sie von außen erreicht, hängt von der Firewall ab, die diese Prüfung nicht sieht.",
+                    public_keys.join(", ")
+                ),
+            ),
+            (
+                "Check every entry against the list of what should be open; bind what is only needed locally to 127.0.0.1.",
+                "Vergleiche jeden Eintrag mit der Liste dessen, was offen sein soll. Binde, was nur lokal gebraucht wird, an 127.0.0.1.",
+            ),
             command_source(cmd, &out, |l| {
                 parse_ss(l).first().is_some_and(|x| !is_private(&x.addr))
             }),
@@ -1221,10 +1495,19 @@ fn ports(p: &dyn Probe, root: bool) -> Area {
             "ports:sensitive".to_owned(),
             Severity::High,
             Trust::Derived,
-            format!("Database or file services on all interfaces: {}", list.join(", ")),
+            (
+                format!("Database or file services on all interfaces: {}", list.join(", ")),
+                format!("Datenbank- oder Dateidienste auf allen Schnittstellen: {}", list.join(", ")),
+            ),
             format!("host · {cmd}"),
-            "These ports are not bound to loopback. Without a visible host firewall, their reachability depends on a firewall that this check cannot see.".into(),
-            "Bind them to 127.0.0.1 or the Docker network (for example 127.0.0.1:5432:5432 in compose) or block them with a firewall; check from a second host.",
+            (
+                "These ports are not bound to loopback. Without a visible host firewall, their reachability depends on a firewall that this check cannot see.".into(),
+                "Diese Ports sind nicht an Loopback gebunden. Ohne sichtbare Firewall auf dem Rechner hängt es von einer Firewall ab, die diese Prüfung nicht sehen kann, ob man sie erreicht.".into(),
+            ),
+            (
+                "Bind them to 127.0.0.1 or the Docker network (for example 127.0.0.1:5432:5432 in compose) or block them with a firewall; check from a second host.",
+                "Binde sie an 127.0.0.1 oder an das Docker-Netz (zum Beispiel 127.0.0.1:5432:5432 in compose) oder sperre sie mit einer Firewall. Prüfe es von einem zweiten Rechner aus.",
+            ),
             command_source(cmd, &out, |l| {
                 parse_ss(l)
                     .first()
@@ -1235,9 +1518,15 @@ fn ports(p: &dyn Probe, root: bool) -> Area {
     let blind = listeners.iter().filter(|l| l.process.is_none()).count();
     if blind > 0 && !root {
         a.gap(
-            &format!("process names of {blind} sockets"),
-            "without root, ss only shows your own processes",
-            Some("run as root"),
+            (
+                &format!("process names of {blind} sockets"),
+                &format!("Prozessnamen von {blind} Verbindungen"),
+            ),
+            (
+                "without root, ss only shows your own processes",
+                "ohne root zeigt ss nur deine eigenen Prozesse",
+            ),
+            Some(("run as root", "als root starten")),
         );
     }
     a.data = json!({
@@ -1363,47 +1652,68 @@ pub fn to_json(host: &str, root: bool, now: u64, areas: &[Area]) -> Value {
     })
 }
 
-/// Plain text for people: no colours, no cursor codes, the same in a pipe and in a terminal.
-pub fn to_text(host: &str, root: bool, areas: &[Area]) -> String {
+/// Plain text for people: no colours, no cursor codes, the same in a pipe and in a terminal. German unless `lang` says English. The
+/// JSON never depends on the language.
+pub fn to_text(host: &str, root: bool, areas: &[Area], lang: Lang) -> String {
     let mut out = format!(
         "stonewave doctor --health · {} · {}\n\n",
         clean(host),
-        if root {
-            "as root"
-        } else {
-            "not root: some checks need root"
+        match (root, lang) {
+            (true, Lang::De) => "als root",
+            (true, Lang::En) => "as root",
+            (false, Lang::De) => "nicht als root: manche Prüfungen brauchen root",
+            (false, Lang::En) => "not root: some checks need root",
         }
     );
     for a in areas {
         let mark = match a.collection() {
-            Collection::Collected if a.findings.is_empty() => "ok".to_owned(),
-            Collection::Collected => "found".to_owned(),
-            Collection::Partial => "partial".to_owned(),
-            Collection::NotCollected => "not checked".to_owned(),
+            Collection::Collected if a.findings.is_empty() => lang.pick("in Ordnung", "ok"),
+            Collection::Collected => lang.pick("Befund", "found"),
+            Collection::Partial => lang.pick("teilweise", "partial"),
+            Collection::NotCollected => lang.pick("nicht geprüft", "not checked"),
         };
-        out.push_str(&format!("{:<14}{:<13}{}\n", a.id, mark, a.title));
+        out.push_str(&format!(
+            "{:<14}{:<14}{}\n",
+            a.id,
+            mark,
+            lang.pick(a.title_de, a.title)
+        ));
         for f in &a.findings {
+            let (severity, title) = match lang {
+                Lang::De => (f.severity.german(), f.title_de.as_str()),
+                Lang::En => (f.severity.as_str(), f.title.as_str()),
+            };
+            out.push_str(&format!("    {:<9}{}\n", severity.to_uppercase(), title));
             out.push_str(&format!(
-                "    {:<9}{}\n",
-                f.severity.as_str().to_uppercase(),
-                f.title
+                "             {}\n",
+                lang.pick(&f.description_de, &f.description)
+            ));
+            out.push_str(&format!(
+                "             {} {}\n",
+                lang.pick("Was tun:", "What to do:"),
+                lang.pick(&f.recommendation_de, &f.recommendation)
             ));
         }
         for g in &a.gaps {
-            let needs = g
-                .needs
-                .as_deref()
-                .map_or(String::new(), |n| format!(" ({n})"));
+            let needs = match lang {
+                Lang::De => g.needs_de.as_deref(),
+                Lang::En => g.needs.as_deref(),
+            }
+            .map_or(String::new(), |n| format!(" ({n})"));
             out.push_str(&format!(
-                "    not checked: {} · {}{needs}\n",
-                g.what, g.reason
+                "    {}: {} · {}{needs}\n",
+                lang.pick("nicht geprüft", "not checked"),
+                lang.pick(&g.what_de, &g.what),
+                lang.pick(&g.reason_de, &g.reason),
             ));
         }
     }
     out.push('\n');
-    out.push_str(&match highest(areas) {
-        Some(s) => format!("Highest severity: {}\n", s.as_str()),
-        None => "No findings.\n".to_owned(),
+    out.push_str(&match (highest(areas), lang) {
+        (Some(s), Lang::De) => format!("Höchste Stufe: {}\n", s.german()),
+        (Some(s), Lang::En) => format!("Highest severity: {}\n", s.as_str()),
+        (None, Lang::De) => "Keine Befunde.\n".to_owned(),
+        (None, Lang::En) => "No findings.\n".to_owned(),
     });
     out
 }
@@ -1660,7 +1970,7 @@ mod tests {
     #[test]
     fn text_output_is_plain() {
         let (root, areas) = collect(&healthy(), NOW);
-        let t = to_text("srv-1", root, &areas);
+        let t = to_text("srv-1", root, &areas, Lang::En);
         assert!(!t.contains('\u{1b}'));
         assert!(t.contains("smart"));
         assert!(t.contains("not checked"));
@@ -1669,9 +1979,8 @@ mod tests {
 
     // ---- keys
 
-    #[test]
-    fn every_finding_has_a_key_that_is_the_same_in_the_next_run_and_unique_within_one() {
-        // a server with something in nearly every check
+    /// A server with something in nearly every check, and the apt output it was made with.
+    fn sick_server() -> (Fake, &'static str) {
         let apt = "Listing...\nopenssl/jammy-updates,jammy-security 3.0.2 amd64 [upgradable from: 3.0.1]\n";
         let df = "Filesystem Type 1-blocks Used Available Capacity Mounted on\n/dev/sdb1 ext4 10000000000 9700000000 300000000 97% /data\n/dev/sdc1 ext4 10000000000 9500000000 500000000 95% /srv\n";
         let dfi = "Filesystem Type Inodes IUsed IFree IUse% Mounted on\n/dev/sdb1 ext4 1000 900 100 90% /data\n/dev/sdc1 ext4 1000 100 900 10% /srv\n";
@@ -1710,6 +2019,12 @@ mod tests {
                 ),
             );
         f.files.remove("/usr/bin/unattended-upgrade");
+        (f, apt)
+    }
+
+    #[test]
+    fn every_finding_has_a_key_that_is_the_same_in_the_next_run_and_unique_within_one() {
+        let (f, apt) = sick_server();
         let keys = |areas: &[Area]| -> Vec<String> {
             areas
                 .iter()
@@ -2087,10 +2402,10 @@ mod tests {
                 "k".into(),
                 sev,
                 Trust::Measured,
-                "t".into(),
+                ("t".into(), "t".into()),
                 "l".into(),
-                "d".into(),
-                "r",
+                ("d".into(), "d".into()),
+                ("r", "r"),
                 (
                     Source {
                         kind: "file",
@@ -2418,6 +2733,170 @@ mod tests {
             calls,
             ALLOWED.len(),
             "a new command needs a new line in ALLOWED and a review"
+        );
+    }
+
+    // ---- the two languages
+
+    fn words(text: &str) -> Vec<String> {
+        // paths, commands, package names and options are not prose
+        text.split_whitespace()
+            .filter(|t| {
+                !t.contains('/') && !t.contains('(') && !t.contains('[') && !t.starts_with('-')
+            })
+            .flat_map(|t| t.split(|c: char| !c.is_alphabetic()))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Whole English words that must not stand in a German screen (the words of the English texts above), and German words that must not stand
+    /// in an English one.
+    const ENGLISH: [&str; 26] = [
+        "is", "the", "and", "not", "of", "for", "with", "to", "can", "check", "run", "bind",
+        "free", "full", "used", "pending", "packages", "disk", "read", "only", "your", "plan",
+        "find", "look", "think", "no",
+    ];
+    const GERMAN: [&str; 14] = [
+        "ist", "nicht", "und", "der", "die", "das", "von", "ein", "Prüfung", "Befund", "Platten",
+        "Dateien", "oder", "wird",
+    ];
+
+    fn servers() -> Vec<(&'static str, Fake)> {
+        vec![
+            ("sick, root", sick_server().0),
+            ("healthy, not root", healthy()),
+            ("nothing readable", Fake::default()),
+            (
+                "not debian, root",
+                root_server().cmd("apt list --upgradable", "Listing...\n"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_text_is_german_by_default_and_english_on_request_never_mixed() {
+        for (name, f) in servers() {
+            let (root, areas) = collect(&f, NOW);
+            let de = to_text("web-01", root, &areas, Lang::De);
+            let en = to_text("web-01", root, &areas, Lang::En);
+            assert_ne!(de, en, "{name}");
+            assert_eq!(de.lines().count(), en.lines().count(), "{name}");
+            let de_words = words(&de);
+            for w in ENGLISH {
+                assert!(
+                    !de_words.iter().any(|x| x.eq_ignore_ascii_case(w)),
+                    "{name}: English `{w}` in the German text\n{de}"
+                );
+            }
+            let en_words = words(&en);
+            for w in GERMAN {
+                assert!(
+                    !en_words.iter().any(|x| x == w),
+                    "{name}: German `{w}` in the English text\n{en}"
+                );
+            }
+            if name == "sick, root" || name == "nothing readable" {
+                println!(
+                    "--- doctor --health, {name}, de\n{de}--- doctor --health, {name}, en\n{en}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_finding_and_gap_has_german_words_of_its_own() {
+        for (name, f) in servers() {
+            let (_, areas) = collect(&f, NOW);
+            for a in &areas {
+                assert!(!a.title_de.is_empty() && a.title_de != a.title, "{}", a.id);
+                for x in &a.findings {
+                    for (de, en) in [
+                        (&x.title_de, &x.title),
+                        (&x.description_de, &x.description),
+                        (&x.recommendation_de, &x.recommendation),
+                    ] {
+                        assert!(!de.is_empty() && de != en, "{name}: {}: {en}", x.key);
+                    }
+                }
+                for g in &a.gaps {
+                    assert!(
+                        !g.what_de.is_empty() && !g.reason_de.is_empty(),
+                        "{name}: {g:?}"
+                    );
+                    assert_ne!(g.reason, g.reason_de, "{name}: {g:?}");
+                    assert_eq!(g.needs.is_some(), g.needs_de.is_some());
+                }
+            }
+        }
+    }
+
+    /// The JSON is the same whatever the language is: the English words and the keys it always had, and not one German twin in it.
+    #[test]
+    fn the_json_carries_no_german_twin_and_the_same_keys_as_before() {
+        let (root, areas) = collect(&sick_server().0, NOW);
+        let v = to_json("web-01", root, NOW, &areas);
+        let text = v.to_string();
+        for key in [
+            "title_de",
+            "description_de",
+            "recommendation_de",
+            "what_de",
+            "reason_de",
+            "needs_de",
+        ] {
+            assert!(!text.contains(key), "{key}");
+        }
+        let keys = |o: &Value| -> Vec<String> { o.as_object().unwrap().keys().cloned().collect() };
+        let check = &v["checks"][1];
+        assert_eq!(
+            keys(check),
+            [
+                "collection",
+                "data",
+                "findings",
+                "id",
+                "not_collected",
+                "title"
+            ]
+        );
+        let finding = &v["checks"][1]["findings"][0];
+        assert_eq!(
+            keys(finding),
+            [
+                "description",
+                "evidence",
+                "key",
+                "location",
+                "recommendation",
+                "severity",
+                "severity_de",
+                "source",
+                "title",
+                "trust"
+            ]
+        );
+        assert_eq!(finding["title"], "systemd unit nginx.service failed");
+        assert_eq!(
+            finding["severity_de"], "mittel",
+            "the `_de` field was always there"
+        );
+        let gaps = collect(&Fake::default(), NOW).1;
+        let j = to_json("h", false, NOW, &gaps);
+        let gap = j["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| c["not_collected"].as_array().unwrap().iter())
+            .next()
+            .unwrap();
+        assert_eq!(keys(gap), ["needs", "reason", "what"]);
+        assert_eq!(gap["what"], "uptime");
+        // the same report twice (the text goes through `Lang`, the JSON does not): byte for byte the same
+        assert_eq!(
+            to_json("web-01", root, NOW, &areas).to_string(),
+            text,
+            "to_json takes no language"
         );
     }
 }

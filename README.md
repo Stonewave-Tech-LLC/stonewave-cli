@@ -73,6 +73,9 @@ stonewave doctor --health --json   # one JSON object, schema stonewave.health/1,
 sudo stonewave doctor --health     # as root, SMART and the process names of the ports are readable too
 ```
 
+The text is German by default and English with `--lang en` (titles, what is wrong, what to do, what could not be read, the summary). The JSON is the
+same in both: English words, the same keys, nothing added.
+
 A second group of checks, next to the connect checks above. **Deterministic, read only, no model.** It is the
 input of the nightly server check and of the server alarm. Nothing is changed and no
 command runs through a shell.
@@ -371,6 +374,10 @@ sudo stonewave revoke --device "Office PC"          # removes only one admin dev
 
 `setup` is deterministic: every step looks first and changes only what is missing, so a second run changes nothing.
 It needs the installed binary at `/usr/local/bin/stonewave` (`install.sh` puts it there) and OpenSSH on the server.
+
+The screens of `setup` and `revoke` (the plan, the questions, the step lines) are German by default and English with `--lang en`. The files
+they write, the audit log and the daemon's own log lines are English in both: they are logs, not screens. The own-logs question is
+"Soll der Agent diese Logs lesen?" (English: "Let the agent read these logs?"); a script that answers it still has to say `--own-logs`.
 
 | Step | What | Looks first |
 |---|---|---|

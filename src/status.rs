@@ -46,8 +46,13 @@ fn age_of(now: u64, ts: u64, lang: Lang) -> String {
     }
 }
 
-fn line(m: ColorMode, label: &str, value: &str) -> String {
-    kv(m, DETAIL, label, 11, value)
+/// How wide the label column is: the longest German label is "Zugang für Agenten (SSH)".
+fn label_width(lang: Lang) -> usize {
+    lang.pick(26, 11)
+}
+
+fn line(m: ColorMode, lang: Lang, label: &str, value: &str) -> String {
+    kv(m, DETAIL, label, label_width(lang), value)
 }
 
 /// What `systemctl is-active` says, in words for a person (an unknown answer is shown as it is).
@@ -77,21 +82,83 @@ fn tunnel_word(state: &str, lang: Lang) -> Option<&'static str> {
     }
 }
 
-/// The two sentences the daemon writes itself into the state of the line; they are said in the reader's language. Anything else it wrote
-/// (the reason a connection failed) is shown as it is, after a label.
-fn tunnel_detail(detail: &str, lang: Lang) -> Option<&'static str> {
-    match (detail, lang) {
-        ("Wave cut this server off", Lang::De) => Some("Wave hat diesen Server abgekoppelt"),
-        ("not connected: run `sudo stonewave connect`", Lang::De) => {
-            Some("nicht verbunden: `sudo stonewave connect` verbindet ihn")
+/// What the daemon wrote into the state of the line (why it is not connected), said in German. The daemon writes English; its report format is
+/// not touched, the words are mapped here by their pattern. `None`: not one of the known reasons, so the caller shows it after a German
+/// lead-in instead of in the middle of a German sentence.
+fn tunnel_reason_de(detail: &str) -> Option<String> {
+    let code_only = |s: &str| {
+        !s.is_empty()
+            && s.chars().count() <= 40
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    let known = match detail {
+        "Wave cut this server off" => "Wave hat diesen Server abgekoppelt",
+        "not connected: run `sudo stonewave connect`" => {
+            "nicht verbunden: `sudo stonewave connect` verbindet ihn"
         }
-        _ => None,
+        "no answer from the relay (is it reachable?)" => {
+            "keine Antwort von Wave (ist es erreichbar?)"
+        }
+        "the answer was not from the relay" => "die Antwort kam nicht von Wave",
+        "the line ended" => "die Leitung ist abgebrochen",
+        "stopped" => "angehalten",
+        "no answer" => "keine Antwort",
+        "no status code" => "keine Statusangabe in der Antwort",
+        "line too long" => "die Antwort war zu lang",
+        "unknown_error" => "Wave meldet einen unbekannten Fehler",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return Some(known.to_owned());
+    }
+    if let Some(code) = detail.strip_prefix("refused: ").filter(|c| code_only(c)) {
+        return Some(format!("Wave hat die Verbindung abgelehnt (Code: {code})"));
+    }
+    if let Some(why) = detail.strip_prefix("bye: ").filter(|c| code_only(c)) {
+        return Some(format!("Wave hat die Leitung beendet (Grund: {why})"));
+    }
+    if let Some(n) = detail
+        .strip_prefix("HTTP ")
+        .filter(|n| n.len() == 3 && n.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Some(format!("Wave antwortet mit einem Fehler (HTTP {n})"));
+    }
+    None
+}
+
+/// The reason of the line in the reader's language. English is what the daemon wrote. German is mapped by [`tunnel_reason_de`]; what is
+/// not known is shown after "Meldung des Dienstes:", so no sentence is half German and half English.
+fn tunnel_reason(detail: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => detail.to_owned(),
+        Lang::De => {
+            tunnel_reason_de(detail).unwrap_or_else(|| format!("Meldung des Dienstes: {detail}"))
+        }
+    }
+}
+
+/// One warn or fail check of the daemon's health report, as one line. The daemon reports an id and an English sentence. German: the label
+/// of the check and the sentence mapped by `doctor::detail_de`; a sentence that is not known comes after "Meldung des Dienstes:".
+/// English: the id and the sentence as they were reported.
+fn check_line(id: &str, detail: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{id}: {detail}"),
+        Lang::De => {
+            let label = crate::doctor::CHECKS
+                .iter()
+                .find(|c| c.0 == id)
+                .map_or(id, |c| c.2);
+            match crate::doctor::detail_de(id, detail) {
+                Some(said) => format!("{label}: {said}"),
+                None => format!("{label}: Meldung des Dienstes: {detail}"),
+            }
+        }
     }
 }
 
 /// The lines of `stonewave status` below the banner, for what was read ([`Inputs`]). Pure, so a test can read it in both languages.
 pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
-    let de = lang.is_de();
     let mut out = Vec::new();
     let state = match &i.state {
         Access::Found(v) => v,
@@ -123,9 +190,15 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
         }
     };
     match &i.identity {
-        Some(id) => out.push(line(m, "Server", &format!("{} · {}", id.name, id.company))),
+        Some(id) => out.push(line(
+            m,
+            lang,
+            "Server",
+            &format!("{} · {}", id.name, id.company),
+        )),
         None => out.push(line(
             m,
+            lang,
             "Server",
             &m.fg(
                 pal::GREY,
@@ -139,6 +212,7 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
     if state["revoked"].as_bool() == Some(true) {
         out.push(line(
             m,
+            lang,
             lang.pick("Zugang", "Access"),
             &m.fg(
                 pal::AMBER,
@@ -161,11 +235,10 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
                     "revoked" => m.fg_bold(pal::RED, word),
                     _ => m.fg(pal::AMBER, word),
                 };
-                let extra = match (detail.is_empty(), tunnel_detail(detail, lang)) {
-                    (true, _) => when,
-                    (false, Some(said)) => format!("{when} · {said}"),
-                    (false, None) if de => format!("{when} · Grund: {detail}"),
-                    (false, None) => format!("{when} · {detail}"),
+                let extra = if detail.is_empty() {
+                    when
+                } else {
+                    format!("{when} · {}", tunnel_reason(detail, lang))
                 };
                 format!("{colored}  {}", m.fg(pal::GREY, &extra))
             }
@@ -177,16 +250,19 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
                 ),
             ),
         };
-        out.push(line(m, lang.pick("Leitung", "Line"), &text));
+        out.push(line(m, lang, lang.pick("Leitung zu Wave", "Line"), &text));
     }
+    // "trusted" means: the server accepts what this admin device signs, so the device may let agents in
     let trusted = match (i.trusted_devices, lang) {
-        (1, Lang::De) => "1 Admin-Gerät vertraut".to_owned(),
-        (n, Lang::De) => format!("{n} Admin-Geräte vertraut"),
+        (0, Lang::De) => "kein Admin-Gerät eingetragen".to_owned(),
+        (1, Lang::De) => "1 Admin-Gerät darf Zugänge freigeben".to_owned(),
+        (n, Lang::De) => format!("{n} Admin-Geräte dürfen Zugänge freigeben"),
         (n, Lang::En) => format!("{n} admin device(s) trusted"),
     };
     out.push(line(
         m,
-        lang.pick("Agent-SSH", "Agent SSH"),
+        lang,
+        lang.pick("Zugang für Agenten (SSH)", "Agent SSH"),
         &format!(
             "{} · 127.0.0.1:{} · {trusted}",
             unit_word(&i.agent_ssh, lang),
@@ -220,24 +296,35 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
                 pal::GREY,
                 &age_of(i.now, h["ts"].as_u64().unwrap_or(0), lang),
             );
-            out.push(line(m, health, &format!("{}  {when}", parts.join(" · "))));
+            out.push(line(
+                m,
+                lang,
+                health,
+                &format!("{}  {when}", parts.join(" · ")),
+            ));
             if let Some(checks) = v["checks"].as_array() {
                 for c in checks
                     .iter()
                     .filter(|c| matches!(c["level"].as_str(), Some("warn" | "fail")))
                 {
-                    // the id and the sentence are what the daemon reported, word for word
-                    let text = format!(
-                        "{}: {}",
+                    // the id and the sentence are what the daemon reported; German says them by the table in `doctor`
+                    let text = check_line(
                         c["id"].as_str().unwrap_or("?"),
-                        c["detail"].as_str().unwrap_or("")
+                        c["detail"].as_str().unwrap_or(""),
+                        lang,
                     );
-                    out.push(format!("{DETAIL}{:11}{}", "", m.fg(pal::AMBER, &text)));
+                    out.push(format!(
+                        "{DETAIL}{:w$}{}",
+                        "",
+                        m.fg(pal::AMBER, &text),
+                        w = label_width(lang)
+                    ));
                 }
             }
         }
         None => out.push(line(
             m,
+            lang,
             health,
             &m.fg(
                 pal::GREY,
@@ -731,14 +818,22 @@ mod tests {
     #[test]
     fn the_connected_screen_in_both_languages() {
         let de = screen(&inputs(), Lang::De);
-        assert!(de.contains("Server     web-01 · acme"), "{de}");
-        assert!(de.contains("Leitung    verbunden  vor 1 Min."), "{de}");
         assert!(
-            de.contains("aktiv · 127.0.0.1:2222 · 2 Admin-Geräte vertraut"),
+            de.contains("Server                    web-01 · acme"),
             "{de}"
         );
         assert!(
-            de.contains("Zustand    ") && de.contains("Last 0.50") && de.contains("vor 60 s"),
+            de.contains("Leitung zu Wave           verbunden  vor 1 Min."),
+            "{de}"
+        );
+        assert!(
+            de.contains("Zugang für Agenten (SSH)  aktiv · 127.0.0.1:2222 · 2 Admin-Geräte dürfen Zugänge freigeben"),
+            "{de}"
+        );
+        assert!(
+            de.contains("Zustand                  ")
+                && de.contains("Last 0.50")
+                && de.contains("vor 60 s"),
             "{de}"
         );
         let en = screen(&inputs(), Lang::En);
@@ -751,8 +846,12 @@ mod tests {
             en.contains("Health     ") && en.contains("load 0.50") && en.contains("60 s ago"),
             "{en}"
         );
-        // what the daemon reported is shown word for word in both
-        assert!(de.contains("disk: only 2 GB left") && en.contains("disk: only 2 GB left"));
+        // English shows what the daemon reported; German says a sentence it does not know after a lead-in, never in the middle of a sentence
+        assert!(en.contains("disk: only 2 GB left"));
+        assert!(
+            de.contains("Festplatte: Meldung des Dienstes: only 2 GB left"),
+            "{de}"
+        );
     }
 
     #[test]
@@ -771,7 +870,8 @@ mod tests {
             Some(json!({ "state": "reconnecting", "detail": "refused: x", "ts": 1_000_090u64 }));
         let de = screen(&retry, Lang::De);
         assert!(
-            de.contains("verbindet neu") && de.contains("Grund: refused: x"),
+            de.contains("verbindet neu")
+                && de.contains("Wave hat die Verbindung abgelehnt (Code: x)"),
             "{de}"
         );
         let en = screen(&retry, Lang::En);
@@ -789,5 +889,112 @@ mod tests {
         assert_eq!(age_of(6_000, 1_000, Lang::En), "83 min ago");
         assert_eq!(age_of(100_000, 1_000, Lang::De), "vor 27 Std.");
         assert_eq!(age_of(100_000, 1_000, Lang::En), "27 h ago");
+    }
+
+    /// Every reason the daemon can write into the state of the line (see `tunnel.rs` and `daemon.rs`) is said in German, and the ones that
+    /// carry a code say the code and nothing else of the daemon's English.
+    #[test]
+    fn every_known_reason_of_the_line_is_said_in_german() {
+        for (en, de) in [
+            (
+                "Wave cut this server off",
+                "Wave hat diesen Server abgekoppelt",
+            ),
+            (
+                "not connected: run `sudo stonewave connect`",
+                "nicht verbunden: `sudo stonewave connect` verbindet ihn",
+            ),
+            (
+                "no answer from the relay (is it reachable?)",
+                "keine Antwort von Wave (ist es erreichbar?)",
+            ),
+            (
+                "the answer was not from the relay",
+                "die Antwort kam nicht von Wave",
+            ),
+            ("the line ended", "die Leitung ist abgebrochen"),
+            ("stopped", "angehalten"),
+            ("no answer", "keine Antwort"),
+            ("HTTP 503", "Wave antwortet mit einem Fehler (HTTP 503)"),
+            (
+                "refused: bad_token",
+                "Wave hat die Verbindung abgelehnt (Code: bad_token)",
+            ),
+            (
+                "bye: restart",
+                "Wave hat die Leitung beendet (Grund: restart)",
+            ),
+        ] {
+            assert_eq!(tunnel_reason(en, Lang::De), de, "{en}");
+            assert_eq!(
+                tunnel_reason(en, Lang::En),
+                en,
+                "English is what the daemon wrote"
+            );
+            assert!(!de.to_lowercase().contains("relay"), "{de}");
+        }
+        // unknown, or a reason that is a sentence and not a code: after a lead-in, in no German sentence
+        for en in [
+            "curl: (7) Failed to connect to x",
+            "refused: it did not like you",
+            "HTTP 12x",
+            "x",
+        ] {
+            assert_eq!(
+                tunnel_reason(en, Lang::De),
+                format!("Meldung des Dienstes: {en}")
+            );
+        }
+    }
+
+    #[test]
+    fn the_checks_of_the_health_report_are_said_by_label_and_german_sentence() {
+        assert_eq!(
+            check_line("disk", "only 300 MB free on /var", Lang::De),
+            "Festplatte: nur 300 MB frei auf /var"
+        );
+        assert_eq!(
+            check_line("disk", "only 300 MB free on /var", Lang::En),
+            "disk: only 300 MB free on /var"
+        );
+        assert_eq!(
+            check_line(
+                "clock",
+                "not synchronized · certificates depend on the time",
+                Lang::De
+            ),
+            "Uhr: nicht synchron · Zertifikate hängen von der Uhrzeit ab"
+        );
+        assert_eq!(
+            check_line(
+                "outbound",
+                "account reachable (23 ms) · relay r.example:443 not reachable (timed out): the daemon needs it",
+                Lang::De
+            ),
+            "Verbindung zu Stonewave: Konto erreichbar (23 ms) · Leitung zu Wave r.example:443 nicht erreichbar (keine Antwort in der Zeit): der Stonewave-Dienst braucht es"
+        );
+        // an unknown sentence and an unknown id are not guessed at
+        assert_eq!(
+            check_line("disk", "only 2 GB left", Lang::De),
+            "Festplatte: Meldung des Dienstes: only 2 GB left"
+        );
+        assert_eq!(
+            check_line("future", "something", Lang::De),
+            "future: Meldung des Dienstes: something"
+        );
+    }
+
+    #[test]
+    fn the_labels_are_plain_german_not_jargon() {
+        let de = screen(&inputs(), Lang::De);
+        for jargon in ["Relay", "Agent-SSH", "vertraut", "Leitung   "] {
+            assert!(!de.contains(jargon), "{jargon}: {de}");
+        }
+        assert!(de.contains("Leitung zu Wave") && de.contains("Zugang für Agenten (SSH)"));
+        let mut none = inputs();
+        none.trusted_devices = 0;
+        assert!(screen(&none, Lang::De).contains("kein Admin-Gerät eingetragen"));
+        none.trusted_devices = 1;
+        assert!(screen(&none, Lang::De).contains("1 Admin-Gerät darf Zugänge freigeben"));
     }
 }
