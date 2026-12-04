@@ -8,7 +8,7 @@ Every page ends with one quiet line that names the keys that work there. On the 
 it **Esc, q or the left arrow** goes back one page. The selected row is bold in the accent colour. The big banner is only on the start page;
 every other page has one line on top ("stonewave · Agenten"). On the start page the Server row says what this computer is
 ("dieser Rechner · Windows-PC", "· Mac"); on Linux it says whether the server is set up. The Agenten page, while nothing is connected, lists
-the coding agents found on this computer (the same list as `stonewave agents --plain`, read once when the menu starts). The text on the screens is German; this page and the code are English.
+the coding agents found on this computer (the same detection as `stonewave agents --plain`, read once when the menu starts; the page lists the three agents it can connect, so Gemini CLI, which `--plain` also names, is not on it). The text on the screens is German; this page and the code are English.
 
 ```
 stonewave                       # the full-screen menu on the start page (a terminal is needed)
