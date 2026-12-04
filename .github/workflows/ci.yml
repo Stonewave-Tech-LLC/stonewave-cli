@@ -264,7 +264,13 @@ jobs:
       - name: setup --yes alone sets up the base and leaves own logs off
         run: |
           set -eu
-          sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || echo "setup exit status: $?"
+          # on the shared runner `useradd` sometimes needs more than a minute; setup says "running setup again is safe", so once more
+          rc=0; sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "setup exit status: $rc, trying once more (what is slow on this runner?)"
+            ps -eo pid,etime,stat,cmd --sort=etime | tail -n 25
+            sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub"
+          fi
           test ! -e /var/log/stonewave/stonewaved.log
           test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
           echo "--yes alone: still off"
