@@ -891,6 +891,16 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     let mut st = connected(&rig, false);
     st.key_expires_at = super::timefmt::format_iso(super::timefmt::now_secs() + 10 * 86_400 + 60);
     st.save(&rig.dirs.state_file("agent-demo")).unwrap();
+    // only the owner may read the key, whatever the umask of the machine is
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            rig.dirs.key_file("agent-demo"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     let exec = Fake::new(&[]);
     let mut de = TestUi::new(&[]);
     rig.run_in(Lang::De, &exec, |ctx| {
