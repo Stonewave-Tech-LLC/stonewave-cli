@@ -264,17 +264,26 @@ jobs:
       - name: setup --yes alone sets up the base and leaves own logs off
         run: |
           set -eu
-          sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || echo "setup exit status: $?"
+          # on the shared runner `useradd` sometimes needs more than a minute; setup says "running setup again is safe", so once more
+          rc=0; sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "setup exit status: $rc, trying once more (what is slow on this runner?)"
+            ps -eo pid,etime,stat,cmd --sort=etime | tail -n 25
+            sudo stonewave setup --yes --trust-file "$RUNNER_TEMP/ca.pub"
+          fi
           test ! -e /var/log/stonewave/stonewaved.log
           test ! -e /etc/systemd/system/stonewaved.service.d/stonewave-logs.conf
           echo "--yes alone: still off"
       - name: setup, answering the own-logs question with Enter, changes nothing for the agent
+        timeout-minutes: 5
         run: |
           set -eu
           export TERM=xterm-256color
           # the base is in place, so only the own-logs question is asked; Enter (the default) is no
-          sudo -E expect -c 'set timeout 300; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Let the agent read these logs?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
-          sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' enter.txt | grep -a "Own logs" || true
+          sudo -E expect -c 'set timeout 120; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Let the agent read these logs?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
+          sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' enter.txt > enter-clean.txt
+          grep -a "Own logs" enter-clean.txt || true
+          if ! grep -a -q "Let the agent read these logs?  no" enter-clean.txt; then echo "the question was not answered with no"; cat enter-clean.txt; exit 1; fi
           sudo ls -la /var/log/stonewave
           test ! -e /var/log/stonewave/stonewaved.log
           test ! -e /var/log/stonewave/stonewave-sshd.log
@@ -360,9 +369,20 @@ jobs:
           stonewave server logs stonewaved --since 1h | tee person2.txt || true
           grep -a -q "kann nur root lesen" person2.txt
       - name: revoke takes the read right back
+        timeout-minutes: 5
         run: |
           set -eu
-          rc=0; sudo stonewave revoke --yes || rc=$?; echo "revoke exit status: $rc (known: the agent-sessions step can report processes still running; not part of this change)"
+          # a real agent login and a process of the agent user, so revoke has something to end
+          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-revoke -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
+          timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
+          sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
+          sleep 1
+          if ! pgrep -u stonewave-agent >/dev/null; then echo "the test setup has no agent process to end"; exit 1; fi
+          rc=0; sudo stonewave revoke --yes > revoke-0.txt 2>&1 || rc=$?
+          cat revoke-0.txt
+          if [ "$rc" -ne 0 ]; then echo "revoke exited with status $rc"; exit 1; fi
+          .github/ci/agent-gone.sh
           sudo stat -c '%A %U:%G %n' /var/log/stonewave/*.log
           test "$(sudo stat -c '%a %U:%G' /var/log/stonewave/stonewaved.log)" = "600 root:root"
           test "$(sudo stat -c '%a %U:%G' /var/log/stonewave/stonewave-sshd.log)" = "600 root:root"
@@ -372,3 +392,31 @@ jobs:
           test ! -e /etc/logrotate.d/stonewave-logs
           if sudo -u nobody cat /var/log/stonewave/stonewaved.log >/dev/null 2>&1; then echo "readable after revoke"; exit 1; fi
           echo "after revoke: files stay, root only, drop-ins and rotation gone"
+      - name: revoke ends every agent session, three rounds in a row (a race shows up here)
+        timeout-minutes: 10
+        run: |
+          set -u
+          for i in 1 2 3; do
+            echo "======== round $i"
+            sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" >/dev/null
+            ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-round-$i -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
+            timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
+            sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
+            sleep 1
+            if ! pgrep -u stonewave-agent >/dev/null; then echo "round $i: the test setup has no agent process to end"; exit 1; fi
+            # round 1: a unit in the agent's own systemd user manager; round 2: lingering on; round 3: both
+            if [ $i -ne 2 ]; then sudo systemd-run --quiet --machine=stonewave-agent@.host --user --collect sleep 600 || echo "systemd-run exit status: $?"; fi
+            if [ $i -ne 1 ]; then sudo loginctl enable-linger stonewave-agent; fi
+            sleep 1
+            echo "before revoke: user manager $(systemctl is-active user@$(id -u stonewave-agent).service || true), linger files: $(ls /var/lib/systemd/linger | tr '\n' ' ')"
+            ps -o pid,ppid,stat,cmd -u stonewave-agent || true
+            loginctl list-sessions --no-legend || true
+            rc=0; sudo stonewave revoke --yes > revoke-$i.txt 2>&1 || rc=$?
+            cat revoke-$i.txt
+            if [ "$rc" -ne 0 ]; then echo "round $i: revoke exited with status $rc"; exit 1; fi
+            .github/ci/agent-gone.sh
+            last=$(sudo grep '"event":"revoke: ' /var/log/stonewave/audit.jsonl | tail -n 1)
+            echo "last revoke line in the audit log: $last"
+            if ! echo "$last" | grep -q "agent sessions ended, nothing left"; then echo "round $i: the audit log does not end with the nothing-left line"; exit 1; fi
+          done
