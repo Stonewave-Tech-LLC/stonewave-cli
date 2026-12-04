@@ -216,6 +216,26 @@ pub(crate) fn ask(term: &mut Term, question: &str) -> Result<bool> {
     Ok(yes)
 }
 
+/// A question whose answer is *no* unless the person says yes: Enter, n and Esc are no. Nothing is asked of a script (no terminal: no).
+pub(crate) fn ask_default_no(term: &mut Term, question: &str) -> Result<bool> {
+    let m = term.mode();
+    let prompt_mark = term.mark();
+    term.line(&format!(
+        "{DETAIL}{}  {} {}  {}  {} {}",
+        m.bold(question),
+        m.fg_bold(pal::AMBER, "y"),
+        m.fg(pal::GREY, "yes"),
+        m.fg(pal::DIM, "·"),
+        m.fg_bold(pal::GREY, "n or Enter"),
+        m.fg(pal::GREY, "no")
+    ));
+    term.show_cursor();
+    let yes = term.ask_yes_no_with(Some(false))?;
+    term.hide_cursor();
+    echo_answer(term, prompt_mark, question, yes)?;
+    Ok(yes)
+}
+
 /// Says why a prompt was answered no when there was nobody to ask.
 fn no_terminal_note(term: &mut Term) {
     if term.caps.input == Input::None {

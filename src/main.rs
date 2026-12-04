@@ -74,6 +74,8 @@ struct Args {
     dry_run: bool,
     /// `--yes`: setup and revoke go ahead without asking.
     yes: bool,
+    /// `--own-logs`: setup: say yes to the optional own-logs step without asking.
+    own_logs: bool,
     /// `--trust-file <file>`: setup: admin device keys to trust.
     trust_files: Vec<String>,
     /// `--device <name>`: revoke: only this admin device.
@@ -127,6 +129,7 @@ Options:
   --dry-run      setup, revoke: show what would change, change nothing
   --yes          connect, setup, revoke: do it without asking
   --trust-file <file>  connect, setup: public keys of admin devices to trust (one per line)
+  --own-logs     setup: let the agent read the logs of our own service (the daemon and the agent sshd write to /var/log/stonewave/); without it setup asks, and the answer is no
   --device <name>      revoke: only remove this admin device
   --no-anim      Final states only (also NO_COLOR, STONEWAVE_NO_ANIM=1, TERM=dumb, pipes)
   --host <name>  Demo: host name to show
@@ -161,6 +164,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
         sign_in_only: false,
         dry_run: false,
         yes: false,
+        own_logs: false,
         trust_files: Vec::new(),
         device: None,
         unit: None,
@@ -193,6 +197,7 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--sign-in-only" => args.sign_in_only = true,
             "--dry-run" => args.dry_run = true,
             "--yes" => args.yes = true,
+            "--own-logs" => args.own_logs = true,
             "--trust-file" => args.trust_files.push(value("--trust-file")?),
             "--device" => args.device = Some(value("--device")?),
             "--since" => args.since = Some(value("--since")?),
@@ -291,6 +296,9 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if !args.trust_files.is_empty() && !matches!(args.command, Command::Setup | Command::Connect) {
         return Err("--trust-file only works with connect and setup".into());
     }
+    if args.own_logs && args.command != Command::Setup {
+        return Err("--own-logs only works with setup".into());
+    }
     if args.device.is_some() && args.command != Command::Revoke {
         return Err("--device only works with revoke".into());
     }
@@ -349,7 +357,20 @@ Try `stonewave --help`."
             return ExitCode::from(2);
         }
     };
-    let parts = logs::local(&doctor::SYSTEM, &scope, since, args.errors);
+    let own_files = [setup::DAEMON_DROPIN, setup::SSHD_DROPIN]
+        .iter()
+        .any(|f| std::path::Path::new(f).exists());
+    let parts = logs::local_with_files(
+        &doctor::SYSTEM,
+        &logs::RealFiles {
+            dir: logs::OWN_LOG_DIR,
+        },
+        own_files,
+        &scope,
+        since,
+        args.errors,
+        daemon::now_secs(),
+    );
     let name = match &scope {
         logs::Scope::System => "Journal".to_owned(),
         logs::Scope::Unit(u) => u.clone(),
@@ -629,6 +650,7 @@ Try `stonewave --help`."
             &setup_flow::SetupArgs {
                 dry_run: args.dry_run,
                 yes: args.yes,
+                own_logs: args.own_logs,
                 trust_files: args.trust_files,
             },
         ),

@@ -365,6 +365,7 @@ It needs the installed binary at `/usr/local/bin/stonewave` (`install.sh` puts i
 | 5 Firewall | reports only. This build never changes a firewall: a wrong rule can lock the admin out | – |
 | 6 Logbook | `/var/log/stonewave/audit.jsonl` and logrotate | there? |
 | 7 Health | agent sshd and daemon run, port answers, config passes `sshd -t`, disk and clock | – |
+| optional: Own logs | only after a yes (`--own-logs`): the daemon and the agent sshd write to `/var/log/stonewave/stonewaved.log` and `stonewave-sshd.log` (instead of the journal), root-owned, readable by the agent user's group, rotated; see below | drop-ins there? |
 
 The state is in `/var/lib/stonewave/state.json`. Where a step cannot go on (no OpenSSH, binary not installed, agent
 user in a powerful group) it stops and says why; what ran is in place and running setup again is safe.
@@ -376,11 +377,19 @@ trust list, and locks `stonewave-agent` (no shell, account expired). The audit l
 `logs` (`logs` and `logs errors`, for the role `sw.logs`), and refuses everything else (and logs both, every call is one line in the audit log).
 `logs` returns the lines of **our own service only**: the units `stonewaved` and `stonewave-sshd` (through `journalctl`, same shape and limits as
 `server logs`, the last 24 hours) and the plain files in `/var/log/stonewave/`. The caller names nothing: another unit, a path, an option or a shell
-character is refused, and so is a certificate without the principal `sw.logs`. Obvious secrets (bearer tokens, JWTs, PEM blocks, `ssh-…` keys, long
-values after `key`, `secret` or `token`, values after `password`, `passwd`, `pwd`, the password in a URL) are blacked out before a line leaves the
-server. If the audit line cannot be written, no log lines are given. **With today's `setup` the agent user cannot read the journal** (it is in
-neither `systemd-journal` nor `adm`), so in practice only the files in `/var/log/stonewave/` (today `audit.jsonl`) come back, and the answer says so in one
-line (`journal_note`). The role `sw.logs` counts only if the certificate carries it and the server's own list `/etc/stonewave/ssh/principals/stonewave-agent`
+character is refused, and so is a certificate without the principal `sw.logs`. Obvious secrets (bearer tokens, JWTs, PEM blocks also line by line, `ssh-…` keys, AWS
+`AKIA`/`ASIA` keys and 40 character secrets, long values after `key`, `secret` or `token`, "the secret is …", values after `password`, `passwd`, `pwd`, the
+`response` of a Digest login, the password in a URL) are blacked out before a line leaves the
+server. If the audit line cannot be written, no log lines are given. **The agent user cannot read the journal, ever** (`setup` never adds it to
+`systemd-journal` or `adm`), so in practice only three files in `/var/log/stonewave/` come back, by these fixed names: `audit.jsonl`, and, **only if you said yes
+to the optional own-logs step of `setup`**, `stonewaved.log` and `stonewave-sshd.log`. The journal part says so in one line (`journal_note`). Everything is
+blacked out first and cut afterwards (at most the last 128 KiB of a file, then the newest 200 lines).
+
+The own-logs step is a question with *no* as the answer (`sudo stonewave setup --dry-run` shows it; `--yes` alone does not ask and does not say yes, `--own-logs` does). With
+yes, the daemon (`StandardOutput=append:`) and the agent sshd (`-E`) write to those two files **instead of the journal**, and `stonewave server logs` then shows those files (with `sudo`; without it one sentence says only root can read them) (systemd drop-ins named
+`stonewave-logs.conf`); the files belong to root and are readable by root and the agent user's group only; `/etc/logrotate.d/stonewave-logs` rotates them daily
+(`maxsize 5M`, `rotate 7`, `copytruncate`, copies in `/var/log/stonewave/old`, root only). `sudo stonewave revoke` removes the drop-ins and the rotation and makes the
+files root-only (they stay). The role `sw.logs` counts only if the certificate carries it and the server's own list `/etc/stonewave/ssh/principals/stonewave-agent`
 still has it. `stonewave daemon` keeps the line to Wave (see
 [docs/relay-protocol.md](docs/relay-protocol.md)) and `/var/lib/stonewave/health.json` fresh. Without a server key it only
 keeps the local health report.

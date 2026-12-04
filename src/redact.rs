@@ -17,6 +17,8 @@ pub const MARK_BLOCK: &str = "[geschwärzt: Schlüsselblock]";
 #[derive(Debug, Default)]
 pub struct Redactor {
     in_block: bool,
+    /// The previous line was the body of a key block (a bare run of base64 as long as a PEM line): the next short run is its last line.
+    after_body: bool,
 }
 
 impl Redactor {
@@ -48,11 +50,56 @@ impl Redactor {
             // the end of a block whose start was not read (it fell outside what was read)
             return (MARK_BLOCK.to_owned(), true);
         }
+        // Body lines of a key block whose BEGIN and END lines were not read (they fell outside the window, or another process wrote
+        // between them): a line that ends in a bare run of base64 as long as a PEM line, and the short last line after it.
+        let was_body = std::mem::take(&mut self.after_body);
+        if let Some(cut) = body_token(line, was_body) {
+            self.after_body = line.len() - cut >= PEM_BODY_MIN;
+            return (format!("{}{MARK}", &line[..cut]), true);
+        }
         let step = url_password(line);
         let step = cookie(&step.0, step.1);
         let (out, words) = words(&step.0);
         (out, step.1 || words)
     }
+}
+
+/// The shortest run that counts as a line of a key block (PEM lines are 64 characters, OpenSSH ones 70).
+const PEM_BODY_MIN: usize = 60;
+
+/// Strict base64: letters, digits, `+`, `/`, and `=` at the end.
+fn strict_base64(w: &str) -> bool {
+    let body = w.trim_end_matches('=');
+    w.len() - body.len() <= 2
+        && !body.is_empty()
+        && body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/'))
+}
+
+fn mixed_case_digit(w: &str) -> bool {
+    w.chars().any(|c| c.is_ascii_uppercase())
+        && w.chars().any(|c| c.is_ascii_lowercase())
+        && w.chars().any(|c| c.is_ascii_digit())
+}
+
+/// Where the last word of the line starts, when that word is a body line of a key block: a bare run of base64 of at least
+/// [`PEM_BODY_MIN`] characters (with upper case, lower case and digits, so a hash or a word does not count), or, right after such a
+/// line, a shorter run of at least 4 characters (the last line of the block).
+fn body_token(line: &str, after_body: bool) -> Option<usize> {
+    let trimmed = line.trim_end();
+    let start = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let w = &trimmed[start..];
+    if w.starts_with('/') || w.starts_with('.') {
+        return None;
+    }
+    let long = w.len() >= PEM_BODY_MIN && strict_base64(w) && mixed_case_digit(w);
+    let upper = w.chars().filter(char::is_ascii_uppercase).count();
+    let last = after_body
+        && strict_base64(w)
+        && ((w.len() >= 8 && upper >= 2 && w.chars().any(|c| c.is_ascii_lowercase()))
+            || (w.len() >= 4 && w.ends_with('=')));
+    (long || last).then_some(start)
 }
 
 /// Convenience for a single line (no block state).
@@ -165,7 +212,7 @@ fn known_prefix(w: &str) -> bool {
             .any(|p| after(p) >= 15)
         || after("sk-") >= 24
         || (w.len() == 20
-            && w.starts_with("AKIA")
+            && (w.starts_with("AKIA") || w.starts_with("ASIA"))
             && w.chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
         || (w.len() == 39 && w.starts_with("AIza") && blob(w))
@@ -206,6 +253,50 @@ fn gap(between: &str) -> Option<bool> {
     Some(between.contains('=') || between.contains(':'))
 }
 
+/// The word after "the secret is": a password counts unless it is plainly a remark ("password is required"); anything else counts only
+/// when it is not an ordinary word (it has a digit or a sign in it), so "the key is missing" stays.
+fn sentence_value(subject: &str, value: &str) -> bool {
+    if value.len() < 4 || !blob_or_sign(value) {
+        return false;
+    }
+    let l = value.to_ascii_lowercase();
+    let remark = [
+        "required",
+        "empty",
+        "wrong",
+        "invalid",
+        "incorrect",
+        "missing",
+        "expired",
+        "correct",
+        "too",
+        "not",
+        "set",
+        "valid",
+        "changed",
+        "unset",
+        "unknown",
+        "none",
+        "null",
+        "ok",
+        "true",
+        "false",
+        "stored",
+        "hashed",
+    ];
+    if remark.contains(&l.as_str()) {
+        return false;
+    }
+    if password_word(subject) {
+        return true;
+    }
+    value.len() >= 6 && value.chars().any(|c| !c.is_ascii_alphabetic())
+}
+
+fn blob_or_sign(w: &str) -> bool {
+    w.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
 /// Wrappers that Rust's `Debug` puts around a value: `password: Some("x")`.
 fn wrapper(w: &str) -> bool {
     matches!(w, "Some" | "Secret" | "SecretString" | "Ok" | "Box")
@@ -237,6 +328,11 @@ fn words(line: &str) -> (String, bool) {
             hit[i] = true;
             continue;
         }
+        // an AWS secret access key on its own: 40 characters of base64 with all three kinds of character (a git hash has no capitals)
+        if w.len() == 40 && !w.starts_with('/') && strict_base64(&w) && mixed_case_digit(&w) {
+            hit[i] = true;
+            continue;
+        }
         // a long run of base64 on its own (the body of a key whose first line is out of the window)
         if w.len() >= 80 && blob(&w) && has_digit_and_letter(&w) {
             hit[i] = true;
@@ -245,6 +341,25 @@ fn words(line: &str) -> (String, bool) {
         let Some(mut j) = next_word(i + 1, &parts) else {
             continue;
         };
+        // "the secret is X", "password was X": a sentence, not a `key=value`
+        if (password_word(&w) || secret_word(&w))
+            && matches!(parts[j].1.to_ascii_lowercase().as_str(), "is" | "was")
+            && let Some(j2) = next_word(j + 1, &parts)
+            && parts[i + 1..j]
+                .iter()
+                .all(|p| p.1.chars().all(char::is_whitespace))
+            && sentence_value(&w, &parts[j2].1)
+        {
+            let inner: String = parts[j + 1..j2].iter().map(|p| p.1.as_str()).collect();
+            if inner.len() <= 3
+                && inner
+                    .chars()
+                    .all(|c| c.is_whitespace() || c == '"' || c == '\'' || c == ':')
+            {
+                hit[j2] = true;
+                continue;
+            }
+        }
         let between: String = parts[i + 1..j].iter().map(|p| p.1.as_str()).collect();
         let Some(explicit) = gap(&between) else {
             continue;
@@ -271,8 +386,10 @@ fn words(line: &str) -> (String, bool) {
         let next = parts[j].1.clone();
         let secret = if lower == "bearer" {
             blob(&next)
-        } else if (matches!(lower.as_str(), "basic" | "digest")
-            && prev_lower.contains("authorization"))
+        } else if matches!(lower.as_str(), "response" | "cnonce") && explicit {
+            // the answer of a Digest login is made from the password: it is a secret too
+            next.len() >= 16 && blob(&next)
+        } else if (lower == "basic" && prev_lower.contains("authorization"))
             || (lower.contains("authorization")
                 && explicit
                 && !matches!(
@@ -523,6 +640,71 @@ mod tests {
         assert_eq!(
             Redactor::new().line("x: -----END PRIVATE KEY-----").0,
             MARK_BLOCK
+        );
+    }
+
+    #[test]
+    fn the_gaps_of_the_last_review_are_closed() {
+        // 1. PEM body lines inside a block whose BEGIN and END were not read
+        let l1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7madeUpMadeUp12";
+        let l2 = "q7Zr0madeUpMadeUpMadeUpMadeUpMadeUpMadeUpMadeUpMadeUpMadeUpMad1AB";
+        let l3 = "Zm9vbWFkZXVwcw==";
+        assert!(l1.len() >= PEM_BODY_MIN && l2.len() >= PEM_BODY_MIN);
+        let mut r = Redactor::new();
+        let out: Vec<String> = [
+            "Dec 3 x app[1]: before",
+            &format!("Dec 3 x app[1]: {l1}"),
+            &format!("Dec 3 x app[1]: {l2}"),
+            &format!("Dec 3 x app[1]: {l3}"),
+            "Dec 3 x app[1]: after",
+        ]
+        .iter()
+        .map(|l| r.line(l).0)
+        .collect();
+        let joined = out.join("\n");
+        for s in [&l1[..20], &l2[..20], l3] {
+            assert!(!joined.contains(s), "{s} survived in {joined}");
+        }
+        assert_eq!(out[0], "Dec 3 x app[1]: before");
+        assert_eq!(out[4], "Dec 3 x app[1]: after");
+        // 2. AWS keys: both prefixes, and the 40 character secret on its own and after a word
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYMADEUPKEY1";
+        assert_eq!(secret.len(), 40);
+        for (input, gone) in [
+            ("aws ASIAMADEUPMADEUP1234 used", "ASIAMADEUPMADEUP1234"),
+            ("aws AKIAMADEUPMADEUP1234 used", "AKIAMADEUPMADEUP1234"),
+            (&format!("creds {secret} loaded"), secret),
+            (&format!("aws_secret_access_key={secret}"), secret),
+        ] {
+            assert_gone(input, gone);
+        }
+        // a git hash and a path stay
+        for ok in [
+            "commit 0123456789abcdef0123456789abcdef01234567 merged",
+            "open /usr/local/share/stonewave/some/long/path/name/file.txt",
+        ] {
+            assert_eq!(line(ok), ok);
+        }
+        // 3. "the secret is X"
+        assert_gone(
+            "the client secret is zX9-madeup-Qq7 for now",
+            "zX9-madeup-Qq7",
+        );
+        assert_gone("the password is hunter2x, sorry", "hunter2x");
+        for ok in [
+            "the password is required",
+            "the key is missing",
+            "the token is expired",
+            "the secret is not set",
+        ] {
+            assert_eq!(line(ok), ok);
+        }
+        // 4. Digest response
+        let digest = r#"Authorization: Digest username="a", realm="r", nonce="n0nce", response="6629fae49393a05397450978507c4ef1", cnonce="abcdef0123456789""#;
+        let out = line(digest);
+        assert!(
+            !out.contains("6629fae49393a053") && !out.contains("abcdef0123456789"),
+            "{out}"
         );
     }
 }
