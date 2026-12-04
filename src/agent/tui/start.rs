@@ -33,6 +33,23 @@ pub const AREAS: [Area; 6] = [
 /// What a root session sees: only the server area.
 pub const ROOT_AREAS: [Area; 1] = [Area::Server];
 
+/// The sentence for a computer that is not a Linux server (the one `doctor`, `status` and `server …` print there), or `None` on Linux.
+/// It comes from `platform`, so the menu and the commands never say it differently.
+pub fn not_a_server(os: Os) -> Option<&'static str> {
+    match os {
+        Os::Linux => None,
+        Os::Windows => crate::platform::Os::Windows.message(),
+        Os::Mac => crate::platform::Os::Mac.message(),
+    }
+}
+
+/// When a command says "not here" without a sentence of its own.
+pub fn not_a_server_fallback() -> &'static str {
+    crate::platform::Os::Other(String::new())
+        .message()
+        .unwrap_or_default()
+}
+
 /// What the setup state of this machine says without asking for root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerState {

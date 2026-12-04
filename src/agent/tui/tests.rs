@@ -3680,3 +3680,132 @@ fn the_big_banner_is_only_on_the_start_page() {
     let r = Rig::with(snap());
     assert!(!page(&r).contains("Dein Stonewave-Werkzeug"));
 }
+
+// ------------------------------------------------------------------ the server area is calm off Linux (M-cli-007 D)
+
+/// The sentence `doctor`, `status` and `server …` print on a Windows PC or a Mac: the menu takes it from the same place.
+fn not_here_sentence(os: crate::platform::Os) -> &'static str {
+    os.message().expect("not Linux")
+}
+
+#[test]
+fn the_server_area_on_windows_and_mac_is_one_calm_page_that_starts_nothing() {
+    use super::start::ServerState::{NotSetUp, SetUp};
+    for (os, platform_os) in [
+        (Os::Windows, crate::platform::Os::Windows),
+        (Os::Mac, crate::platform::Os::Mac),
+    ] {
+        // also a machine that has a set-up state keeps the calm page: the platform decides, not the folder
+        for state in [NotSetUp, SetUp] {
+            let mut r = Rig::start(snap_on(os, state));
+            open_area(&mut r, 1);
+            let screen = page(&r);
+            let sentence = not_here_sentence(platform_os.clone());
+            // the sentence may be wrapped over several lines: compare without the wrapping
+            let flat = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            let want = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains(&want), "{os:?}: {screen}");
+            for not in ["Prüfen", "Gesundheit", "Zugang sperren", "{", "Ergebnis"] {
+                assert!(!screen.contains(not), "{not} in {screen}");
+            }
+            assert_eq!(last_line(&r), "Esc oder q zurück");
+            // Enter and other keys start nothing: the page stays
+            r.keys(&[E, Key::Down, Key::Char('j')]);
+            assert!(matches!(r.app.top(), Screen::Info(_)), "{os:?}");
+            assert!(r.calls().is_empty(), "no command: {:?}", r.calls());
+            assert!(r.app.notice.is_none());
+            // back in one step
+            r.press(Key::Esc);
+            assert!(is_start(&r));
+            assert!(r.calls().is_empty(), "{:?}", r.calls());
+        }
+    }
+}
+
+#[test]
+fn the_server_area_on_linux_is_still_the_list() {
+    let mut r = Rig::start(snap_on(Os::Linux, super::start::ServerState::NotSetUp));
+    open_area(&mut r, 1);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    let screen = page(&r);
+    assert!(
+        screen.contains("Prüfen") && screen.contains("Gesundheit"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("Server-Befehle sind für Linux-Server"),
+        "{screen}"
+    );
+}
+
+fn not_here_json_lines(os: &str, message: &str) -> Vec<String> {
+    vec![format!(
+        r#"{{"applicable":false,"reason":"not_linux","os":"{os}","message":"{message}"}}"#
+    )]
+}
+
+#[test]
+fn a_command_that_says_not_here_is_shown_calmly_by_every_server_entry() {
+    let message = "Das ist ein Windows-PC. Server-Befehle sind für Linux-Server.";
+    // each entry on a rig that still reaches the commands (Linux, root where the entry needs it)
+    let cases: [(usize, &str); 7] = [
+        (0, "doctor --json"),
+        (1, "doctor --health --json"),
+        (2, "server updates --json"),
+        (3, "server logs --errors --since 1h --json"),
+        (4, "status --json"),
+        (5, "setup --dry-run"),
+        (6, "revoke --dry-run"),
+    ];
+    for (entry, command) in cases {
+        for (code, lines) in [
+            (4, not_here_json_lines("windows", message)),
+            // JSON alone is enough, whatever the code
+            (0, not_here_json_lines("windows", message)),
+            // the text output of the command, exit 4
+            (4, vec![message.to_owned()]),
+        ] {
+            let mut r = Rig::start(root_snap());
+            r.world.capture_map = vec![(command.into(), code, lines)];
+            open_area(&mut r, 0);
+            for _ in 0..entry {
+                r.press(Key::Down);
+            }
+            r.press(E);
+            assert_eq!(
+                r.calls(),
+                [format!("capture {command}")],
+                "entry {entry}: {}",
+                r.screen()
+            );
+            let screen = r.screen();
+            assert!(screen.contains(message), "entry {entry}: {screen}");
+            assert!(!screen.contains("applicable"), "{screen}");
+            assert!(!screen.contains('{'), "{screen}");
+            assert!(!screen.contains("Ergebnis"), "{screen}");
+            assert!(!screen.contains("nicht geprüft"), "{screen}");
+            assert!(!screen.contains("Problem"), "{screen}");
+            assert!(
+                !matches!(r.app.notice, Some((Level::Bad, _))),
+                "no red line: {:?}",
+                r.app.notice
+            );
+            assert!(matches!(r.app.top(), Screen::Output { .. }));
+            // no question after a preview: nothing to confirm
+            assert!(!matches!(r.app.top(), Screen::Confirm(_)));
+            assert_eq!(r.calls().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_failing_preview_that_is_not_not_here_still_says_so() {
+    let mut r = Rig::start(root_snap());
+    r.world.capture_map = vec![("setup --dry-run".into(), 1, vec!["kaputt".into()])];
+    open_area(&mut r, 0);
+    for _ in 0..5 {
+        r.press(Key::Down);
+    }
+    r.press(E);
+    assert!(matches!(r.app.notice, Some((Level::Bad, _))));
+}
