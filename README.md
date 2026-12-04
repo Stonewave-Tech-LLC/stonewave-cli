@@ -1,8 +1,12 @@
 # stonewave
 
-The Stonewave server CLI. It connects a company's Linux servers to [Wave](https://stonewavetech.com) (module
-"Systems"), so the company's dev agent gets **safe, scoped hands** on them: short-lived SSH certificates, only the
-rights an admin gave, every action logged with the person it was done for.
+The Stonewave command line tool: one calm tool for all of Stonewave (Wave, Elara, Time and your servers), on Windows, Mac and Linux.
+`stonewave` on a terminal opens a menu with the areas (coding agents, server, company, fleet, sign-in, the tool itself) and always
+shows which key does what. Wave is one of those areas.
+
+For servers it connects a company's Linux servers to [Wave](https://stonewavetech.com) (module "Systems"), so the company's dev
+agent gets **safe, scoped hands** on them: short-lived SSH certificates, only the rights an admin gave, every action logged with
+the person it was done for.
 
 > **Early build.** `stonewave doctor` is read only. `stonewave connect` signs in with a device code, registers the
 > server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). `setup`, `revoke` and the daemon

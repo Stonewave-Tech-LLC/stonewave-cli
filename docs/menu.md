@@ -1,7 +1,14 @@
 # The menu
 
-`stonewave` on a terminal opens a full-screen menu: one start page with six areas. It is the one place to connect a coding agent to Wave and to set up
-its station, to check and set up a server, and to see the company and its fleet. The text on the screens is German; this page and the code are English.
+`stonewave` on a terminal opens a full-screen menu: one start page with six areas. It is the one tool for all of Stonewave (Wave, Elara, Time and your
+servers): the place to connect a coding agent and set up its station, to check and set up a server, and to see the company and its fleet.
+The tagline under the banner says so: "Dein Stonewave-Werkzeug".
+
+Every page ends with one quiet line that names the keys that work there. On the start page **q** (or Esc) leaves the menu; on every page below
+it **Esc, q or the left arrow** goes back one page. The selected row is bold in the accent colour. The big banner is only on the start page;
+every other page has one line on top ("stonewave · Agenten"). On the start page the Server row says what this computer is
+("dieser Rechner · Windows-PC", "· Mac"); on Linux it says whether the server is set up. The Agenten page, while nothing is connected, lists
+the coding agents found on this computer (the same detection as `stonewave agents --plain`, read once when the menu starts; the page lists the three agents it can connect, so Gemini CLI, which `--plain` also names, is not on it). The text on the screens is German; this page and the code are English.
 
 ```
 stonewave                       # the full-screen menu on the start page (a terminal is needed)
@@ -44,7 +51,7 @@ says "nicht angemeldet".
 | Area | Summary (example) | What the page does |
 |---|---|---|
 | **Agenten** | `2 verbunden · Station läuft` | the agents page below |
-| **Server** | `dieser Rechner · nicht eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
+| **Server** | `dieser Rechner · Windows-PC` or `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
 | **Firma** | `<Firma>` when signed in, else `nicht angemeldet` | signed in: runs `stonewave company show` and shows name, members, modules and units; not signed in: one sentence and Enter signs in |
 | **Flotte** | `6 Agenten · 2 aktiv · 1 Freigabe offen` (signed in; `stonewave fleet` until it was read, `noch nicht verfügbar` when the Wave server lacks the routes) or `nicht angemeldet` | signed in: the agents (name, kind, how they are as Wave says it, what they work on, last session) and the open approvals below them; the page is read again every few seconds. Up and Down choose an approval, **Enter shows its link** (and opens it in the browser when it is Wave's own); approvals are decided in Wave, never here. Not signed in: one sentence and Enter signs in. A server without the routes: one sentence, nothing to press. Nothing on this page changes anything (only `GET`) |
 | **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |

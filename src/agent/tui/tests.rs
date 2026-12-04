@@ -1798,7 +1798,7 @@ fn a_terminal_that_is_too_small_gets_a_sentence_instead_of_a_broken_screen() {
 
 #[test]
 fn the_banner_plays_once_at_the_start_and_any_key_ends_it() {
-    let mut r = Rig::new();
+    let mut r = Rig::start(snap());
     let mut world = Fake::default();
     r.term.keys = [Key::Down, Key::Char('q')].into_iter().collect();
     super::run_loop(
@@ -1809,7 +1809,7 @@ fn the_banner_plays_once_at_the_start_and_any_key_ends_it() {
         true,
     );
     let first = r.term.frames.first().unwrap().join("\n");
-    assert!(first.contains("Dein Werkzeug für Wave"), "{first}");
+    assert!(first.contains("Dein Stonewave-Werkzeug"), "{first}");
     assert!(r.app.crest.is_none(), "the key ended the wave");
 }
 
@@ -2105,7 +2105,7 @@ fn the_start_page_lists_the_six_areas_with_a_summary_each() {
         "nicht angemeldet",
         "Version",
         "Beenden",
-        "Dein Werkzeug für Wave",
+        "Dein Stonewave-Werkzeug",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
@@ -3494,4 +3494,189 @@ fn a_command_that_is_stopped_ends_through_its_own_handle() {
     assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
     assert_eq!(code, 1);
     assert!(lines.is_empty());
+}
+
+// ------------------------------------------------------------------ the menu for laypeople (M-cli-007 A)
+
+/// The test buffer of a page as text, without colours.
+fn page(r: &Rig) -> String {
+    r.screen()
+}
+
+fn snap_on(os: Os, server: super::start::ServerState) -> Snapshot {
+    Snapshot {
+        os,
+        server,
+        ..snap()
+    }
+}
+
+#[test]
+fn the_tagline_names_all_of_stonewave_and_not_only_wave() {
+    assert_eq!(crate::agent::words::TAGLINE, "Dein Stonewave-Werkzeug");
+    let r = Rig::start(snap());
+    let screen = page(&r);
+    assert!(screen.contains("Dein Stonewave-Werkzeug"), "{screen}");
+    assert!(!screen.contains("Werkzeug für Wave"), "{screen}");
+}
+
+#[test]
+fn the_server_row_names_the_computer_on_each_platform() {
+    use super::start::ServerState::NotSetUp;
+    let row = |os| {
+        let r = Rig::start(snap_on(os, NotSetUp));
+        let screen = page(&r);
+        screen
+            .lines()
+            .find(|l| l.contains("Server"))
+            .unwrap_or_else(|| panic!("{screen}"))
+            .trim()
+            .to_owned()
+    };
+    let windows = row(Os::Windows);
+    assert!(windows.contains("dieser Rechner · Windows-PC"), "{windows}");
+    assert!(!windows.contains("nicht eingerichtet"), "{windows}");
+    let mac = row(Os::Mac);
+    assert!(mac.contains("dieser Rechner · Mac"), "{mac}");
+    assert!(!mac.contains("nicht eingerichtet"), "{mac}");
+    let linux = row(Os::Linux);
+    assert!(
+        linux.contains("dieser Rechner · nicht eingerichtet"),
+        "{linux}"
+    );
+}
+
+#[test]
+fn a_set_up_server_keeps_its_state_whatever_the_platform() {
+    use super::start::{ServerState, summary};
+    use crate::agent::menu::Lang;
+    let s = snap_on(Os::Windows, ServerState::SetUp);
+    assert_eq!(
+        summary(super::start::Area::Server, &s, None, Lang::De),
+        "dieser Rechner · eingerichtet"
+    );
+    let s = snap_on(Os::Mac, ServerState::NotSetUp);
+    assert_eq!(
+        summary(super::start::Area::Server, &s, Some("1 Warnung"), Lang::En),
+        "this computer · Mac · 1 Warnung"
+    );
+}
+
+/// The last non-empty line of a page: the key hints.
+fn last_line(r: &Rig) -> String {
+    page(r)
+        .lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn every_page_ends_with_a_key_hint_that_is_true_there() {
+    // the start page: q and Esc leave the menu
+    let mut r = Rig::start(snap());
+    assert_eq!(last_line(&r), "↑↓ wählen · Enter öffnen · q beenden");
+    r.press(Key::Char('q'));
+    assert!(r.app.quit, "q does leave from the start page");
+
+    // every page below it: the hint says Esc or q goes back, and both do
+    for (i, name) in AREA_NAMES.iter().enumerate() {
+        for back in [Key::Esc, Key::Char('q')] {
+            let mut r = Rig::start(snap());
+            open_area(&mut r, i);
+            let hint = last_line(&r);
+            assert!(
+                hint.contains("Esc oder q zurück"),
+                "{name}: the hint on its page: {hint}"
+            );
+            assert!(!hint.contains("beenden"), "{name}: {hint}");
+            r.press(back);
+            assert!(is_start(&r), "{name}: {back:?} goes back to the start page");
+            assert!(!r.app.quit);
+        }
+    }
+}
+
+#[test]
+fn the_selected_row_is_bold_in_the_accent_colour_and_marked() {
+    let r = Rig::start(snap());
+    let coloured = view::render(&r.app, 100, 40, ColorMode::TrueColor, 0.0).join("\n");
+    let first = coloured
+        .lines()
+        .find(|l| l.contains("Agenten") && l.contains("›"))
+        .expect("the selected row");
+    // bold (\x1b[1m) and the accent colour on the label and the summary, not only on the arrow
+    assert!(first.matches("\x1b[1m").count() >= 3, "{first:?}");
+    let other = coloured
+        .lines()
+        .find(|l| l.contains("Firma"))
+        .expect("another row");
+    assert!(!other.contains("\x1b[1m"), "{other:?}");
+}
+
+#[test]
+fn the_agents_page_lists_what_was_found_under_the_nothing_connected_sentence() {
+    let mut r = Rig::start(snap());
+    r.press(E);
+    let screen = page(&r);
+    let nothing = screen.find("Noch kein Agent verbunden.").expect(&screen);
+    let claude = screen
+        .find("Claude Code  gefunden (2.1.321 (Claude Code))")
+        .expect(&screen);
+    let codex = screen.find("Codex        nicht gefunden").expect(&screen);
+    let grok = screen.find("Grok Build   nicht gefunden").expect(&screen);
+    assert!(
+        nothing < claude && claude < codex && codex < grok,
+        "{screen}"
+    );
+    assert!(screen.contains("Agent hinzufügen"), "{screen}");
+    // reading the page starts no program: the list is the snapshot's, read once
+    assert!(r.calls().is_empty(), "{:?}", r.calls());
+}
+
+#[test]
+fn the_agents_page_without_agents_found_still_says_nothing_is_connected() {
+    let mut s = snap();
+    for e in &mut s.engines {
+        e.found = false;
+        e.version = None;
+    }
+    let mut r = Rig::start(s);
+    r.press(E);
+    let screen = page(&r);
+    assert!(screen.contains("Noch kein Agent verbunden."), "{screen}");
+    assert_eq!(screen.matches("nicht gefunden").count(), 3, "{screen}");
+}
+
+#[test]
+fn the_big_banner_is_only_on_the_start_page() {
+    let big = |r: &Rig| {
+        view::render(&r.app, 100, 40, ColorMode::None, 0.0)
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .take(7)
+            .count()
+            >= 7
+            && page(r).contains("Dein Stonewave-Werkzeug")
+    };
+    let r = Rig::start(snap());
+    assert!(big(&r), "{}", page(&r));
+    for (i, name) in AREA_NAMES.iter().enumerate() {
+        let mut r = Rig::start(snap());
+        open_area(&mut r, i);
+        let screen = page(&r);
+        assert!(
+            !screen.contains("Dein Stonewave-Werkzeug"),
+            "{name}: {screen}"
+        );
+        let first = screen.lines().next().unwrap_or_default();
+        assert!(
+            first.contains("stonewave") && first.contains(&format!("· {name}")),
+            "{name}: one line header: {first}"
+        );
+    }
+    // the agents page opened first (`stonewave agents`) is a page below the start page too
+    let r = Rig::with(snap());
+    assert!(!page(&r).contains("Dein Stonewave-Werkzeug"));
 }
