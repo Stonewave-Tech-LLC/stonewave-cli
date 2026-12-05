@@ -547,7 +547,10 @@ fn the_real_curl_transport_signs_streams_and_posts() {
     )
     .unwrap();
     let server_ref = "11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222";
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = {
+        let _guard = port_lock();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let got_health = Arc::new(AtomicBool::new(false));

@@ -602,3 +602,36 @@ fn agent_shell_on_a_windows_pc_says_the_calm_sentence_in_both_languages() {
         );
     }
 }
+
+/// The banner of `banner` and of `connect --demo` says its tagline in German by default and in English with `--lang en` (before 0.6.0 these
+/// two screens always said it in English, because the language was read from a global flag nothing had set on this path). The demo
+/// talks to nobody, and the program is started through `tests/common` anyway.
+#[test]
+fn the_banner_and_the_connect_demo_say_their_tagline_in_the_language_of_the_run() {
+    let de_line = "Server einrichten für deinen Dev-Agenten";
+    let en_line = "server setup for your dev agent";
+    for args in [
+        &["banner", "--no-anim", "--seed", "1"][..],
+        &[
+            "connect",
+            "--demo",
+            "--autoplay",
+            "--no-anim",
+            "--seed",
+            "1",
+        ][..],
+    ] {
+        let de = out(&run(args));
+        assert!(
+            de.contains(de_line) && !de.contains(en_line),
+            "{args:?}: {de}"
+        );
+        let mut en_args = args.to_vec();
+        en_args.extend(["--lang", "en"]);
+        let en = out(&run(&en_args));
+        assert!(
+            en.contains(en_line) && !en.contains(de_line),
+            "{en_args:?}: {en}"
+        );
+    }
+}
