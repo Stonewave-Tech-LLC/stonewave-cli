@@ -398,17 +398,17 @@ fn end_task(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
             ),
         ),
         // Windows could not be asked about the task, and ending it failed too: that is not "it was not running"
-        Ok(_) if let TaskLook::Unknown(why) = &look.task => {
-            attention(Step::EndTask, unknown_task_text(why, lang))
-        }
-        // /End fails when the task is not running; the next steps decide whether anything is left
-        Ok(_) => ok(
-            Step::EndTask,
-            lang.pick(
-                format!("{} lief nicht", env.task),
-                format!("{} was not running", env.task),
+        Ok(_) => match &look.task {
+            TaskLook::Unknown(why) => attention(Step::EndTask, unknown_task_text(why, lang)),
+            // /End fails when the task is not running; the next steps decide whether anything is left
+            _ => ok(
+                Step::EndTask,
+                lang.pick(
+                    format!("{} lief nicht", env.task),
+                    format!("{} was not running", env.task),
+                ),
             ),
-        ),
+        },
         Err(e) => attention(
             Step::EndTask,
             lang.pick(
