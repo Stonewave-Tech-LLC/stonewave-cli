@@ -725,7 +725,7 @@ mod tests {
     }
 
     fn go(pc: &Pc, exec: &Fake, yes: bool, dry: bool, lang: Lang) -> (Outcome, String) {
-        let exe = Path::new("C:\\Program Files\\stonewave\\stonewave.exe");
+        let exe = Path::new("stonewave.exe");
         let mut term = Term::capture();
         let host = Host {
             name: "office-pc".into(),
