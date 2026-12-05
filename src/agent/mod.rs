@@ -221,7 +221,6 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                     account: account.expect("connect has an account address"),
                     wave,
                     no_browser: args.no_browser,
-                    german,
                     env: connect_flow::real_env,
                 },
             ),

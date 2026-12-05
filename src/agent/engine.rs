@@ -10,6 +10,7 @@ use super::codex;
 use super::dirs::Dirs;
 use super::exec::Exec;
 use super::key::scrub;
+use crate::lang::Lang;
 
 /// The name of the server entry in every engine.
 pub const SERVER_NAME: &str = "wave";
@@ -62,6 +63,22 @@ impl Engine {
         }
     }
 
+    /// The name in the reader's language: only `other` has a word of its own.
+    pub fn label_in(self, lang: Lang) -> &'static str {
+        match self {
+            Engine::Other => lang.pick("ein anderer Agent", "another agent"),
+            e => e.label(),
+        }
+    }
+
+    /// [`Engine::label_in`] as the object of a German sentence ("ich richte einen anderen Agenten ein").
+    pub fn label_acc(self, lang: Lang) -> &'static str {
+        match self {
+            Engine::Other => lang.pick("einen anderen Agenten", "another agent"),
+            e => e.label(),
+        }
+    }
+
     /// The program on the PATH; none for `other`.
     pub fn program(self) -> Option<&'static str> {
         match self {
@@ -82,13 +99,19 @@ pub fn detect(exec: &dyn Exec) -> Vec<Engine> {
 }
 
 /// The program of an engine, or what is missing. `other` needs none.
-pub fn locate(engine: Engine, exec: &dyn Exec) -> Result<Option<PathBuf>, String> {
+pub fn locate(engine: Engine, exec: &dyn Exec, lang: Lang) -> Result<Option<PathBuf>, String> {
     match engine.program() {
         None => Ok(None),
         Some(p) => exec.which(p).map(Some).ok_or_else(|| {
-            format!(
-                "`{p}` was not found on your PATH, so {} cannot be set up. Install it (or open a shell where it works) and run this again, or use `--engine other`.",
-                engine.label()
+            lang.pick(
+                format!(
+                    "`{p}` wurde in deinem PATH nicht gefunden, darum lässt sich {} nicht einrichten. Installiere es (oder öffne eine Shell, in der es läuft) und starte noch einmal, oder nimm `--engine other`.",
+                    engine.label()
+                ),
+                format!(
+                    "`{p}` was not found on your PATH, so {} cannot be set up. Install it (or open a shell where it works) and run this again, or use `--engine other`.",
+                    engine.label()
+                ),
             )
         }),
     }
@@ -163,6 +186,7 @@ pub fn register(
     program: Option<&std::path::Path>,
     mcp_url: &str,
     dirs: &Dirs,
+    lang: Lang,
 ) -> Result<Registered, RegisterError> {
     match engine {
         Engine::Other => Ok(Registered::NothingToWrite),
@@ -174,22 +198,37 @@ pub fn register(
                 Err(codex::FileError::Problem(codex::Problem::Foreign)) => {
                     Err(RegisterError::Foreign(cfg))
                 }
-                Err(codex::FileError::Problem(codex::Problem::Damaged)) => Err(failed(format!(
-                    "{} has a stonewave begin or end marker without its partner; fix or remove the marker lines and run this again",
-                    cfg.display()
+                Err(codex::FileError::Problem(codex::Problem::Damaged)) => Err(failed(lang.pick(
+                    format!(
+                        "In {} fehlt zu einer stonewave-Markierung (Anfang oder Ende) die andere. Bring die Markierungszeilen in Ordnung oder lösche sie und starte noch einmal.",
+                        cfg.display()
+                    ),
+                    format!(
+                        "{} has a stonewave begin or end marker without its partner; fix or remove the marker lines and run this again",
+                        cfg.display()
+                    ),
                 ))),
                 Err(codex::FileError::Io(e)) => Err(failed(format!("{}: {e}", cfg.display()))),
             }
         }
         Engine::ClaudeCode | Engine::Grok => {
             let program = program
-                .ok_or_else(|| failed("the program of the engine is not known"))?
+                .ok_or_else(|| {
+                    failed(lang.pick(
+                        "Wo das Programm des Agenten liegt, ist nicht bekannt",
+                        "the program of the engine is not known",
+                    ))
+                })?
                 .to_string_lossy()
                 .into_owned();
             let add = add_args(engine, mcp_url).expect("this engine has an add command");
-            let first = exec
-                .run(&program, &add)
-                .map_err(|e| failed(format!("cannot run {}: {e}", engine.name())))?;
+            let cannot_run = |e: &dyn std::fmt::Display| {
+                failed(lang.pick(
+                    format!("{} lässt sich nicht starten: {e}", engine.name()),
+                    format!("cannot run {}: {e}", engine.name()),
+                ))
+            };
+            let first = exec.run(&program, &add).map_err(|e| cannot_run(&e))?;
             if first.ok {
                 return Ok(Registered::Added);
             }
@@ -197,22 +236,34 @@ pub fn register(
             let rm = remove_args(engine).expect("this engine has a remove command");
             let removed = exec.run(&program, &rm).map(|o| o.ok).unwrap_or(false);
             if !removed {
-                return Err(failed(format!(
-                    "`{} mcp add` failed: {}",
-                    engine.program().unwrap_or("engine"),
-                    first.problem()
+                return Err(failed(lang.pick(
+                    format!(
+                        "`{} mcp add` ist fehlgeschlagen: {}",
+                        engine.program().unwrap_or("engine"),
+                        first.problem()
+                    ),
+                    format!(
+                        "`{} mcp add` failed: {}",
+                        engine.program().unwrap_or("engine"),
+                        first.problem()
+                    ),
                 )));
             }
-            let second = exec
-                .run(&program, &add)
-                .map_err(|e| failed(format!("cannot run {}: {e}", engine.name())))?;
+            let second = exec.run(&program, &add).map_err(|e| cannot_run(&e))?;
             if second.ok {
                 Ok(Registered::Replaced)
             } else {
-                Err(failed(format!(
-                    "`{} mcp add` failed after removing the old `wave` entry: {}",
-                    engine.program().unwrap_or("engine"),
-                    second.problem()
+                Err(failed(lang.pick(
+                    format!(
+                        "`{} mcp add` ist fehlgeschlagen, nachdem der alte Eintrag `wave` entfernt war: {}",
+                        engine.program().unwrap_or("engine"),
+                        second.problem()
+                    ),
+                    format!(
+                        "`{} mcp add` failed after removing the old `wave` entry: {}",
+                        engine.program().unwrap_or("engine"),
+                        second.problem()
+                    ),
                 )))
             }
         }
@@ -313,6 +364,13 @@ mod tests {
     const URL: &str = "https://wave.test/mcp";
 
     #[test]
+    fn the_object_form_is_grammatical_german() {
+        assert_eq!(Engine::Other.label_acc(Lang::De), "einen anderen Agenten");
+        assert_eq!(Engine::Other.label_acc(Lang::En), "another agent");
+        assert_eq!(Engine::Codex.label_acc(Lang::De), Engine::Codex.label());
+    }
+
+    #[test]
     fn engine_names_round_trip() {
         for e in ALL {
             assert_eq!(Engine::parse(e.name()), Some(e));
@@ -371,8 +429,8 @@ mod tests {
         let dirs = Dirs::under(t.path());
         for engine in [Engine::ClaudeCode, Engine::Grok] {
             let fake = Fake::new(&[engine.program().unwrap()]);
-            let program = locate(engine, &fake).unwrap();
-            let r = register(engine, &fake, program.as_deref(), URL, &dirs).unwrap();
+            let program = locate(engine, &fake, Lang::En).unwrap();
+            let r = register(engine, &fake, program.as_deref(), URL, &dirs, Lang::En).unwrap();
             assert_eq!(r, Registered::Added);
             let lines = fake.lines();
             assert_eq!(lines.len(), 1, "{lines:?}");
@@ -405,8 +463,16 @@ mod tests {
             }
             None
         });
-        let program = locate(Engine::ClaudeCode, &fake).unwrap();
-        let r = register(Engine::ClaudeCode, &fake, program.as_deref(), URL, &dirs).unwrap();
+        let program = locate(Engine::ClaudeCode, &fake, Lang::En).unwrap();
+        let r = register(
+            Engine::ClaudeCode,
+            &fake,
+            program.as_deref(),
+            URL,
+            &dirs,
+            Lang::En,
+        )
+        .unwrap();
         assert_eq!(r, Registered::Replaced);
         let lines = fake.lines();
         assert_eq!(lines.len(), 3, "{lines:?}");
@@ -422,8 +488,16 @@ mod tests {
         let t = TempDir::new("reg3");
         let dirs = Dirs::under(t.path());
         let fake = Fake::new(&["grok"]).with(|_, _| Some(fail_out("boom wak_secretsecretsecret")));
-        let program = locate(Engine::Grok, &fake).unwrap();
-        let e = register(Engine::Grok, &fake, program.as_deref(), URL, &dirs).unwrap_err();
+        let program = locate(Engine::Grok, &fake, Lang::En).unwrap();
+        let e = register(
+            Engine::Grok,
+            &fake,
+            program.as_deref(),
+            URL,
+            &dirs,
+            Lang::En,
+        )
+        .unwrap_err();
         let RegisterError::Failed(m) = e else {
             panic!("{e:?}")
         };
@@ -434,9 +508,9 @@ mod tests {
     #[test]
     fn missing_program_is_said_before_anything_is_written() {
         let fake = Fake::new(&[]);
-        let e = locate(Engine::Grok, &fake).unwrap_err();
+        let e = locate(Engine::Grok, &fake, Lang::En).unwrap_err();
         assert!(e.contains("`grok` was not found"), "{e}");
-        assert_eq!(locate(Engine::Other, &fake), Ok(None));
+        assert_eq!(locate(Engine::Other, &fake, Lang::En), Ok(None));
         assert!(detect(&fake).is_empty());
         let fake = Fake::new(&["codex", "grok"]);
         assert_eq!(detect(&fake), vec![Engine::Codex, Engine::Grok]);
@@ -448,7 +522,7 @@ mod tests {
         let dirs = Dirs::under(t.path());
         let fake = Fake::new(&[]);
         assert_eq!(
-            register(Engine::Codex, &fake, None, URL, &dirs).unwrap(),
+            register(Engine::Codex, &fake, None, URL, &dirs, Lang::En).unwrap(),
             Registered::Added
         );
         assert!(fake.lines().is_empty());
@@ -463,7 +537,7 @@ mod tests {
         assert_eq!(entry_present(Engine::Codex, &dirs), Some(false));
         std::fs::write(dirs.codex_config(), "[mcp_servers.wave]\nurl = \"x\"\n").unwrap();
         assert!(matches!(
-            register(Engine::Codex, &fake, None, URL, &dirs),
+            register(Engine::Codex, &fake, None, URL, &dirs, Lang::En),
             Err(RegisterError::Foreign(_))
         ));
     }
@@ -473,7 +547,7 @@ mod tests {
         let t = TempDir::new("unreg");
         let dirs = Dirs::under(t.path());
         let fake = Fake::new(&["claude"]);
-        let program = locate(Engine::ClaudeCode, &fake).unwrap();
+        let program = locate(Engine::ClaudeCode, &fake, Lang::En).unwrap();
         assert_eq!(
             unregister(Engine::ClaudeCode, &fake, program.as_deref(), &dirs).unwrap(),
             Unregistered::Removed
@@ -483,7 +557,7 @@ mod tests {
             vec!["/fake/bin/claude mcp remove wave --scope user"]
         );
         let fake = Fake::new(&["grok"]).with(|_, _| Some(fail_out("No MCP server named wave")));
-        let program = locate(Engine::Grok, &fake).unwrap();
+        let program = locate(Engine::Grok, &fake, Lang::En).unwrap();
         assert_eq!(
             unregister(Engine::Grok, &fake, program.as_deref(), &dirs).unwrap(),
             Unregistered::NotThere

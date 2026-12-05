@@ -203,6 +203,9 @@ pub struct Term {
     raw: bool,
     cursor_hidden: bool,
     rec: Option<Recorder>,
+    /// Tests: what was flushed, instead of the screen.
+    #[cfg(test)]
+    captured: Option<String>,
 }
 
 impl Term {
@@ -233,7 +236,40 @@ impl Term {
             raw,
             cursor_hidden: false,
             rec,
+            #[cfg(test)]
+            captured: None,
         })
+    }
+
+    /// Tests: a plain terminal with no one to ask (every question is answered no) that keeps everything it is told to show.
+    #[cfg(test)]
+    pub fn capture() -> Term {
+        Term {
+            caps: Caps {
+                color: ColorMode::None,
+                live: false,
+                animate: false,
+                input: Input::None,
+                keys: false,
+                width: 100,
+                height: 60,
+            },
+            out: io::stdout(),
+            buf: String::new(),
+            lines: 0,
+            col: 0,
+            raw: false,
+            cursor_hidden: false,
+            rec: None,
+            captured: Some(String::new()),
+        }
+    }
+
+    /// Tests: everything shown so far.
+    #[cfg(test)]
+    pub fn shown(&mut self) -> String {
+        let _ = self.flush();
+        self.captured.clone().unwrap_or_default()
     }
 
     pub fn mode(&self) -> ColorMode {
@@ -321,6 +357,12 @@ impl Term {
 
     pub fn flush(&mut self) -> io::Result<()> {
         if self.buf.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(shown) = &mut self.captured {
+            shown.push_str(&self.buf);
+            self.buf.clear();
             return Ok(());
         }
         self.out.write_all(self.buf.as_bytes())?;

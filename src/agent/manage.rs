@@ -368,7 +368,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
 }
 
 /// "1 Tag", "5 Tagen" (after "in").
-fn days_de(d: i64) -> String {
+pub(super) fn days_de(d: i64) -> String {
     if d == 1 {
         "1 Tag".to_owned()
     } else {
@@ -560,7 +560,7 @@ pub fn rotate(
     ));
     let mut all_well = true;
     if let Some(rec) = &st.service {
-        match station::restart(rec, ctx.exec) {
+        match station::restart(rec, ctx.exec, lang) {
             Ok(notes) => {
                 for n in &notes {
                     ui.note(n);
@@ -767,7 +767,7 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
         }
     }
     if let Some(rec) = &st.service {
-        let r = station::uninstall(rec, ctx.exec);
+        let r = station::uninstall(rec, ctx.exec, lang);
         for n in &r.notes {
             ui.note(n);
         }
@@ -828,10 +828,20 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
     if problems > 0 {
         ui.warn(&lang.pick(
             format!(
-                "{problems} Ding(e) ließen sich nicht entfernen. Die Zustandsdatei bleibt, damit `stonewave agent disconnect` noch einmal laufen kann."
+                "{} Die Zustandsdatei bleibt, damit `stonewave agent disconnect` noch einmal laufen kann.",
+                if problems == 1 {
+                    "Eine Sache ließ sich nicht entfernen.".to_owned()
+                } else {
+                    format!("{problems} Sachen ließen sich nicht entfernen.")
+                }
             ),
             format!(
-                "{problems} thing(s) could not be removed. The state file stays, so `stonewave agent disconnect` can be run again."
+                "{} The state file stays, so `stonewave agent disconnect` can be run again.",
+                if problems == 1 {
+                    "1 thing could not be removed.".to_owned()
+                } else {
+                    format!("{problems} things could not be removed.")
+                }
             ),
         ));
         ui.flush()?;

@@ -15,6 +15,7 @@ use super::exec::{End, Exec};
 use super::key::scrub;
 use super::state::ServiceRec;
 use super::station::Unit;
+use crate::lang::Lang;
 
 /// The program names `Get-Process` shows for the two processes of the service.
 pub const WRAPPER_IMAGE: &str = "powershell";
@@ -220,7 +221,7 @@ pub struct StopReport {
 
 /// Ends what the wrapper recorded, each with the check and the ending in one step: node first, then the wrapper (which waits 20 seconds after a node ends before it starts the next
 /// one, so it cannot start another in between). Whatever fails the check is left alone.
-pub fn stop(rec: &ServiceRec, exec: &dyn Exec) -> StopReport {
+pub fn stop(rec: &ServiceRec, exec: &dyn Exec, lang: Lang) -> StopReport {
     let mut report = StopReport::default();
     let Some(wrapper) = rec.files.first() else {
         return report;
@@ -230,16 +231,23 @@ pub fn stop(rec: &ServiceRec, exec: &dyn Exec) -> StopReport {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return report,
         Err(e) => {
-            report.problems.push(format!(
-                "cannot read {pid_file}: {}; nothing was ended",
-                scrub(&e.to_string())
+            report.problems.push(lang.pick(
+                format!(
+                    "{pid_file} lässt sich nicht lesen: {}; nichts wurde beendet",
+                    scrub(&e.to_string())
+                ),
+                format!(
+                    "cannot read {pid_file}: {}; nothing was ended",
+                    scrub(&e.to_string())
+                ),
             ));
             return report;
         }
     };
     let Some(file) = parse_pid_file(&text) else {
-        report.notes.push(format!(
-            "{pid_file} is not a record of this tool; no process was ended"
+        report.notes.push(lang.pick(
+            format!("{pid_file} stammt nicht von diesem Programm; es wurde kein Prozess beendet"),
+            format!("{pid_file} is not a record of this tool; no process was ended"),
         ));
         return report;
     };
@@ -252,15 +260,26 @@ pub fn stop(rec: &ServiceRec, exec: &dyn Exec) -> StopReport {
         match exec.end_if_same(r.pid, r.start, image) {
             Ok(End::Ended) => report.ended.push(r.pid),
             Ok(End::Gone) => {}
-            Ok(End::Stale(why)) => report
-                .notes
-                .push(format!("stale pid {} ({what}), left alone: {why}", r.pid)),
+            Ok(End::Stale(why)) => report.notes.push(lang.pick(
+                format!(
+                    "Prozess {} ({what}) ist veraltet und blieb unangetastet: {why}",
+                    r.pid
+                ),
+                format!("stale pid {} ({what}), left alone: {why}", r.pid),
+            )),
             Err(e) => {
                 clean = false;
-                report.problems.push(format!(
-                    "could not end process {} ({what}): {}",
-                    r.pid,
-                    scrub(&e.to_string())
+                report.problems.push(lang.pick(
+                    format!(
+                        "Prozess {} ({what}) ließ sich nicht beenden: {}",
+                        r.pid,
+                        scrub(&e.to_string())
+                    ),
+                    format!(
+                        "could not end process {} ({what}): {}",
+                        r.pid,
+                        scrub(&e.to_string())
+                    ),
                 ));
             }
         }
@@ -419,7 +438,7 @@ mod tests {
         live(&fake, 5252, 133_800_000_100_000_000, "node");
         live(&fake, 4242, 133_800_000_000_000_000, "powershell");
         live(&fake, 9999, 5, "node"); // someone else's node: not recorded, never touched
-        let r = stop(&rec, &fake);
+        let r = stop(&rec, &fake, Lang::En);
         assert_eq!(r.ended, vec![5252, 4242]);
         assert_eq!(*fake.ended.borrow(), vec![5252, 4242]);
         assert!(r.notes.is_empty() && r.problems.is_empty());
@@ -435,7 +454,7 @@ mod tests {
         // the child id is now another program that started later; the wrapper is the real one
         live(&fake, 5252, 133_900_000_000_000_000, "node");
         live(&fake, 4242, 133_800_000_000_000_000, "powershell");
-        let r = stop(&rec, &fake);
+        let r = stop(&rec, &fake, Lang::En);
         assert_eq!(
             *fake.ended.borrow(),
             vec![4242],
@@ -453,7 +472,7 @@ mod tests {
         let fake = Fake::new(&[]);
         live(&fake, 5252, 133_800_000_100_000_000, "notepad");
         live(&fake, 4242, 133_800_000_000_000_000, "cmd");
-        let r = stop(&rec, &fake);
+        let r = stop(&rec, &fake, Lang::En);
         assert!(fake.ended.borrow().is_empty());
         assert_eq!(r.notes.len(), 2);
         assert!(r.problems.is_empty());
@@ -464,7 +483,7 @@ mod tests {
         let t = TempDir::new("stop4");
         let rec = rec_with_files(&t, Some(GOOD));
         let fake = Fake::new(&[]);
-        let r = stop(&rec, &fake);
+        let r = stop(&rec, &fake, Lang::En);
         assert_eq!(r, StopReport::default());
         assert!(fake.ended.borrow().is_empty());
         assert!(
@@ -474,13 +493,13 @@ mod tests {
         // no record at all
         let t = TempDir::new("stop5");
         let rec = rec_with_files(&t, None);
-        assert_eq!(stop(&rec, &Fake::new(&[])), StopReport::default());
+        assert_eq!(stop(&rec, &Fake::new(&[]), Lang::En), StopReport::default());
         // a record that is not ours: nothing is ended, the file stays
         let t = TempDir::new("stop6");
         let rec = rec_with_files(&t, Some("{\"hello\":1}"));
         let fake = Fake::new(&[]);
         live(&fake, 4242, 1, "powershell");
-        let r = stop(&rec, &fake);
+        let r = stop(&rec, &fake, Lang::En);
         assert!(fake.ended.borrow().is_empty());
         assert_eq!(r.notes.len(), 1);
         assert!(Path::new(&pid_file_of(&rec.files[0])).exists());
@@ -494,7 +513,7 @@ mod tests {
         fake.fail_end.borrow_mut().push(5252);
         live(&fake, 5252, 133_800_000_100_000_000, "node");
         live(&fake, 4242, 133_800_000_000_000_000, "powershell");
-        let r = stop(&rec, &fake);
+        let r = stop(&rec, &fake, Lang::En);
         assert_eq!(r.problems.len(), 1);
         assert_eq!(r.ended, vec![4242]);
         assert!(

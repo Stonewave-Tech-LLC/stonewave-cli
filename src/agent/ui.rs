@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::key::scrub;
 use crate::connect::Pace;
 use crate::flow;
+use crate::lang::Lang;
 use crate::style::pal;
 use crate::term::{Input, Result, Term};
 use crate::ui::{DETAIL, INDENT, kv};
@@ -86,7 +87,8 @@ impl Ui for TermUi<'_> {
         let line = match kind {
             Kind::Heading => format!("{INDENT}{} {}", m.fg(pal::CYAN, "●"), m.bold(a)),
             Kind::Ok => {
-                let pad = " ".repeat(20usize.saturating_sub(a.chars().count()));
+                // at least one space: a long label (the German ones are) must not run into its detail
+                let pad = " ".repeat(20usize.saturating_sub(a.chars().count()).max(1));
                 format!(
                     "{INDENT}{} {}{pad}{}",
                     m.fg_bold(pal::GREEN, "✓"),
@@ -97,7 +99,7 @@ impl Ui for TermUi<'_> {
             Kind::Warn => format!("{INDENT}{} {}", m.fg_bold(pal::AMBER, "◆"), a),
             Kind::Fail => format!("{INDENT}{} {}", m.fg_bold(pal::RED, "✗"), m.bold(a)),
             Kind::Note => format!("{DETAIL}{}", m.fg(pal::GREY, a)),
-            Kind::Kv => kv(m, DETAIL, a, 9, b),
+            Kind::Kv => kv(m, DETAIL, a, 10, b),
             Kind::Blank => {
                 self.term.blank();
                 return;
@@ -107,7 +109,13 @@ impl Ui for TermUi<'_> {
     }
 
     fn ask_raw(&mut self, question: &str) -> Result<bool> {
-        flow::ask(self.term, question)
+        // the language of the run: `main` of the agent commands sets it before anything is drawn
+        let lang = if crate::ui::german() {
+            Lang::De
+        } else {
+            Lang::En
+        };
+        flow::ask_in(self.term, question, lang)
     }
 
     fn pause(&mut self, d: Duration, msg: &str) -> Result<()> {
@@ -148,7 +156,7 @@ impl Ui for TermUi<'_> {
     }
 
     fn banner(&mut self) -> Result<()> {
-        crate::banner::show(self.term)
+        crate::banner::show_agent(self.term)
     }
 
     fn flush(&mut self) -> Result<()> {

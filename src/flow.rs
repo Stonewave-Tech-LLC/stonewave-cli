@@ -292,8 +292,44 @@ pub struct Enrol<'a> {
 pub fn load_trust_files(
     term: &mut Term,
     files: &[String],
+    lang: Lang,
 ) -> std::result::Result<Vec<crate::setup::TrustKey>, ()> {
-    crate::setup_flow::load_trust(term, files, Lang::En)
+    crate::setup_flow::load_trust(term, files, lang)
+}
+
+/// The words of the account's answer in the reader's language. English keeps the exact words the account used; the German ones are plain
+/// sentences, with the code of the account added where it says more than the sentence.
+fn account_trouble(e: &ConnectError, lang: Lang) -> String {
+    if !lang.is_de() {
+        return e.to_string();
+    }
+    match e {
+        ConnectError::Network(_) => "Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".to_owned(),
+        ConnectError::Server(m) if m.contains("too many") => "Zu viele Versuche von dieser Adresse. Warte ein paar Minuten und versuche es noch einmal.".to_owned(),
+        ConnectError::Server(m) => format!("Das Konto hat abgelehnt (Meldung: {m}). Versuche es später noch einmal."),
+        ConnectError::Protocol(_) | ConnectError::BadAddress(_) => "Das Konto hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".to_owned(),
+    }
+}
+
+/// The same for Wave's relay, which takes the server's key.
+fn relay_trouble(e: &ConnectError, lang: Lang) -> String {
+    if !lang.is_de() {
+        return e.to_string();
+    }
+    match e {
+        ConnectError::Network(_) => "Wave ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".to_owned(),
+        ConnectError::Server(m) => format!("Wave hat abgelehnt (Meldung: {m})."),
+        ConnectError::Protocol(_) | ConnectError::BadAddress(_) => "Wave hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".to_owned(),
+    }
+}
+
+/// What `connect` changes on this machine, in one place so a test can put a made-up server there.
+pub(crate) struct Machine<'a> {
+    pub sys: &'a dyn setup::Sys,
+    /// Where the server's key and identity are kept.
+    pub paths: relay::Paths,
+    /// The system checks the first setup step looks at.
+    pub checks: &'a dyn Fn() -> Vec<crate::doctor::Check>,
 }
 
 pub fn connect_real(
@@ -302,57 +338,106 @@ pub fn connect_real(
     account: &Account,
     http: &dyn Http,
     enrol: Option<&Enrol<'_>>,
+    lang: Lang,
 ) -> Result<Outcome> {
+    let sys = crate::realsys::RealSys;
+    let machine = Machine {
+        sys: &sys,
+        paths: relay::Paths::system(),
+        checks: &|| crate::doctor::run_all(&crate::doctor::SYSTEM),
+    };
+    connect_on(term, host, account, http, enrol, lang, &machine)
+}
+
+pub(crate) fn connect_on(
+    term: &mut Term,
+    host: &Host,
+    account: &Account,
+    http: &dyn Http,
+    enrol: Option<&Enrol<'_>>,
+    lang: Lang,
+    machine: &Machine<'_>,
+) -> Result<Outcome> {
+    // the waiting line under the code is drawn by `TermPace`, which reads this
+    crate::ui::set_german(lang.is_de());
     let m = term.mode();
+    let w = lang.pick(9, 7);
+    let wd = lang.pick(8, 6);
+    let nothing = lang.pick(
+        "Auf diesem Server wurde nichts geändert.",
+        "Nothing was changed on this server.",
+    );
     banner::show(term)?;
     term.line(&kv(
         m,
         INDENT,
-        "host",
-        7,
+        lang.pick("Rechner", "host"),
+        w,
         &format!("{} ({})", host.name, host.os),
     ));
-    term.line(&kv(m, INDENT, "user", 7, &host.user));
-    term.line(&kv(m, INDENT, "to", 7, &account.host_text()));
+    term.line(&kv(m, INDENT, lang.pick("Benutzer", "user"), w, &host.user));
+    term.line(&kv(
+        m,
+        INDENT,
+        lang.pick("Konto", "to"),
+        w,
+        &account.host_text(),
+    ));
     term.blank();
     term.flush()?;
 
     let started = match connect::start(http, account, &host.name, &host.os) {
         Ok(s) => s,
-        Err(e) => return fail(term, "Could not start the sign-in", &e),
+        Err(e) => {
+            return fail(
+                term,
+                lang.pick(
+                    "Das Anmelden ließ sich nicht starten",
+                    "Could not start the sign-in",
+                ),
+                &account_trouble(&e, lang),
+                nothing,
+            );
+        }
     };
     let mark = term.mark();
     term.line(&heading(
         m,
         &m.fg(pal::CYAN, "●"),
-        "Sign in to connect this server",
+        lang.pick(
+            "Im Browser anmelden, um diesen Server zu verbinden",
+            "Sign in to connect this server",
+        ),
     ));
     term.line(&kv(
         m,
         DETAIL,
-        "Open",
-        6,
+        lang.pick("Seite", "Open"),
+        wd,
         &m.link(pal::CYAN, &account.link_text()),
     ));
     term.line(&kv(
         m,
         DETAIL,
         "Code",
-        6,
+        wd,
         &m.fg_bold(pal::AMBER, &started.user_code),
     ));
     term.line(&kv(
         m,
         DETAIL,
-        "Words",
-        6,
+        lang.pick("Wörter", "Words"),
+        wd,
         &m.bold(&started.words.join(" · ")),
     ));
     term.line(&format!(
         "{DETAIL}{}",
         m.fg(
             pal::GREY,
-            "The page shows the same four words. Confirm only if they match and you started this yourself."
+            lang.pick(
+                "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
+                "The page shows the same four words. Confirm only if they match and you started this yourself."
+            )
         )
     ));
     term.blank();
@@ -367,7 +452,17 @@ pub fn connect_real(
     term.erase_since(mark);
     let waited = match waited {
         Ok(w) => w,
-        Err(e) => return fail(term, "Lost the connection to the account", &e),
+        Err(e) => {
+            return fail(
+                term,
+                lang.pick(
+                    "Die Verbindung zum Konto ist abgebrochen",
+                    "Lost the connection to the account",
+                ),
+                &account_trouble(&e, lang),
+                nothing,
+            );
+        }
     };
     match waited.end {
         Wait::Approved => {
@@ -376,34 +471,50 @@ pub fn connect_real(
             let company = match connect::whoami(http, account, &approved.token) {
                 Ok(name) if !name.is_empty() => name,
                 Ok(_) => approved.company_name.clone(),
-                Err(e) => return fail(term, "The account did not accept the new sign-in", &e),
+                Err(e) => {
+                    return fail(
+                        term,
+                        lang.pick(
+                            "Das Konto hat die neue Anmeldung nicht angenommen",
+                            "The account did not accept the new sign-in",
+                        ),
+                        &account_trouble(&e, lang),
+                        nothing,
+                    );
+                }
             };
             term.line(&summary(
                 m,
-                "Signed in",
+                lang.pick("Angemeldet", "Signed in"),
                 &format!("{company} · {}", approved.company),
             ));
             term.blank();
             let Some(enrol) = enrol else {
                 term.line(&format!(
                     "{DETAIL}{}",
-                    m.fg(pal::GREY, "Sign-in only: nothing was changed on this server, and the sign-in was not saved.")
+                    m.fg(
+                        pal::GREY,
+                        lang.pick(
+                            "Nur angemeldet: Auf diesem Server wurde nichts geändert, und die Anmeldung wurde nicht gespeichert.",
+                            "Sign-in only: nothing was changed on this server, and the sign-in was not saved."
+                        )
+                    )
                 ));
                 term.flush()?;
                 return Ok(Outcome::Done);
             };
-            enrol_and_set_up(term, host, &approved, &company, enrol)
+            enrol_and_set_up(term, host, &approved, &company, enrol, lang, machine)
         }
         Wait::Denied => {
             term.line(&format!(
                 "{INDENT}{} {}",
                 m.fg_bold(pal::RED, "✗"),
-                m.bold("Not connected · the sign-in was declined")
+                m.bold(lang.pick(
+                    "Nicht verbunden · die Anmeldung wurde abgelehnt",
+                    "Not connected · the sign-in was declined"
+                ))
             ));
-            term.line(&format!(
-                "{DETAIL}{}",
-                m.fg(pal::GREY, "Nothing was changed on this server.")
-            ));
+            term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, nothing)));
             term.flush()?;
             Ok(Outcome::Declined)
         }
@@ -411,13 +522,16 @@ pub fn connect_real(
             term.line(&format!(
                 "{INDENT}{} {}",
                 m.fg_bold(pal::RED, "✗"),
-                m.bold("The code ran out")
+                m.bold(lang.pick("Der Code ist abgelaufen", "The code ran out"))
             ));
             term.line(&format!(
                 "{DETAIL}{}",
                 m.fg(
                     pal::GREY,
-                    "Run `sudo stonewave connect` again for a new code. Nothing was changed."
+                    lang.pick(
+                        "Starte `sudo stonewave connect` noch einmal, dann bekommst du einen neuen Code. Es wurde nichts geändert.",
+                        "Run `sudo stonewave connect` again for a new code. Nothing was changed."
+                    )
                 )
             ));
             term.flush()?;
@@ -434,27 +548,54 @@ fn enrol_and_set_up(
     approved: &connect::Approved,
     company: &str,
     enrol: &Enrol<'_>,
+    lang: Lang,
+    machine: &Machine<'_>,
 ) -> Result<Outcome> {
     let m = term.mode();
     term.line(&heading(
         m,
         &m.fg_bold(pal::AMBER, "◆"),
-        &format!("Connect {} to {company}?", host.name),
+        &lang.pick(
+            format!("{} mit {company} verbinden?", host.name),
+            format!("Connect {} to {company}?", host.name),
+        ),
     ));
-    for line in [
-        "Makes a key for this server and registers it with Wave, then sets up the agent user,",
-        "a localhost-only SSH, the daemon and the audit log (see `stonewave setup --dry-run`).",
-        "The daemon only connects outbound. New servers start with read-only rights for the agent.",
-    ] {
+    let lines: [&str; 3] = lang.pick(
+        [
+            "Das macht einen Schlüssel für diesen Server und meldet ihn bei Wave an. Danach richtet es den Agenten-Benutzer,",
+            "einen SSH-Zugang, der nur von diesem Server selbst erreichbar ist, den Stonewave-Dienst und das Protokoll ein (siehe `stonewave setup --dry-run`).",
+            "Der Dienst baut die Verbindung nur nach außen auf. Neue Server starten mit reinen Leserechten für den Agenten.",
+        ],
+        [
+            "Makes a key for this server and registers it with Wave, then sets up the agent user,",
+            "a localhost-only SSH, the daemon and the audit log (see `stonewave setup --dry-run`).",
+            "The daemon only connects outbound. New servers start with read-only rights for the agent.",
+        ],
+    );
+    for line in lines {
         term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, line)));
     }
     term.blank();
-    if !enrol.yes && !ask(term, "Connect?")? {
+    if !enrol.yes && !ask_in(term, lang.pick("Verbinden?", "Connect?"), lang)? {
         term.line(&format!(
             "{INDENT}{}",
-            m.fg(pal::GREY, "Nothing was changed.")
+            m.fg(
+                pal::GREY,
+                lang.pick("Es wurde nichts geändert.", "Nothing was changed.")
+            )
         ));
-        no_terminal_note(term);
+        if term.caps.input == Input::None {
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    lang.pick(
+                        "Kein Terminal zum Fragen, die Antwort ist also nein. Mit --yes verbindest du ohne Frage.",
+                        "No terminal to ask, so the answer is no. Add --yes to connect without a question."
+                    )
+                )
+            ));
+        }
         term.flush()?;
         return Ok(Outcome::Declined);
     }
@@ -469,19 +610,38 @@ fn enrol_and_set_up(
         &host.os,
     ) {
         Ok(e) => e,
-        Err(e) => return fail(term, "Wave did not accept this server", &e),
+        Err(e) => {
+            return fail(
+                term,
+                lang.pick(
+                    "Wave hat diesen Server nicht angenommen",
+                    "Wave did not accept this server",
+                ),
+                &relay_trouble(&e, lang),
+                lang.pick(
+                    "Auf diesem Server wurde nichts geändert.",
+                    "Nothing was changed on this server.",
+                ),
+            );
+        }
     };
-    if let Err(e) = relay::save(&relay::Paths::system(), &key, &enrolled.identity) {
+    if let Err(e) = relay::save(&machine.paths, &key, &enrolled.identity) {
         term.line(&format!(
             "{INDENT}{} {}",
             m.fg_bold(pal::RED, "✗"),
-            m.bold("Could not save the server key")
+            m.bold(lang.pick(
+                "Der Schlüssel des Servers ließ sich nicht speichern",
+                "Could not save the server key"
+            ))
         ));
         term.line(&format!(
             "{DETAIL}{}",
             m.fg(
                 pal::GREY,
-                &format!("{e} · the server is registered at Wave; run connect again")
+                &lang.pick(
+                    format!("{e} · der Server ist bei Wave angemeldet; starte connect noch einmal"),
+                    format!("{e} · the server is registered at Wave; run connect again")
+                )
             )
         ));
         term.flush()?;
@@ -489,27 +649,25 @@ fn enrol_and_set_up(
     }
     term.line(&summary(
         m,
-        "Registered",
+        lang.pick("Registriert", "Registered"),
         &format!(
             "{} · {} ({})",
             enrolled.identity.name, enrolled.identity.company, enrolled.status
         ),
     ));
 
-    let sys = crate::realsys::RealSys;
     let cfg = setup::Config {
-        // the connect screens are still English; their setup steps say the same
-        lang: Lang::En,
+        lang,
         version: crate::VERSION,
         trust: enrol.trust.clone(),
         restart_daemon: true,
     };
-    let checks = crate::doctor::run_all(&crate::doctor::SYSTEM);
-    let result = setup::run_steps(&sys, false, &cfg, &checks, |_| {});
+    let checks = (machine.checks)();
+    let result = setup::run_steps(machine.sys, false, &cfg, &checks, |_| {});
     match result {
         Ok(done) => {
             for r in &done {
-                for line in crate::setup_flow::row(m, r, false, Lang::En) {
+                for line in crate::setup_flow::row(m, r, false, lang) {
                     term.line(&line);
                 }
             }
@@ -522,7 +680,10 @@ fn enrol_and_set_up(
                     "{INDENT}{}",
                     m.fg(
                         pal::RED,
-                        "Registered, but a step above needs a look (a red cross). Fix it and run `sudo stonewave setup`."
+                        lang.pick(
+                            "Registriert, aber oben braucht ein Schritt einen Blick (ein rotes Kreuz). Behebe es und starte `sudo stonewave setup`.",
+                            "Registered, but a step above needs a look (a red cross). Fix it and run `sudo stonewave setup`."
+                        )
                     )
                 ));
                 term.flush()?;
@@ -532,14 +693,20 @@ fn enrol_and_set_up(
                 "{INDENT}{}",
                 m.fg_bold(
                     pal::GREEN,
-                    "Connected. Wave shows this server within a minute."
+                    lang.pick(
+                        "Verbunden. Wave zeigt diesen Server innerhalb einer Minute.",
+                        "Connected. Wave shows this server within a minute."
+                    )
                 )
             ));
             term.line(&format!(
                 "{DETAIL}{}",
                 m.fg(
                     pal::GREY,
-                    "`stonewave status` shows the line; `sudo stonewave revoke` closes it for good."
+                    lang.pick(
+                        "`stonewave status` zeigt die Verbindung; `sudo stonewave revoke` schließt sie für immer.",
+                        "`stonewave status` shows the line; `sudo stonewave revoke` closes it for good."
+                    )
                 )
             ));
             term.flush()?;
@@ -547,34 +714,43 @@ fn enrol_and_set_up(
         }
         Err((done, e)) => {
             for r in &done {
-                for line in crate::setup_flow::row(m, r, false, Lang::En) {
+                for line in crate::setup_flow::row(m, r, false, lang) {
                     term.line(&line);
                 }
             }
             term.line(&format!(
                 "{INDENT}{} {}",
                 m.fg_bold(pal::RED, "✗"),
-                m.bold(&format!("Setup stopped: {e}"))
+                m.bold(&lang.pick(
+                    format!("Einrichtung angehalten: {e}"),
+                    format!("Setup stopped: {e}")
+                ))
             ));
-            term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, "The server is registered. Fix the point above and run `sudo stonewave setup`; it is safe to repeat.")));
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    lang.pick(
+                        "Der Server ist registriert. Behebe die Stelle oben und starte `sudo stonewave setup`; es ist sicher, es zu wiederholen.",
+                        "The server is registered. Fix the point above and run `sudo stonewave setup`; it is safe to repeat."
+                    )
+                )
+            ));
             term.flush()?;
             Ok(Outcome::Failed)
         }
     }
 }
 
-fn fail(term: &mut Term, what: &str, e: &ConnectError) -> Result<Outcome> {
+fn fail(term: &mut Term, what: &str, detail: &str, nothing: &str) -> Result<Outcome> {
     let m = term.mode();
     term.line(&format!(
         "{INDENT}{} {}",
         m.fg_bold(pal::RED, "✗"),
         m.bold(what)
     ));
-    term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, &e.to_string())));
-    term.line(&format!(
-        "{DETAIL}{}",
-        m.fg(pal::GREY, "Nothing was changed on this server.")
-    ));
+    term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, detail)));
+    term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, nothing)));
     term.flush()?;
     Ok(Outcome::Failed)
 }
@@ -1133,5 +1309,251 @@ mod tests {
     fn countdown_format() {
         assert_eq!(mmss(Duration::from_secs(15 * 60)), "15:00");
         assert_eq!(mmss(Duration::from_secs(61)), "1:01");
+    }
+
+    // ---------------------------------------------------------------- the real connect, against made-up accounts and a made-up server
+
+    use crate::agent::key::testdir::TempDir;
+    use crate::agent::testkit::{FakeHttp, reply};
+    use crate::doctor::{Check, Level};
+
+    const STARTED: &str = r#"{"device_code":"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG","user_code":"WAVE-7K4Q-X2MP","verification_uri":"https://account.test/link","expires_in":600,"interval":1,"words":["amber","river","cedar","fox"]}"#;
+    const SERVER_TOKEN: &str = r#"{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc","token_type":"Bearer","expires_in":900,"scope":"server:register","company":"acme","company_name":"Acme GmbH"}"#;
+    const REF: &str = "11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222";
+    const ENROLLED: &str = r#"{"server_ref":"11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222","server_id":"x","name":"web-01","status":"new","company":"acme"}"#;
+
+    fn host() -> Host {
+        Host {
+            name: "web-01".into(),
+            os: "Ubuntu 24.04".into(),
+            user: "root".into(),
+        }
+    }
+
+    fn good_checks() -> Vec<Check> {
+        ["os", "cpu", "disk"]
+            .into_iter()
+            .map(|id| Check {
+                id,
+                label: "Check",
+                label_de: "Prüfung",
+                level: Level::Ok,
+                detail: "fine".into(),
+                detail_de: "in Ordnung".into(),
+            })
+            .collect()
+    }
+
+    /// One run of `connect` in `lang` against a made-up account, a made-up Wave relay and a made-up server (nothing real is read or written).
+    /// Returns what was shown.
+    fn run_connect(
+        lang: Lang,
+        account: Vec<std::result::Result<crate::connect::Reply, ConnectError>>,
+        relay_replies: Vec<std::result::Result<crate::connect::Reply, ConnectError>>,
+        yes: bool,
+        sign_in_only: bool,
+    ) -> (Outcome, String) {
+        let dir = TempDir::new("connect-screens");
+        let sys = crate::setup::fake::Fake::new();
+        let machine = Machine {
+            sys: &sys,
+            paths: relay::Paths {
+                dir: dir.path().join("lib"),
+            },
+            checks: &good_checks,
+        };
+        let account_http = FakeHttp::new(account);
+        let relay_http = FakeHttp::new(relay_replies);
+        let acct = Account::parse("https://account.test").unwrap();
+        let relay_acct = Account::parse("https://relay.test").unwrap();
+        let enrol = Enrol {
+            relay: &relay_acct,
+            http: &relay_http,
+            yes,
+            trust: Vec::new(),
+        };
+        let mut term = Term::capture();
+        let out = connect_on(
+            &mut term,
+            &host(),
+            &acct,
+            &account_http,
+            (!sign_in_only).then_some(&enrol),
+            lang,
+            &machine,
+        )
+        .unwrap();
+        (out, term.shown())
+    }
+
+    fn signed_in() -> Vec<std::result::Result<crate::connect::Reply, ConnectError>> {
+        vec![
+            reply(200, STARTED),
+            reply(200, SERVER_TOKEN),
+            reply(200, r#"{"company_name":"Acme GmbH"}"#),
+        ]
+    }
+
+    /// Words that only the other language has: a screen in one language must have none of them.
+    const GERMAN_WORDS: [&str; 15] = [
+        "Dev-Agenten",
+        "verbinden",
+        "Verbunden",
+        "angemeldet",
+        "Angemeldet",
+        "Schlüssel",
+        "Rechner",
+        "Konto",
+        "Wörter",
+        "Registriert",
+        "Zugang",
+        "wurde",
+        "Behebe",
+        "Einrichtung",
+        "Seite",
+    ];
+    const ENGLISH_WORDS: [&str; 11] = [
+        "dev agent",
+        "Sign in",
+        "Signed in",
+        "Connected.",
+        "Registered",
+        "Nothing was changed",
+        "Connect ",
+        "server key",
+        "Open ",
+        "Words",
+        "the daemon",
+    ];
+
+    #[test]
+    fn the_server_connect_is_german_by_default_and_english_with_lang_en_from_the_first_line_to_the_last()
+     {
+        let (de_out, de) = run_connect(
+            Lang::De,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        let (en_out, en) = run_connect(
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        println!("---- stonewave connect (German, the default)\n{de}");
+        println!("---- stonewave --lang en connect\n{en}");
+        assert!(matches!(de_out, Outcome::Done), "{de}");
+        assert!(matches!(en_out, Outcome::Done), "{en}");
+        for want in [
+            "Rechner",
+            "Konto",
+            "Im Browser anmelden, um diesen Server zu verbinden",
+            "Wörter",
+            "Die Seite zeigt dieselben vier Wörter",
+            "Angemeldet",
+            "web-01 mit Acme GmbH verbinden?",
+            "Das macht einen Schlüssel für diesen Server",
+            "Registriert",
+            "Vorprüfung",
+            "Verbunden. Wave zeigt diesen Server innerhalb einer Minute.",
+            "`sudo stonewave revoke` schließt sie für immer",
+        ] {
+            assert!(de.contains(want), "{want} missing in:\n{de}");
+        }
+        for want in [
+            "host",
+            "Sign in to connect this server",
+            "Words",
+            "Signed in",
+            "Connect web-01 to Acme GmbH?",
+            "Makes a key for this server",
+            "Registered",
+            "Precheck",
+            "Connected. Wave shows this server within a minute.",
+        ] {
+            assert!(en.contains(want), "{want} missing in:\n{en}");
+        }
+        for w in ENGLISH_WORDS {
+            assert!(!de.contains(w), "{w:?} in the German screen:\n{de}");
+        }
+        for w in GERMAN_WORDS {
+            assert!(!en.contains(w), "{w:?} in the English screen:\n{en}");
+        }
+    }
+
+    #[test]
+    fn the_questions_and_the_ends_of_the_server_connect_follow_the_language() {
+        // nobody to ask: the question is shown with the hint of the language, the answer is no
+        let (out, de) = run_connect(Lang::De, signed_in(), vec![], false, false);
+        assert!(matches!(out, Outcome::Declined), "{de}");
+        assert!(de.contains("Verbinden?"), "{de}");
+        assert!(de.contains("j ja"), "{de}");
+        assert!(de.contains("n nein"), "{de}");
+        assert!(de.contains("Es wurde nichts geändert."), "{de}");
+        assert!(de.contains("Mit --yes verbindest du ohne Frage."), "{de}");
+        let (_, en) = run_connect(Lang::En, signed_in(), vec![], false, false);
+        assert!(en.contains("Connect?"), "{en}");
+        assert!(en.contains("y yes"), "{en}");
+        assert!(en.contains("Nothing was changed."), "{en}");
+
+        // sign in only
+        let (out, de) = run_connect(Lang::De, signed_in(), vec![], false, true);
+        assert!(matches!(out, Outcome::Done));
+        assert!(de.contains("Nur angemeldet"), "{de}");
+        let (_, en) = run_connect(Lang::En, signed_in(), vec![], false, true);
+        assert!(en.contains("Sign-in only"), "{en}");
+
+        // the sign-in is declined, or the code runs out
+        let denied = vec![
+            reply(200, STARTED),
+            reply(400, r#"{"error":"access_denied"}"#),
+        ];
+        let (out, de) = run_connect(Lang::De, denied, vec![], true, false);
+        assert!(matches!(out, Outcome::Declined), "{de}");
+        assert!(de.contains("Nicht verbunden"), "{de}");
+        assert!(
+            de.contains("Auf diesem Server wurde nichts geändert."),
+            "{de}"
+        );
+        let expired = vec![
+            reply(200, STARTED),
+            reply(400, r#"{"error":"expired_token"}"#),
+        ];
+        let (out, de) = run_connect(Lang::De, expired, vec![], true, false);
+        assert!(matches!(out, Outcome::Failed), "{de}");
+        assert!(de.contains("Der Code ist abgelaufen"), "{de}");
+        assert!(de.contains("sudo stonewave connect"), "{de}");
+
+        // the account does not start the sign-in, or Wave does not take the server: plain sentences, never a raw code
+        let (out, de) = run_connect(
+            Lang::De,
+            vec![reply(500, r#"{"error":"boom"}"#)],
+            vec![],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Failed));
+        assert!(de.contains("Das Anmelden ließ sich nicht starten"), "{de}");
+        assert!(de.contains("Das Konto hat abgelehnt"), "{de}");
+        let (out, de) = run_connect(
+            Lang::De,
+            signed_in(),
+            vec![reply(403, r#"{"error":{"code":"forbidden"}}"#)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Failed));
+        assert!(
+            de.contains("Wave hat diesen Server nicht angenommen"),
+            "{de}"
+        );
+        assert!(de.contains("Wave hat abgelehnt"), "{de}");
+        for w in ENGLISH_WORDS {
+            assert!(!de.contains(w), "{w:?} in:\n{de}");
+        }
+        let _ = REF;
     }
 }

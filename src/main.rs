@@ -148,9 +148,9 @@ Optionen:
   -h, --help     Diese Hilfe
   -V, --version  Version
 
-Exit-Codes von doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
+Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
-  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `status --demo` ist davon nicht betroffen: Es zeigt nur erfundene Bilder und läuft überall.
+  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
 Aufnahme (Screenshots und GIFs):
@@ -208,9 +208,9 @@ Options:
   -h, --help     This help
   -V, --version  Version
 
-Exit codes of doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
+Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
-  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `status --demo` is not affected: it only shows made-up screens and runs anywhere.
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
   `stonewave update` uses 3 for \"refused\".
 
 Recording (screenshots and GIFs):
@@ -497,7 +497,10 @@ fn server_gate(args: &Args, lang: Lang) -> Option<ExitCode> {
     let schema = match args.command {
         Command::Doctor if args.health => Some(health_checks::SCHEMA),
         // `doctor` and `status` have no schema name yet
-        Command::Doctor | Command::Status | Command::Setup | Command::Revoke => None,
+        // `connect` (also `--sign-in-only`, which only proves the sign-in of a server) is for a Linux server; `connect --demo` is for any machine
+        Command::Doctor | Command::Status | Command::Setup | Command::Revoke | Command::Connect => {
+            None
+        }
         Command::ServerUpdates => Some(updates::SCHEMA),
         _ => return None,
     };
@@ -658,6 +661,11 @@ fn main() -> ExitCode {
         if req.agents {
             return agent::menu::main(false, lang);
         }
+        // a bare `stonewave` with nobody at a terminal used to fall through to `connect`. On a PC that is no server command: the plain start
+        // page is what a person who pipes it wants (exit 0), like `--plain`
+        if platform::Os::current() != platform::Os::Linux {
+            return agent::menu::start_main(lang);
+        }
     }
     let args = match parse(raw, lang) {
         Ok(a) => a,
@@ -786,7 +794,7 @@ fn main() -> ExitCode {
                 yes: args.yes,
                 trust: Vec::new(),
             };
-            let trust = match flow::load_trust_files(&mut term, &args.trust_files) {
+            let trust = match flow::load_trust_files(&mut term, &args.trust_files, lang) {
                 Ok(t) => t,
                 Err(()) => return ExitCode::from(2),
             };
@@ -797,6 +805,7 @@ fn main() -> ExitCode {
                 &account,
                 &http,
                 (!args.sign_in_only).then_some(&enrol),
+                lang,
             )
         }
         Command::Status if args.demo => flow::status(&mut term, &host),
@@ -983,8 +992,8 @@ mod tests {
         };
         assert_eq!(words(de), words(en));
         // `status --demo` is not under the "not a server" rule, said in both languages
-        assert!(de.contains("`status --demo` ist davon nicht betroffen"));
-        assert!(en.contains("`status --demo` is not affected"));
+        assert!(de.contains("`connect --demo` und `status --demo` sind davon nicht betroffen"));
+        assert!(en.contains("`connect --demo` and `status --demo` are not affected"));
         assert!(de.contains("--lang <de|en>") && en.contains("--lang <de|en>"));
     }
     #[test]

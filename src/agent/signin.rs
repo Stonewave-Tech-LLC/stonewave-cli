@@ -316,7 +316,7 @@ fn wave_address(o: &Opts, grant: Option<&str>, lang: Lang) -> Result<Account, St
 }
 
 /// One plain sentence (German unless `--lang en`) for whatever the account refused or did wrong while signing in; never a raw code.
-fn account_sentence(e: &ConnectError, lang: Lang) -> String {
+pub(super) fn account_sentence(e: &ConnectError, lang: Lang) -> String {
     match e {
         ConnectError::Network(_) => lang.pick("Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.", "The account cannot be reached right now. Check your connection and try again.").into(),
         ConnectError::Server(c) if c == "wave_url_not_configured" => lang.pick("Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet.", "Signing in does not work right now: the server is not fully set up yet.").into(),

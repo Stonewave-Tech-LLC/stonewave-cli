@@ -146,11 +146,39 @@ pub fn frame(mode: ColorMode, crest: Option<f32>) -> Vec<String> {
     lines
 }
 
-/// "server setup for your dev agent" and the version, right-aligned under the banner.
+/// Set by the agent screens: the banner then talks about connecting an agent, not about a server.
+static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`show`] for the agent screens (`agent connect`, `login`).
+pub fn show_agent(term: &mut Term) -> Result<()> {
+    AGENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = show(term);
+    AGENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+/// What the banner says under the name: German when the run is German (`crate::ui::german`, set by the commands that speak one language).
+fn tagline() -> &'static str {
+    if AGENT.load(std::sync::atomic::Ordering::Relaxed) {
+        if crate::ui::german() {
+            "Agent mit Wave verbinden"
+        } else {
+            "Connect an agent to Wave"
+        }
+    } else if crate::ui::german() {
+        "Server einrichten für deinen Dev-Agenten"
+    } else {
+        "server setup for your dev agent"
+    }
+}
+
+/// The tagline and the version, right-aligned under the banner.
 fn subtitle(mode: ColorMode) -> String {
-    let left = "server setup for your dev agent";
+    let left = tagline();
     let right = format!("v{VERSION}");
-    let gap = WIDTH.saturating_sub(left.len() + right.len()).max(1);
+    let gap = WIDTH
+        .saturating_sub(left.chars().count() + right.len())
+        .max(1);
     mode.fg(pal::GREY, &format!("{left}{}{right}", " ".repeat(gap)))
 }
 
@@ -181,7 +209,7 @@ fn with_margin(lines: Vec<String>) -> Vec<String> {
 pub fn show(term: &mut Term) -> Result<()> {
     let mode = term.mode();
     if !fits(term) {
-        term.line(&compact(mode, "server setup for your dev agent"));
+        term.line(&compact(mode, tagline()));
         return Ok(());
     }
 
