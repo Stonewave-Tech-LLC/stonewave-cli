@@ -132,7 +132,6 @@ fn the_other_server_commands_still_say_exit_4() {
         &["doctor", "--health"][..],
         &["doctor", "--health", "--json"],
         &["setup", "--dry-run"],
-        &["revoke", "--dry-run"],
         &["server", "updates"],
         &["server", "logs"],
     ] {

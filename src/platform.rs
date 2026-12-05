@@ -86,7 +86,7 @@ impl Os {
 }
 
 /// Whether plain `doctor` (and `server check`) runs here with its own checks of a PC, instead of the calm sentence: on Windows, yes.
-/// Everything else of the server commands (`doctor --health`, `setup`, `revoke`, `server updates`, `server logs`)
+/// Everything else of the server commands (`doctor --health`, `setup`, `server updates`, `server logs`)
 /// is still [`gate`]d there, and a Mac is gated for all of them (no build and no test machine yet).
 pub fn has_pc_doctor(os: &Os) -> bool {
     matches!(os, Os::Windows)
@@ -107,6 +107,12 @@ pub fn has_pc_status(os: &Os) -> bool {
 /// Whether `daemon` runs here as the background part of a PC ("PC mode": it reports health and takes nothing in) instead of the calm
 /// sentence: on Windows, yes. A Mac is gated for it like for everything else. (`agent-shell` has no meaning on a PC: it stays gated there.)
 pub fn has_pc_daemon(os: &Os) -> bool {
+    matches!(os, Os::Windows)
+}
+
+/// Whether `revoke` runs here as the disconnect of a PC instead of the calm sentence: on Windows, yes. It ends and removes the background
+/// task of the current user and needs no administrator rights and no internet; a Mac is gated like for everything else.
+pub fn has_pc_revoke(os: &Os) -> bool {
     matches!(os, Os::Windows)
 }
 

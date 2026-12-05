@@ -43,13 +43,11 @@ fn os_name() -> &'static str {
 }
 
 /// Every command that is gated on a PC or a Mac, except the ones that are not gated on Windows (see [`commands`]).
-const GATED: [&[&str]; 9] = [
+const GATED: [&[&str]; 7] = [
     &["doctor", "--health"],
     &["setup", "--dry-run"],
-    &["revoke", "--dry-run"],
     &["server", "health"],
     &["server", "setup", "--dry-run"],
-    &["server", "revoke", "--dry-run"],
     &["server", "updates"],
     &["server", "logs"],
     &["server", "logs", "nginx", "--since", "2h", "--errors"],
@@ -60,6 +58,15 @@ const GATED: [&[&str]; 9] = [
 /// would talk to the live account. On Windows the gate is covered by the unit tests of `main.rs`.)
 fn commands() -> Vec<&'static [&'static str]> {
     let mut v: Vec<&[&str]> = GATED.to_vec();
+    // `revoke` disconnects the PC on Windows (`pc_revoke.rs`); a device of a server is a Linux thing and is gated there
+    if cfg!(windows) {
+        v.push(&["revoke", "--dry-run", "--device", "x"]);
+    } else {
+        v.extend([
+            &["revoke", "--dry-run"][..],
+            &["server", "revoke", "--dry-run"],
+        ]);
+    }
     if !cfg!(windows) {
         v.extend([
             &["doctor"][..],

@@ -70,7 +70,7 @@ There is no root, systemd, OpenSSH, clock or firewall check on a PC. The exit co
 
 **On a Windows PC, `connect` runs** (also `connect --sign-in-only`). It needs no administrator rights and sets up nothing of the Linux server (no users, no SSH, no service). It does what the Linux connect does first: the device-code sign-in in the browser, then, after a question (`--yes` skips it), enrolling the PC with Wave under the name of the PC and "Windows 11 (26300)" (the version and build, at most 80 characters). The PC's own key and its identity are kept in `%LOCALAPPDATA%\stonewave\server\` (`server.key`, `server.json`; never the roaming `%APPDATA%`), and **only your account is in their access list**: the folder and both files get exactly your account through `icacls`, and SYSTEM and the Administrators group are taken out explicitly (by SID, so it works on every language of Windows).
 
-After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of your user** (from a task definition, `RunLevel LeastPrivilege`, no elevation, no administrator rights) that starts at your logon and runs a small hidden PowerShell wrapper. The wrapper starts the installed `stonewave.exe daemon` (the absolute path of the program that ran `connect`), waits 20 seconds after it ended and starts it again, and records its own process id and the daemon's (with start times, no secrets) so that `revoke` (a later step) can end exactly those two. It stops for good when the daemon exits with 78 (Wave cut the PC off), when the file `revoked` is there, and when the daemon exits with 0 after writing it. Then `connect` waits up to about 15 seconds for the line to Wave and says what is true: "Der PC ist online in Wave." (online as long as you are signed in to Windows), or that the PC is still connecting and that `stonewave doctor` shows whether the task runs. If the task cannot be made, the PC stays enrolled, the key stays, and `connect` says so calmly; run `connect` again, which then only sets up the task. A PC that is connected already is not enrolled twice: `connect` reuses the key (no sign-in) and only makes the task again (a PC that Wave cut off, marker `revoked`, is enrolled anew). If Wave has not switched server connections on for the company (error `relay_not_enabled`), `connect` says so in one sentence at enrolment, and the daemon says it (once, in its log) and in `doctor`'s `task` check when the line is refused later.
+After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of your user** (from a task definition, `RunLevel LeastPrivilege`, no elevation, no administrator rights) that starts at your logon and runs a small hidden PowerShell wrapper. The wrapper starts the installed `stonewave.exe daemon` (the absolute path of the program that ran `connect`), waits 20 seconds after it ended and starts it again, and records its own process id and the daemon's (with start times, no secrets) so that `revoke` can end exactly those two. It stops for good when the daemon exits with 78 (Wave cut the PC off), when the file `revoked` is there, and when the daemon exits with 0 after writing it. Then `connect` waits up to about 15 seconds for the line to Wave and says what is true: "Der PC ist online in Wave." (online as long as you are signed in to Windows), or that the PC is still connecting and that `stonewave doctor` shows whether the task runs. If the task cannot be made, the PC stays enrolled, the key stays, and `connect` says so calmly; run `connect` again, which then only sets up the task. A PC that is connected already is not enrolled twice: `connect` reuses the key (no sign-in) and only makes the task again (a PC that Wave cut off, marker `revoked`, is enrolled anew). If Wave has not switched server connections on for the company (error `relay_not_enabled`), `connect` says so in one sentence at enrolment, and the daemon says it (once, in its log) and in `doctor`'s `task` check when the line is refused later.
 
 **On a Windows PC, `status` runs.** `stonewave status` (also `stonewave server status`) shows the real state of this PC, in calm German (`--lang en` for English), read only: it reads the files of the PC and asks Windows whether the task `Stonewave-PC` exists, and talks to nobody. It shows, in this order:
 
@@ -87,13 +87,44 @@ After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of yo
 |---|---|
 | `server\server.key`, `server\server.json` | the key and the identity (`connect`) |
 | `server\tunnel.json`, `server\health.json` | the state of the line and the last report (the daemon) |
-| `server\revoked` | marker: Wave cut this PC off (the daemon ended with 78). At start the daemon sees it, logs one line and exits 0 without connecting; `connect` removes it when the PC is connected anew |
+| `server\revoked` | marker: Wave cut this PC off (the daemon ended with 78), or you disconnected it with `revoke` (its text starts with "Stopped by you"). At start the daemon sees it, logs one line and exits 0 without connecting; `connect` removes it |
 | `server\stonewave-pc.ps1`, `.task.xml`, `.pids.json` | the wrapper, the task definition, the record of the process ids |
+| `logs\audit.jsonl` | the audit log of `connect` and `revoke`, append only, never a secret |
 | `logs\stonewaved.log` | the log of the daemon, in a private folder (same rights as the key folder). About 1 MB; then it is moved to `stonewaved.log.old` (once; one older file is kept) and a new one starts. Never a key, token or signed header |
 
 The health report of a PC has the shape of the one of a server (`docs/relay-protocol.md`), with what exists on a PC: the metrics `disk_free_mb`, `disk_total_mb`, `mem_available_mb` (`GlobalMemoryStatusEx`), `mem_total_mb`, `uptime_s` (`GetTickCount64`); no `load1` and no `updates` (nothing is faked, an unreadable value is left out); `units` is empty; the checks are the ones of `doctor` on a PC plus `reboot_required` (the two registry keys of a pending restart, opened read only) and `task`. A test builds a real frame and checks it against the rules Wave applies when it rebuilds a frame.
 
-Still exit code 4 on a Windows PC: `doctor --health`, `setup`, `revoke`, `server updates`, `server logs` (they come in the next steps) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect` and `daemon` included.
+Still exit code 4 on a Windows PC: `doctor --health`, `setup`, `server updates`, `server logs` (they come in the next steps), `revoke --device` (an admin device of a Linux server) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect` and `daemon` included.
+
+### Disconnecting a Windows PC: `revoke`
+
+`stonewave revoke` takes the PC offline in one step. It needs no administrator rights and **no internet**: nothing in it talks to anybody. It looks first (is the PC connected, does the task `Stonewave-PC` exist, is the background part running according to the record of process ids). If nothing is there it says so calmly and exits 0. Otherwise it says in plain words what will happen and asks (`n` or Enter is no; `--yes` skips the question, `--dry-run` only shows the plan). Then, in this order, one line per step (`✓` fine, `✗` needs a look):
+
+1. **Sperre** (block): the marker file `server\revoked` is written first, so that a restart of the wrapper cannot bring the daemon back.
+2. **Aufgabe beenden**: `schtasks /End /TN Stonewave-PC`.
+3. **Hintergrundteil**: the daemon and the wrapper are ended by the process ids and start times the wrapper recorded, each checked against its program name first; a process that is not the recorded one is left alone, and nothing is ever ended by its name. Then every recorded process is looked at again, ended by this run or not; "no answer from PowerShell" counts as unknown, not as gone. If one may still be running the row says so with its PID, the final line says plainly that the PC will not come back by itself (the block is set) but a process may still run, and the exit code is 1. A question to Windows that fails (for example access denied) is never taken as "no task": only a list of all tasks without the name means that, so it works in every Windows language. A state `revoked` in `tunnel.json` counts as Wave's cut-off even without the marker, for `revoke` and for `connect`.
+4. **Aufgabe entfernen**: `schtasks /Delete /TN Stonewave-PC /F`.
+5. **Zustand**: `tunnel.json` says "stopped" with the reason `revoked_local`, so `status` says "von dir getrennt" (disconnected by you), the menu says the same, and `status --json` shows `line.reason: "revoked_local"` and `access_revoked: true`.
+
+Exit 0 when everything is gone, 1 with "Nicht ganz getrennt" when a step needs a look (for example a process that is still alive after a short wait). Running it again is safe.
+
+```
+  ◆ Diesen PC von Wave trennen?
+    Hintergrundaufgabe: Stonewave-PC · da
+    Hintergrundteil: läuft
+  ...
+    ✓ Sperre            gesetzt: Ohne `stonewave connect` startet nichts neu
+    ✓ Aufgabe beenden   Stonewave-PC beendet
+    ✓ Hintergrundteil   2 Prozess(e) beendet, nur die gemerkten
+    ✓ Aufgabe entfernen Stonewave-PC entfernt
+    ✓ Zustand           „von dir getrennt“
+
+  Der PC ist getrennt. Er bleibt es, bis du `stonewave connect` startest.
+```
+
+**What stays:** the key and `server.json` (as on Linux), the logs and the audit log. `stonewave connect` clears the marker, makes the task again and starts it: the PC is back with the same key and no new sign-in (a PC that **Wave** cut off has a dead key and is enrolled anew; revoke does not overwrite Wave's marker). **What it does not do:** it does not tell Wave. The PC just stops reporting and Wave shows it offline; the key stays valid at Wave until you remove the PC there. It is not a lock against somebody with your Windows account, who can run `connect` again.
+
+**Audit log.** Every step of `connect` and `revoke` on a PC is one JSON line in `%LOCALAPPDATA%\stonewave\logs\audit.jsonl` (`ts`, `event`, `result` `ok` or `attention`, a short English `detail`, `by`). Lines are only appended; nothing removes the file, and `revoke` leaves it. It never holds a key, token or signed header. If it cannot be written, `revoke` still does its work and says so in an extra row, with exit 1.
 
 **Not proven yet.** The PC path has been tested with made-up servers, the real Windows functions, a real PowerShell running the wrapper against a stand-in program, and the XML and `schtasks` arguments as text. It has **not** been run against the live Wave and **not** as a real scheduled task started by a real logon and a reboot; that waits for the Wave server (the relay must be switched on for the company) and a release check with a person at the PC. Windows 11 on x86_64 is the only system looked at.
 

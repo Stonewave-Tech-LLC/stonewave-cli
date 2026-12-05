@@ -118,6 +118,70 @@ pub fn mark_revoked(layout: &Layout, now: u64) -> io::Result<()> {
     )
 }
 
+/// What the marker says when the user cut this PC off with `stonewave revoke` (not Wave): `connect` then reuses the key.
+pub const LOCAL_MARKER_PREFIX: &str = "Stopped by you";
+
+/// Writes the marker of a revoke by the user. It is the same file as Wave's marker (the wrapper stops on either), but it says who
+/// did it, so that `status` can say "von dir getrennt" and `connect` knows the key is still good.
+pub fn mark_stopped_by_user(layout: &Layout, now: u64) -> io::Result<()> {
+    fs::create_dir_all(&layout.server)?;
+    fs::write(
+        layout.revoked(),
+        format!(
+            "{LOCAL_MARKER_PREFIX} (stonewave revoke) at {now} (unix time). Run `stonewave connect` to connect it again.
+"
+        ),
+    )
+}
+
+/// Whether the marker is there and was written by `revoke` of the user (not by the daemon after Wave cut the PC off).
+pub fn is_stopped_by_user(layout: &Layout) -> bool {
+    fs::read_to_string(layout.revoked()).is_ok_and(|t| t.starts_with(LOCAL_MARKER_PREFIX))
+}
+
+/// Whether Wave cut the PC in the server folder `server` off: its marker is there (and is not the user's own), or `tunnel.json` says
+/// `revoked` (the daemon got 78 but could not write the marker). The key is dead then: `connect` must enrol anew.
+pub fn wave_cut_off_in(server: &Path) -> bool {
+    let marker = server.join(REVOKED_FILE);
+    if marker.exists()
+        && !fs::read_to_string(&marker).is_ok_and(|t| t.starts_with(LOCAL_MARKER_PREFIX))
+    {
+        return true;
+    }
+    fs::read_to_string(server.join(TUNNEL_FILE))
+        .ok()
+        .and_then(|t| TunnelNote::parse(&t))
+        .is_some_and(|n| n.state == "revoked")
+}
+
+/// [`wave_cut_off_in`] for the folders of a PC.
+pub fn wave_cut_off(layout: &Layout) -> bool {
+    wave_cut_off_in(&layout.server)
+}
+
+/// The reason the state file carries after `stonewave revoke`.
+pub const REASON_REVOKED_LOCAL: &str = "revoked_local";
+
+/// Writes `tunnel.json` as `revoke` leaves it: the line is stopped, by the user. Written whole and atomically (the daemon is ended
+/// before this is called, so nobody writes it at the same time).
+pub fn write_stopped_by_user(layout: &Layout, now: u64) -> io::Result<()> {
+    fs::create_dir_all(&layout.server)?;
+    let v = serde_json::json!({
+        "state": STATE_STOPPED,
+        "reason": REASON_REVOKED_LOCAL,
+        "detail": "stopped by you with `stonewave revoke`",
+        "ts": now,
+    });
+    atomic_write(
+        &layout.tunnel(),
+        (v.to_string()
+            + "
+")
+        .as_bytes(),
+        0o600,
+    )
+}
+
 /// Removes the marker (a new `connect` makes a new key, so the old cut-off does not apply any more).
 pub fn clear_revoked(layout: &Layout) -> io::Result<()> {
     match fs::remove_file(layout.revoked()) {
@@ -216,6 +280,8 @@ pub struct TunnelNote {
     pub state: String,
     pub detail: String,
     pub ts: u64,
+    /// Why the line is stopped, when the writer said so (`revoked_local`); empty otherwise.
+    pub reason: String,
 }
 
 impl TunnelNote {
@@ -229,7 +295,17 @@ impl TunnelNote {
                 .unwrap_or("")
                 .to_owned(),
             ts: v.get("ts").and_then(Value::as_u64).unwrap_or(0),
+            reason: v
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
         })
+    }
+
+    /// The user ended the line with `stonewave revoke`.
+    pub fn is_stopped_by_user(&self) -> bool {
+        self.is_stopped() && self.reason == REASON_REVOKED_LOCAL
     }
 
     /// The daemon ended for good because of the settings of this PC (an unusable relay address); `connect` sets it up again.
@@ -453,6 +529,8 @@ pub trait Background {
     fn wait_online(&self, since: u64) -> Line;
     /// The marker is removed (a new `connect` made a new key).
     fn clear_revoked(&self) -> io::Result<()>;
+    /// One line of the audit log of this PC. A log that cannot be written never stops a connect.
+    fn audit(&self, _event: &str, _result: crate::pc_audit::Verdict, _detail: &str) {}
 }
 
 /// The real background part: the scheduled task of this user.
@@ -500,6 +578,15 @@ impl Background for RealBackground<'_> {
     fn clear_revoked(&self) -> io::Result<()> {
         clear_revoked(&self.layout)
     }
+
+    fn audit(&self, event: &str, result: crate::pc_audit::Verdict, detail: &str) {
+        let _ = crate::pc_audit::Audit::new(&self.layout).append(
+            crate::daemon::now_secs(),
+            event,
+            result,
+            detail,
+        );
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -512,6 +599,47 @@ mod tests {
 
     fn layout(dir: &TempDir) -> Layout {
         Layout::in_local(dir.path())
+    }
+
+    #[test]
+    fn the_marker_of_the_user_and_the_marker_of_wave_are_told_apart() {
+        let dir = TempDir::new("marker-kinds");
+        let l = layout(&dir);
+        assert!(!is_stopped_by_user(&l));
+        mark_revoked(&l, 1).unwrap();
+        assert!(is_revoked(&l) && !is_stopped_by_user(&l));
+        mark_stopped_by_user(&l, 2).unwrap();
+        assert!(is_revoked(&l) && is_stopped_by_user(&l));
+        clear_revoked(&l).unwrap();
+        assert!(!is_revoked(&l));
+        write_stopped_by_user(&l, 3).unwrap();
+        let note = TunnelNote::parse(&fs::read_to_string(l.tunnel()).unwrap()).unwrap();
+        assert!(note.is_stopped() && note.is_stopped_by_user());
+        assert_eq!(note.ts, 3);
+        // the daemon's own "stopped" (unusable address) is not the user's
+        let other = TunnelNote::parse(r#"{"state":"stopped","detail":"x","ts":1}"#).unwrap();
+        assert!(other.is_stopped() && !other.is_stopped_by_user());
+    }
+
+    #[test]
+    fn the_real_background_part_writes_audit_lines_of_connect() {
+        let dir = TempDir::new("bg-audit");
+        let bg = RealBackground {
+            layout: layout(&dir),
+            exe: PathBuf::from("C:\\x\\stonewave.exe"),
+            user: "ada".into(),
+            exec: &Fake::new(&[]),
+            wait: Duration::ZERO,
+        };
+        bg.audit("connect.start", crate::pc_audit::Verdict::Ok, "");
+        bg.audit(
+            "connect.line",
+            crate::pc_audit::Verdict::Attention,
+            "not up yet",
+        );
+        let text = fs::read_to_string(layout(&dir).logs.join("audit.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("connect.line") && text.contains("not up yet"));
     }
 
     #[test]

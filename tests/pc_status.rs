@@ -289,7 +289,6 @@ fn the_other_commands_are_still_gated_and_the_demo_still_runs() {
     for args in [
         &["doctor", "--health"][..],
         &["setup", "--dry-run"],
-        &["revoke", "--dry-run"],
         &["server", "updates"],
         &["server", "logs"],
     ] {

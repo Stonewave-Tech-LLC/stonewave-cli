@@ -75,6 +75,7 @@ pub const SIGN_OUT: &str = "Abmelden …";
 
 // server area
 pub const SRV_CONNECT: &str = "Verbinden …";
+pub const SRV_DISCONNECT: &str = "Trennen …";
 pub const SRV_CHECK: &str = "Prüfen";
 pub const SRV_STATE_PC: &str = "Zustand";
 pub const SRV_HEALTH: &str = "Gesundheit";

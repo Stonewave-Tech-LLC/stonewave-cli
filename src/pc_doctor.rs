@@ -187,7 +187,16 @@ fn task(p: &dyn Probe) -> Finding {
             "noch nicht nötig · dieser PC ist nicht verbunden",
         );
     }
-    if server_file(p, REVOKED_FILE).is_some_and(|f| p.exists(&f)) {
+    if let Some(marker) = server_file(p, REVOKED_FILE).filter(|f| p.exists(f)) {
+        if p.read(&marker)
+            .is_some_and(|t| t.starts_with(crate::pc_service::LOCAL_MARKER_PREFIX))
+        {
+            return found(
+                Level::Info,
+                "stopped · you disconnected this PC with `stonewave revoke`; `stonewave connect` connects it again",
+                "angehalten · du hast diesen PC mit `stonewave revoke` getrennt; `stonewave connect` verbindet ihn wieder",
+            );
+        }
         return found(
             Level::Info,
             "stopped · Wave cut this PC off; `stonewave connect` connects it again",

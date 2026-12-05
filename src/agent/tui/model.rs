@@ -1346,6 +1346,27 @@ impl App {
                 );
                 vec![]
             }
+            // the same: the menu says first what happens, and the question has "Nein" as the answer that Enter gives
+            ServerWhat::Disconnect => {
+                self.confirm(
+                    "Diesen PC von Wave trennen?".into(),
+                    vec![
+                        "Dieser PC wird von Wave getrennt.".into(),
+                        String::new(),
+                        "Er meldet sich dann nicht mehr; Wave zeigt ihn offline.".into(),
+                        "Die Hintergrundaufgabe `Stonewave-PC` wird beendet und entfernt (nur sie, nur die gemerkten Prozesse).".into(),
+                        "Der Schlüssel bleibt auf diesem PC. `stonewave connect` verbindet ihn wieder, ohne neue Anmeldung.".into(),
+                        "Das geht ohne Internet und ohne Administrator-Rechte.".into(),
+                        String::new(),
+                        "Soll das Menü `stonewave revoke --yes` jetzt starten? Du hast hier schon gefragt, der Befehl fragt nicht noch einmal.".into(),
+                    ],
+                    Effect::Interactive {
+                        args: vec!["revoke".into(), "--yes".into()],
+                    },
+                    Await::ServerRan("Das Trennen ist beendet."),
+                );
+                vec![]
+            }
             ServerWhat::Check => self.capture(
                 entry.title,
                 words(&["doctor", "--json"]),
@@ -2759,6 +2780,8 @@ pub fn engine_rows() -> Vec<Engine> {
 pub enum ServerWhat {
     /// On a Windows PC only: `stonewave connect`.
     Connect,
+    /// On a Windows PC only: `stonewave revoke --yes` (the page asked first).
+    Disconnect,
     Check,
     Health,
     Updates,
@@ -2840,8 +2863,8 @@ pub const SERVER_ENTRIES: [ServerEntry; 7] = [
     },
 ];
 
-/// The entries of the server area of a Windows PC: only what works there. No Linux setup, no revoke (that comes with its own step).
-pub const PC_ENTRIES: [ServerEntry; 3] = [
+/// The entries of the server area of a Windows PC: only what works there. No Linux setup and no Linux revoke; "Trennen" is the revoke of a PC.
+pub const PC_ENTRIES: [ServerEntry; 4] = [
     ServerEntry {
         what: ServerWhat::Connect,
         label: crate::agent::words::SRV_CONNECT,
@@ -2865,6 +2888,14 @@ pub const PC_ENTRIES: [ServerEntry; 3] = [
         typed: "status",
         needs_root: false,
         about: "Ist dieser PC in Wave online, und läuft die Hintergrundaufgabe? Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Disconnect,
+        label: crate::agent::words::SRV_DISCONNECT,
+        title: "Trennen",
+        typed: "revoke",
+        needs_root: false,
+        about: "Trennt diesen PC von Wave: Die Hintergrundaufgabe wird beendet und entfernt, der Schlüssel bleibt. Zuerst siehst du, was passiert.",
     },
 ];
 

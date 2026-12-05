@@ -104,6 +104,8 @@ pub enum LineState {
     NotConnected,
     /// Wave cut this PC off (the marker, or the state `revoked`).
     CutOff,
+    /// The user ended the line with `stonewave revoke` (the key stays; `connect` brings the PC back).
+    StoppedByYou,
     /// The background part ended for good because of the settings of this PC; the text is what it wrote.
     Stopped(String),
     /// Wave refuses the line because the company has no server connections switched on.
@@ -132,6 +134,9 @@ pub fn line_state(i: &Inputs) -> LineState {
     if i.cut_off || t.state == "revoked" {
         return LineState::CutOff;
     }
+    if t.is_stopped_by_user() {
+        return LineState::StoppedByYou;
+    }
     if t.is_stopped() {
         return LineState::Stopped(t.detail.clone());
     }
@@ -155,6 +160,7 @@ pub enum Brief {
     Connecting,
     Stopped,
     CutOff,
+    StoppedByYou,
     Offline,
     NoReport,
 }
@@ -172,6 +178,8 @@ impl Brief {
             (Brief::Stopped, Lang::En) => "stopped",
             (Brief::CutOff, Lang::De) => "von Wave getrennt",
             (Brief::CutOff, Lang::En) => "cut off by Wave",
+            (Brief::StoppedByYou, Lang::De) => "von dir getrennt",
+            (Brief::StoppedByYou, Lang::En) => "disconnected by you",
             (Brief::Offline, Lang::De) => "offline",
             (Brief::Offline, Lang::En) => "offline",
             (Brief::NoReport, Lang::De) => "noch keine Meldung",
@@ -184,6 +192,7 @@ pub fn brief(i: &Inputs) -> Brief {
     match line_state(i) {
         LineState::NotConnected => Brief::NotConnected,
         LineState::CutOff => Brief::CutOff,
+        LineState::StoppedByYou => Brief::StoppedByYou,
         LineState::Stopped(_) => Brief::Stopped,
         LineState::Online { .. } => Brief::Online,
         LineState::NotEnabled | LineState::Connecting(_) => Brief::Connecting,
@@ -200,15 +209,33 @@ fn read_json(path: &std::path::Path) -> Option<Value> {
 
 /// The files of the PC, without asking Windows for anything (cheap: the menu uses it). `None` when `LOCALAPPDATA` is not known.
 pub fn read_files(layout: &Layout, now: u64) -> Inputs {
+    // the marker of `stonewave revoke` is the user's own: it is not Wave cutting the PC off, and it says so even when the state file does not
+    let by_user = crate::pc_service::is_stopped_by_user(layout);
+    let tunnel = std::fs::read_to_string(layout.tunnel())
+        .ok()
+        .and_then(|t| TunnelNote::parse(&t));
+    let tunnel = match tunnel {
+        Some(t) if by_user && !t.is_stopped_by_user() && t.state != "revoked" => Some(TunnelNote {
+            state: crate::pc_service::STATE_STOPPED.into(),
+            detail: "stopped by you with `stonewave revoke`".into(),
+            ts: t.ts,
+            reason: crate::pc_service::REASON_REVOKED_LOCAL.into(),
+        }),
+        None if by_user => Some(TunnelNote {
+            state: crate::pc_service::STATE_STOPPED.into(),
+            detail: "stopped by you with `stonewave revoke`".into(),
+            ts: 0,
+            reason: crate::pc_service::REASON_REVOKED_LOCAL.into(),
+        }),
+        other => other,
+    };
     Inputs {
         now,
         identity: std::fs::read_to_string(layout.server.join(IDENTITY_FILE))
             .ok()
             .and_then(|t| Identity::parse(&t)),
-        cut_off: crate::pc_service::is_revoked(layout),
-        tunnel: std::fs::read_to_string(layout.tunnel())
-            .ok()
-            .and_then(|t| TunnelNote::parse(&t)),
+        cut_off: crate::pc_service::is_revoked(layout) && !by_user,
+        tunnel,
         health: read_json(&layout.health()),
         task: None,
     }
@@ -222,7 +249,7 @@ pub fn brief_now() -> Option<Brief> {
 
 /// The PowerShell that asks whether the two recorded processes are still the ones that were recorded (same id AND same start time).
 /// It reads and ends nothing. It prints `wrapper=alive|gone child=alive|gone`.
-fn alive_script(rec: &winproc::PidFile) -> String {
+pub(crate) fn alive_script(rec: &winproc::PidFile) -> String {
     let (cpid, cstart) = rec
         .child
         .as_ref()
@@ -240,7 +267,7 @@ fn alive_script(rec: &winproc::PidFile) -> String {
     )
 }
 
-fn any_alive(out: &Output) -> bool {
+pub(crate) fn any_alive(out: &Output) -> bool {
     out.ok && out.stdout.contains("=alive")
 }
 
@@ -379,6 +406,17 @@ fn line_text(m: ColorMode, i: &Inputs, lang: Lang) -> String {
                 "`stonewave connect` connects the PC again"
             ))
         ),
+        LineState::StoppedByYou => format!(
+            "{}  {}",
+            m.fg_bold(
+                pal::AMBER,
+                lang.pick("von dir getrennt", "disconnected by you")
+            ),
+            grey(lang.pick(
+                "`stonewave connect` verbindet den PC wieder",
+                "`stonewave connect` connects the PC again"
+            ))
+        ),
         LineState::Stopped(why) => format!(
             "{}  {}",
             m.fg(pal::AMBER, lang.pick("angehalten", "stopped")),
@@ -432,7 +470,10 @@ fn line_text(m: ColorMode, i: &Inputs, lang: Lang) -> String {
 
 /// The value of the row "Hintergrundaufgabe".
 fn task_text(m: ColorMode, i: &Inputs, lang: Lang) -> String {
-    let stopped_for_good = matches!(line_state(i), LineState::CutOff | LineState::Stopped(_));
+    let stopped_for_good = matches!(
+        line_state(i),
+        LineState::CutOff | LineState::StoppedByYou | LineState::Stopped(_)
+    );
     match i.task {
         Some(TaskState::Running) => m.fg_bold(pal::GREEN, lang.pick("läuft", "running")),
         Some(TaskState::NotRunning) if stopped_for_good => {
@@ -443,6 +484,13 @@ fn task_text(m: ColorMode, i: &Inputs, lang: Lang) -> String {
             lang.pick(
                 "da, läuft aber nicht · sie startet, wenn du dich in Windows anmeldest",
                 "there, but not running · it starts when you sign in to Windows",
+            ),
+        ),
+        Some(TaskState::Missing) if line_state(i) == LineState::StoppedByYou => m.fg(
+            pal::GREY,
+            lang.pick(
+                "entfernt · `stonewave connect` richtet sie neu ein",
+                "removed · `stonewave connect` sets it up again",
             ),
         ),
         Some(TaskState::Missing) => m.fg(
@@ -623,7 +671,7 @@ pub fn report_json(i: &Inputs) -> Value {
         "readable": true,
         "set_up": i.identity.is_some(),
         "connected": false,
-        "access_revoked": i.cut_off || line == LineState::CutOff,
+        "access_revoked": i.cut_off || matches!(line, LineState::CutOff | LineState::StoppedByYou),
         "server": null,
         "line": null,
         "daemon": null,
@@ -649,6 +697,9 @@ pub fn report_json(i: &Inputs) -> Value {
             "ts": t.ts,
             "age_s": i.now.saturating_sub(t.ts),
         });
+        if !t.reason.is_empty() {
+            v["line"]["reason"] = json!(tame(&t.reason, 40));
+        }
     }
     if let Some(task) = i.task {
         v["daemon"] = json!(task.unit_word());
@@ -724,6 +775,7 @@ mod tests {
             state: state.into(),
             detail: detail.into(),
             ts,
+            reason: String::new(),
         })
     }
 
@@ -953,6 +1005,64 @@ mod tests {
         assert!(de.contains("hat sich noch nicht gemeldet"), "{de}");
         assert!(de.contains("noch keiner"), "{de}");
         assert!(text(&i, Lang::En).contains("none yet"));
+    }
+
+    /// `stonewave revoke` by the user: not Wave's cut-off, and the screen says it is the user's own doing.
+    #[test]
+    fn a_pc_the_user_disconnected_says_so_and_is_not_cut_off_by_wave() {
+        let mut i = online();
+        i.tunnel = Some(TunnelNote {
+            state: "stopped".into(),
+            detail: "stopped by you with `stonewave revoke`".into(),
+            ts: NOW - 10,
+            reason: "revoked_local".into(),
+        });
+        i.task = Some(TaskState::Missing);
+        assert_eq!(line_state(&i), LineState::StoppedByYou);
+        assert_eq!(brief(&i), Brief::StoppedByYou);
+        assert_eq!(Brief::StoppedByYou.word(Lang::De), "von dir getrennt");
+        assert_eq!(Brief::StoppedByYou.word(Lang::En), "disconnected by you");
+        let de = text(&i, Lang::De);
+        assert!(de.contains("von dir getrennt"), "{de}");
+        assert!(!de.contains("von Wave getrennt"), "{de}");
+        assert!(
+            de.contains("`stonewave connect` verbindet den PC wieder"),
+            "{de}"
+        );
+        assert!(de.contains("entfernt"), "{de}");
+        let en = text(&i, Lang::En);
+        assert!(
+            en.contains("disconnected by you") && en.contains("removed"),
+            "{en}"
+        );
+        let v = report_json(&i);
+        assert_eq!(v["connected"], false);
+        assert_eq!(v["access_revoked"], true);
+        assert_eq!(v["line"]["state"], "stopped");
+        assert_eq!(v["line"]["reason"], "revoked_local");
+    }
+
+    /// The user's marker is there, but the state file says Wave cut the PC off: Wave's cut-off is the one that is said.
+    #[test]
+    fn wave_s_state_wins_over_the_marker_of_the_user() {
+        let dir = TempDir::new("status-both");
+        let l = Layout::in_local(dir.path());
+        std::fs::create_dir_all(&l.server).unwrap();
+        std::fs::write(
+            l.server.join("server.json"),
+            format!(
+                r#"{{"server_ref":"{REF}","relay":"https://relay.example","company":"acme","name":"office-pc"}}"#
+            ),
+        )
+        .unwrap();
+        crate::pc_service::mark_stopped_by_user(&l, NOW).unwrap();
+        std::fs::write(
+            l.tunnel(),
+            format!(r#"{{"state":"revoked","detail":"x","ts":{NOW}}}"#),
+        )
+        .unwrap();
+        let i = read_files(&l, NOW);
+        assert_eq!(line_state(&i), LineState::CutOff);
     }
 
     #[test]
