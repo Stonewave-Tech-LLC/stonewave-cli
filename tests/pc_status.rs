@@ -289,8 +289,8 @@ fn the_other_commands_are_still_gated_and_the_demo_still_runs() {
     for args in [
         &["doctor", "--health"][..],
         &["setup", "--dry-run"],
-        &["server", "updates"],
-        &["server", "logs"],
+        &["agent-shell"],
+        &["revoke", "--dry-run", "--device", "x"],
     ] {
         assert_eq!(run(&l.0, args).status.code(), Some(4), "{args:?}");
     }

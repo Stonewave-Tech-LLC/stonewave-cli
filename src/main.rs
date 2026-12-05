@@ -15,9 +15,11 @@ mod logs;
 mod pc_audit;
 mod pc_doctor;
 mod pc_health;
+mod pc_logs;
 mod pc_revoke;
 mod pc_service;
 mod pc_status;
+mod pc_updates;
 mod platform;
 mod realsys;
 mod redact;
@@ -115,8 +117,8 @@ Befehle:
                  doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Festplatte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
   agents         Die Coding-Agenten auf diesem Computer (das Menü öffnet sich auf dieser Seite); `stonewave` allein im Terminal öffnet die Startseite mit allen Bereichen
   server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
-                 server updates: Welche Updates warten und ob ein Neustart nötig ist (nur lesen; installiert nichts, zeigt den Befehl, den ein Administrator tippen würde)
-                 server logs [<Dienst>] [--since 1h] [--errors]: Die letzten Log-Zeilen über journalctl (nur lesen, ohne sudo; bis zu 7d und 200 Zeilen)
+                 server updates: Welche Updates warten und ob ein Neustart nötig ist (nur lesen; installiert nichts, zeigt den Befehl, den ein Administrator tippen würde). Auf einem Windows-PC nur: ob ein Neustart nötig ist (Windows Update kümmert sich um die Updates)
+                 server logs [<Dienst>] [--since 1h] [--errors]: Die letzten Log-Zeilen über journalctl (nur lesen, ohne sudo; bis zu 7d und 200 Zeilen). Auf einem Windows-PC die eigenen Dateien des PCs: `stonewaved` (die Hintergrundaufgabe) und `audit` (das Prüfprotokoll), mit geschwärzten Geheimnissen
   connect        Mit deinem Stonewave-Konto anmelden, diesen Server bei Wave eintragen und einrichten (braucht sudo). Auf einem Windows-PC trägt es den PC bei Wave ein, legt den Schlüssel nur für dein Konto ab und startet eine Hintergrundaufgabe deines Benutzers (ohne Administratorrechte): Der PC ist online, solange du in Windows angemeldet bist, meldet jede Minute seinen Zustand und nimmt nichts von Wave an
   setup          Diesen Server einrichten: Agenten-Benutzer, Agenten-SSH, Daemon, Audit-Log (braucht sudo; --dry-run schaut nur)
   revoke         Allen Agenten den Zugang zu diesem Server nehmen, auch ohne Internet (braucht sudo). Auf einem Windows-PC: den PC von Wave trennen (ohne Administratorrechte)
@@ -157,7 +159,7 @@ Optionen:
 Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
   (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). Ausnahme: Auf einem Windows-PC läuft `doctor` (auch `server check`, auch mit --json) mit eigenen Prüfungen und den Exit-Codes 0 und 1;
-  Auch `connect` (und `connect --sign-in-only`), `status` und `daemon` laufen auf einem Windows-PC, als Anmeldung, Zustand und Hintergrundteil des PCs (`status` zeigt dort Verbindung, Hintergrundaufgabe und letzten Bericht dieses PCs). Auch `revoke` läuft dort: Es trennt den PC von Wave in einem Schritt, ohne Administratorrechte und ohne Internet (die Hintergrundaufgabe wird beendet und entfernt, der Schlüssel bleibt; `stonewave connect` verbindet den PC wieder). `doctor --health`, `setup`, `server updates`, `server logs` und `agent-shell` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle.
+  Auch `connect` (und `connect --sign-in-only`), `status` und `daemon` laufen auf einem Windows-PC, als Anmeldung, Zustand und Hintergrundteil des PCs (`status` zeigt dort Verbindung, Hintergrundaufgabe und letzten Bericht dieses PCs). Auch `revoke` läuft dort: Es trennt den PC von Wave in einem Schritt, ohne Administratorrechte und ohne Internet (die Hintergrundaufgabe wird beendet und entfernt, der Schlüssel bleibt; `stonewave connect` verbindet den PC wieder). Ebenso `server logs` und `server updates` (die eigenen Log-Dateien des PCs, und ob ein Neustart nötig ist; Windows Update selbst wird nicht gelesen). `doctor --health`, `setup`, `agent-shell` und `revoke --device` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle.
   `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
@@ -177,8 +179,8 @@ Commands:
                  doctor --health: is this server healthy? (failed units, updates, disk, RAID, SMART, ports; read only, no model)
   agents         The coding agents on this computer (the menu opens on that page); `stonewave` alone on a terminal opens the start page with all areas
   server         Other names for the server commands: check (doctor), health (doctor --health), status, setup, revoke; same options, same exit codes
-                 server updates: which updates wait and whether a reboot is needed (read only; installs nothing, shows the command an admin would type)
-                 server logs [<service>] [--since 1h] [--errors]: the last log lines through journalctl (read only, no sudo; up to 7d and 200 lines)
+                 server updates: which updates wait and whether a reboot is needed (read only; installs nothing, shows the command an admin would type). On a Windows PC only whether a restart is needed (Windows Update looks after the updates)
+                 server logs [<service>] [--since 1h] [--errors]: the last log lines through journalctl (read only, no sudo; up to 7d and 200 lines). On a Windows PC the own files of the PC: `stonewaved` (the background task) and `audit` (the audit log), with secrets blacked out
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo). On a Windows PC it enrols the PC with Wave, keeps the key for your account only and starts a background task of your user (no administrator rights): the PC is online while you are signed in to Windows, reports its state every minute and accepts nothing from Wave
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo). On a Windows PC: disconnect the PC from Wave (no administrator rights)
@@ -219,7 +221,7 @@ Options:
 Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
   (with --json: \"applicable\": false, \"reason\": \"not_linux\"). Exception: on a Windows PC `doctor` (also `server check`, also with --json) runs with checks of its own and exit codes 0 and 1;
-  `connect` (and `connect --sign-in-only`), `status` and `daemon` run on a Windows PC too, as the sign-in, state and background part of the PC (`status` shows the line, the background task and the last report of this PC there). `revoke` runs there too: it disconnects the PC from Wave in one step, without administrator rights and without internet (the background task is ended and removed, the key stays; `stonewave connect` connects the PC again). `doctor --health`, `setup`, `server updates`, `server logs` and `agent-shell` still say exit code 4 there, and a Mac says it for all of them.
+  `connect` (and `connect --sign-in-only`), `status` and `daemon` run on a Windows PC too, as the sign-in, state and background part of the PC (`status` shows the line, the background task and the last report of this PC there). `revoke` runs there too: it disconnects the PC from Wave in one step, without administrator rights and without internet (the background task is ended and removed, the key stays; `stonewave connect` connects the PC again). So do `server logs` and `server updates` (the own log files of the PC, and whether a restart is needed; Windows Update itself is not read). `doctor --health`, `setup`, `agent-shell` and `revoke --device` still say exit code 4 there, and a Mac says it for all of them.
   `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
   `stonewave update` uses 3 for \"refused\".
 
@@ -537,6 +539,8 @@ fn server_gate_in(
         Command::Status if platform::has_pc_status(os) => return None,
         // `revoke` disconnects a Windows PC there (`pc_revoke.rs`); `revoke --device` is for admin devices of a Linux server
         Command::Revoke if platform::has_pc_revoke(os) && args.device.is_none() => return None,
+        // `server updates` asks Windows about a restart there (`pc_updates.rs`)
+        Command::ServerUpdates if platform::has_pc_updates(os) => return None,
         Command::Doctor
         | Command::Status
         | Command::Setup
@@ -552,6 +556,20 @@ fn server_gate_in(
         return None;
     }
     platform::gate(os, args.json, schema, lang, out)
+}
+
+/// The platform check of `server logs`, which asks after its own checks of the command line: a Windows PC reads its own files
+/// (`pc_logs.rs`), everything that is not Linux says the calm sentence. `None` lets the command go on.
+fn logs_gate_in(
+    os: &platform::Os,
+    json: bool,
+    lang: Lang,
+    out: &mut impl std::io::Write,
+) -> Option<u8> {
+    if platform::has_pc_logs(os) {
+        return None;
+    }
+    platform::gate(os, json, Some(logs::SCHEMA), lang, out)
 }
 
 /// `stonewave server logs [<service>] [--since 1h] [--errors] [--json]`. Exit code 0 also when the journal may not be read: that is one
@@ -574,8 +592,13 @@ fn server_logs(args: &Args, lang: Lang) -> ExitCode {
         }
     };
     // the command line is right; now: is this a server at all?
-    if let Some(code) = platform::gate_here(args.json, Some(logs::SCHEMA), lang) {
-        return code;
+    let os = platform::Os::current();
+    if let Some(code) = logs_gate_in(&os, args.json, lang, &mut std::io::stdout().lock()) {
+        return ExitCode::from(code);
+    }
+    // a Windows PC has two log files of its own and no journal: its own reader, its own names
+    if platform::has_pc_logs(&os) {
+        return pc_logs::run(args.unit.as_deref(), since, args.errors, args.json, lang);
     }
     let own_files = [setup::DAEMON_DROPIN, setup::SSHD_DROPIN]
         .iter()
@@ -583,7 +606,7 @@ fn server_logs(args: &Args, lang: Lang) -> ExitCode {
     let parts = logs::local_with_files(
         &doctor::SYSTEM,
         &logs::RealFiles {
-            dir: logs::OWN_LOG_DIR,
+            dir: logs::OWN_LOG_DIR.into(),
         },
         own_files,
         &scope,
@@ -760,6 +783,17 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::from(1)
             };
+        }
+        Command::ServerUpdates if platform::has_pc_updates(&platform::Os::current()) => {
+            let host = flow::Host::detect(args.host, args.os, args.user);
+            let now = daemon::now_secs();
+            let reboot = pc_updates::reboot_pending(&doctor::SYSTEM);
+            if args.json {
+                println!("{}", pc_updates::to_json(&host.name, now, reboot));
+            } else {
+                print!("{}", pc_updates::to_text(&host.name, reboot, lang));
+            }
+            return ExitCode::from(pc_updates::exit_code(reboot));
         }
         Command::ServerUpdates => {
             let host = flow::Host::detect(args.host, args.os, args.user);
@@ -1177,8 +1211,6 @@ mod tests {
             &["setup", "--dry-run"],
             // a device is an admin device of a Linux server
             &["revoke", "--dry-run", "--device", "x"],
-            &["server", "updates"],
-            &["server", "updates", "--json"],
             &["server", "setup", "--dry-run"],
             // the forced command of the agent sshd of a Linux server: no meaning on a PC
             &["agent-shell"],
@@ -1187,14 +1219,94 @@ mod tests {
             assert_eq!(code, Some(4), "{args:?}");
             assert!(out.contains("Das ist ein Windows-PC."), "{args:?}: {out}");
         }
-        // `server logs` asks the gate itself, after its own checks of the command line
-        assert_eq!(
-            platform::gate(&win, false, Some(logs::SCHEMA), Lang::De, &mut Vec::new()),
-            Some(4)
-        );
         // the schema stays in the JSON of what is still gated
         let (_, json) = gate_of(&win, &["doctor", "--health", "--json"]);
         assert!(json.contains(r#""schema":"stonewave.health/1""#), "{json}");
+    }
+
+    /// `server logs` asks its gate after its own checks of the command line, `server updates` asks the usual one.
+    fn logs_gate_of(os: &platform::Os, json: bool) -> (Option<u8>, String) {
+        let mut out = Vec::new();
+        let code = logs_gate_in(os, json, Lang::De, &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn server_logs_and_updates_run_on_a_windows_pc_and_linux_and_are_gated_on_a_mac() {
+        for args in [&["server", "updates"][..], &["server", "updates", "--json"]] {
+            assert_eq!(
+                gate_of(&platform::Os::Windows, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+            assert_eq!(
+                gate_of(&platform::Os::Linux, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+            let (code, out) = gate_of(&platform::Os::Mac, args);
+            assert_eq!(code, Some(4), "{args:?}");
+            assert!(out.contains("Das ist ein Mac."), "{args:?}: {out}");
+            let (code, _) = gate_of(&platform::Os::from_name("freebsd"), args);
+            assert_eq!(code, Some(4), "{args:?}");
+        }
+        // the schema stays in the JSON of a Mac
+        let (_, json) = gate_of(&platform::Os::Mac, &["server", "updates", "--json"]);
+        assert!(json.contains(r#""schema":"stonewave.updates/1""#), "{json}");
+        assert!(
+            json.contains(r#""applicable":false"#) && json.contains(r#""os":"macos""#),
+            "{json}"
+        );
+        // logs
+        assert_eq!(
+            logs_gate_of(&platform::Os::Windows, false),
+            (None, String::new())
+        );
+        assert_eq!(
+            logs_gate_of(&platform::Os::Linux, false),
+            (None, String::new())
+        );
+        let (code, out) = logs_gate_of(&platform::Os::Mac, false);
+        assert_eq!(code, Some(4));
+        assert!(out.contains("Das ist ein Mac."), "{out}");
+        let (code, json) = logs_gate_of(&platform::Os::Mac, true);
+        assert_eq!(code, Some(4));
+        assert!(
+            json.contains(r#""schema":"stonewave.logs/1""#)
+                && json.contains(r#""applicable":false"#),
+            "{json}"
+        );
+        assert_eq!(
+            logs_gate_of(&platform::Os::from_name("freebsd"), false).0,
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn what_stays_gated_on_a_windows_pc_after_logs_and_updates() {
+        // exit 4 stays for these four, said honestly in the docs
+        let win = platform::Os::Windows;
+        for args in [
+            &["doctor", "--health"][..],
+            &["doctor", "--health", "--json"],
+            &["setup", "--dry-run"],
+            &["agent-shell"],
+            &["revoke", "--dry-run", "--device", "x"],
+        ] {
+            assert_eq!(gate_of(&win, args).0, Some(4), "{args:?}");
+        }
+        // and what is not gated there: doctor, status, connect, revoke, daemon, server logs and server updates
+        for args in [
+            &["doctor"][..],
+            &["status"],
+            &["connect"],
+            &["revoke", "--dry-run"],
+            &["daemon"],
+            &["server", "updates"],
+        ] {
+            assert_eq!(gate_of(&win, args).0, None, "{args:?}");
+        }
+        assert_eq!(logs_gate_of(&win, false).0, None);
     }
 
     #[test]

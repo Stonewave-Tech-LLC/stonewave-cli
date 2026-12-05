@@ -915,6 +915,17 @@ fn enrol_and_set_up(
     ));
 
     if pc {
+        // a new key starts the line afresh: a state the old key left in `tunnel.json` (`revoked`) must not outlive it when the daemon never
+        // starts. (A failure is in the audit log; the daemon writes the next state anyway.)
+        if let Some(bg) = machine.bg
+            && let Err(e) = bg.reset_line(crate::daemon::now_secs())
+        {
+            bg.audit(
+                "connect.line_reset",
+                crate::pc_audit::Verdict::Attention,
+                &e.to_string(),
+            );
+        }
         return pc_online(term, machine, lang);
     }
 
@@ -2008,6 +2019,14 @@ mod tests {
             self.calls.borrow_mut().push("wait".into());
             self.line.get()
         }
+        fn reset_line(&self, now: u64) -> std::io::Result<()> {
+            // not in `calls`: the order of the others is what the tests check
+            let layout = crate::pc_service::Layout {
+                server: self.dir.clone(),
+                logs: self.dir.clone(),
+            };
+            crate::pc_service::write_connecting(&layout, now)
+        }
         fn clear_revoked(&self) -> std::io::Result<()> {
             self.calls.borrow_mut().push("clear".into());
             match std::fs::remove_file(self.dir.join("revoked")) {
@@ -2130,7 +2149,7 @@ mod tests {
             assert!(matches!(out, Outcome::Done), "{shown}");
 
             // the key and the identity are where `doctor` looks for them, and they are the ones Wave answered
-            assert_eq!(pc.names(), ["server.json", "server.key"]);
+            assert_eq!(pc.names(), ["server.json", "server.key", "tunnel.json"]);
             let (key, id) = relay::load(&pc.paths()).expect("what was saved can be read again");
             assert_eq!(id.server_ref, REF);
             assert_eq!(id.name, "web-01");
@@ -2301,7 +2320,7 @@ mod tests {
             assert!(shown.trim_end().ends_with(want), "{shown}");
             assert!(!shown.contains("relay_not_enabled"), "{shown}");
             // the key stays
-            assert_eq!(pc.names(), ["server.json", "server.key"]);
+            assert_eq!(pc.names(), ["server.json", "server.key", "tunnel.json"]);
         }
     }
 
@@ -2322,7 +2341,7 @@ mod tests {
             println!("---- no task ({lang:?})\n{shown}");
             assert!(matches!(out, Outcome::Failed), "{shown}");
             // the key stays, nothing was waited for
-            assert_eq!(pc.names(), ["server.json", "server.key"]);
+            assert_eq!(pc.names(), ["server.json", "server.key", "tunnel.json"]);
             assert_eq!(pc.calls(), ["clear", "install"]);
             let want = if lang == Lang::De {
                 "ließ sich nicht einrichten"
@@ -2409,6 +2428,60 @@ mod tests {
             assert!(matches!(out, Outcome::Declined), "{}", term.shown());
             assert!(pc.calls().is_empty());
         }
+    }
+
+    /// After a NEW enrolment `tunnel.json` is a fresh "connecting" state: a `revoked` state of the old key cannot survive when the daemon never
+    /// starts. A PC that is only connected again does not touch it (the user's own revoke leaves its `stopped` state for the daemon to replace).
+    #[test]
+    fn a_new_enrolment_resets_a_stale_revoked_state_but_connecting_again_does_not() {
+        use crate::pc_service::TunnelNote;
+        let pc = Pc::new();
+        std::fs::create_dir_all(pc.paths().dir).unwrap();
+        let tunnel = pc.paths().dir.join("tunnel.json");
+        let stale = r#"{"state":"revoked","detail":"Wave cut this server off","ts":1}"#;
+        std::fs::write(&tunnel, stale).unwrap();
+        assert!(crate::pc_service::wave_cut_off_in(&pc.paths().dir));
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let note = TunnelNote::parse(&std::fs::read_to_string(&tunnel).unwrap()).unwrap();
+        assert_eq!(note.state, "connecting");
+        assert!(note.ts > 1, "a fresh time, not the old one: {}", note.ts);
+        assert!(
+            !crate::pc_service::wave_cut_off_in(&pc.paths().dir),
+            "the stale cut-off is gone with the old key"
+        );
+        // a PC that is connected already keeps what is in the file: the daemon writes the next state
+        let kept = r#"{"state":"connected","detail":"","ts":7}"#;
+        std::fs::write(&tunnel, kept).unwrap();
+        let machine = Machine {
+            sys: &pc.sys,
+            paths: pc.paths(),
+            checks: &|| panic!("a PC runs no checks of a server"),
+            pc: Some(crate::agent::key::Acl {
+                exec: &pc.exec,
+                user: "TESTPC\\ada",
+            }),
+            bg: Some(&pc.bg),
+        };
+        let relay_acct = Account::parse("https://relay.test").unwrap();
+        let relay_http = FakeHttp::new(vec![]);
+        let enrol = Enrol {
+            relay: &relay_acct,
+            http: &relay_http,
+            yes: true,
+            trust: Vec::new(),
+        };
+        let mut term = Term::capture();
+        let out = connect_pc_again(&mut term, &host_pc(), &enrol, Lang::En, &machine).unwrap();
+        assert!(matches!(out, Outcome::Done), "{}", term.shown());
+        assert_eq!(std::fs::read_to_string(&tunnel).unwrap(), kept);
     }
 
     /// Wave cut the PC off earlier (the marker is there): the old key is no use, so `connect` goes the whole way again.

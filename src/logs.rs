@@ -239,7 +239,7 @@ pub struct Part {
 }
 
 impl Part {
-    fn unreadable(id: &str, kind: &'static str, reason: &str) -> Part {
+    pub(crate) fn unreadable(id: &str, kind: &'static str, reason: &str) -> Part {
         Part {
             id: id.to_owned(),
             kind,
@@ -289,7 +289,7 @@ pub fn sanitize(line: &str) -> String {
 
 /// The newest [`MAX_LINES`] lines, redacted when asked, then cleaned. **Everything that was read is redacted first, then the window is
 /// cut**: a PEM block whose first line lies before the window is still seen as a block.
-fn finish(raw: Vec<&str>, redact: bool) -> (Vec<String>, usize) {
+pub(crate) fn finish(raw: Vec<&str>, redact: bool) -> (Vec<String>, usize) {
     let mut r = Redactor::new();
     let done: Vec<(String, bool)> = raw
         .iter()
@@ -407,14 +407,18 @@ pub fn plain_log_name(name: &str) -> bool {
             .any(|e| name.ends_with(e))
 }
 
+/// Windows: open the reparse point (a symbolic link or a junction) itself instead of what it points to.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// The real folder.
 pub struct RealFiles {
-    pub dir: &'static str,
+    pub dir: std::path::PathBuf,
 }
 
 impl LogFiles for RealFiles {
     fn names(&self) -> Result<Vec<String>, String> {
-        let rd = std::fs::read_dir(self.dir).map_err(|e| match e.kind() {
+        let rd = std::fs::read_dir(&self.dir).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
                 "Den Ordner gibt es auf diesem Server nicht.".to_owned()
             }
@@ -440,13 +444,19 @@ impl LogFiles for RealFiles {
         if !plain_log_name(name) {
             return Err("Der Dateiname ist nicht erlaubt.".into());
         }
-        let path = format!("{}/{name}", self.dir);
+        let path = self.dir.join(name);
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        // a link is opened as the link itself, not followed (it is then "not a plain file" below); other programs may keep writing
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut f = opts.open(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::PermissionDenied => {
@@ -483,7 +493,7 @@ impl LogFiles for RealFiles {
             return None;
         }
         // `symlink_metadata` does not follow a link
-        let meta = std::fs::symlink_metadata(format!("{}/{name}", self.dir)).ok()?;
+        let meta = std::fs::symlink_metadata(self.dir.join(name)).ok()?;
         meta.modified()
             .ok()?
             .duration_since(std::time::UNIX_EPOCH)
@@ -493,7 +503,7 @@ impl LogFiles for RealFiles {
 }
 
 /// A line that looks like an error (for `errors` on a file that has no priorities).
-fn looks_like_error(line: &str) -> bool {
+pub(crate) fn looks_like_error(line: &str) -> bool {
     let l = line.to_lowercase();
     [
         "error", "fail", "fatal", "critical", "panic", "refused", "denied",
@@ -504,7 +514,7 @@ fn looks_like_error(line: &str) -> bool {
 
 /// The time of a line, if it has one: the `"ts":<seconds>` of a JSON line, or an ISO time at its start (`2026-12-03T10:00:01Z`, with
 /// fractions or an offset too), as the daemon and sshd write it.
-fn line_ts(line: &str) -> Option<u64> {
+pub(crate) fn line_ts(line: &str) -> Option<u64> {
     if let Some(first) = line.split_whitespace().next()
         && let Some(t) = crate::agent::timefmt::parse_iso(first)
     {
@@ -765,7 +775,7 @@ const SENTENCES: &[(&str, &str)] = &[
 ];
 
 /// A reason or a note of a [`Part`] in the language of the text.
-fn said(sentence: &str, lang: Lang) -> String {
+pub(crate) fn said(sentence: &str, lang: Lang) -> String {
     if lang == Lang::De {
         return sentence.to_owned();
     }
@@ -1316,6 +1326,95 @@ mod tests {
         }
     }
 
+    /// What Linux prints is what it printed before a Windows PC had its own reader: no `os` field, the journal first, the same words.
+    #[test]
+    fn the_linux_output_is_unchanged() {
+        let parts = vec![
+            Part {
+                id: "journal".into(),
+                kind: "journal",
+                readable: true,
+                reason: None,
+                note: None,
+                lines: vec!["2026-12-03T10:00:01+0000 h a[1]: boom".into()],
+                redacted: 0,
+            },
+            Part::unreadable("stonewaved.log", "file", ROOT_ONLY),
+        ];
+        let since = Since::parse("1h").unwrap();
+        let v = to_json("box", 7, "system", since, true, false, &parts);
+        assert_eq!(
+            v.to_string(),
+            r#"{"applicable":true,"errors_only":true,"host":"box","journal_note":null,"max_lines":200,"schema":"stonewave.logs/1","scope":"system","secrets_blacked_out":false,"since":"1h","sources":[{"id":"journal","kind":"journal","line_count":1,"lines":["2026-12-03T10:00:01+0000 h a[1]: boom"],"note":null,"readable":true,"reason":null,"redacted_lines":0},{"id":"stonewaved.log","kind":"file","line_count":0,"lines":[],"note":null,"readable":false,"reason":"Diese Log-Datei kann nur root lesen. Starte den Befehl mit sudo.","redacted_lines":0}],"stonewave":""#.to_owned()
+                + crate::VERSION
+                + r#"","ts":7}"#
+        );
+        assert!(v.get("os").is_none());
+        assert_eq!(
+            to_text("Journal", since, true, &parts, Lang::De),
+            "Logs · Journal · letzte 1h · nur Fehler
+
+2026-12-03T10:00:01+0000 h a[1]: boom
+
+nicht lesbar: Diese Log-Datei kann nur root lesen. Starte den Befehl mit sudo.
+"
+        );
+        assert_eq!(
+            to_text("Journal", since, false, &parts[1..], Lang::En),
+            "Logs · Journal · last 1h
+
+not readable: Only root can read this log file. Run the command with sudo.
+"
+        );
+    }
+
+    /// The reader of the own log files takes a folder as a path, on every system: plain names only, the end of a big file, and a name that is
+    /// not plain is refused even when asked for by name.
+    #[test]
+    fn the_real_reader_works_on_a_path_of_any_system() {
+        let dir = std::env::temp_dir().join(format!("sw-logs-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(
+            dir.join("a.log"),
+            "one
+two
+",
+        )
+        .unwrap();
+        std::fs::write(dir.join("old.log.gz"), "x").unwrap();
+        let big: String = (0..40_000)
+            .map(|i| {
+                format!(
+                    "line {i}
+"
+                )
+            })
+            .collect();
+        std::fs::write(dir.join("big.log"), &big).unwrap();
+        let files = RealFiles { dir: dir.clone() };
+        assert_eq!(files.names().unwrap(), ["a.log", "big.log"]);
+        assert_eq!(
+            files.tail("a.log").unwrap(),
+            "one
+two
+"
+        );
+        assert!(files.tail("sub").is_err());
+        assert!(files.tail("../a.log").is_err());
+        assert!(files.tail("missing.log").is_err());
+        let tail = files.tail("big.log").unwrap();
+        assert!(tail.len() as u64 <= MAX_FILE_BYTES);
+        assert!(
+            tail.ends_with(
+                "line 39999
+"
+            ) && tail.starts_with("line ")
+        );
+        assert!(files.modified("a.log").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_real_folder_skips_links_and_other_folders_and_reads_only_the_end() {
@@ -1332,8 +1431,7 @@ mod tests {
         std::os::unix::fs::symlink(other.join("secret.txt"), dir.join("link.log")).unwrap();
         let big: String = (0..40_000).map(|i| format!("line {i}\n")).collect();
         std::fs::write(dir.join("big.log"), &big).unwrap();
-        let path: &'static str = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
-        let files = RealFiles { dir: path };
+        let files = RealFiles { dir: dir.clone() };
         assert_eq!(files.names().unwrap(), ["a.log", "big.log"]);
         assert_eq!(files.tail("a.log").unwrap(), "one\ntwo\n");
         // a name that is a link is refused even when asked for by name

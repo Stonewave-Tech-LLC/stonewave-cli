@@ -132,8 +132,8 @@ fn the_other_server_commands_still_say_exit_4() {
         &["doctor", "--health"][..],
         &["doctor", "--health", "--json"],
         &["setup", "--dry-run"],
-        &["server", "updates"],
-        &["server", "logs"],
+        &["agent-shell"],
+        &["revoke", "--dry-run", "--device", "x"],
     ] {
         assert_eq!(run(args).status.code(), Some(4), "{args:?}");
     }

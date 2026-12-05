@@ -43,11 +43,15 @@ fn os_name() -> &'static str {
 }
 
 /// Every command that is gated on a PC or a Mac, except the ones that are not gated on Windows (see [`commands`]).
-const GATED: [&[&str]; 7] = [
+const GATED: [&[&str]; 4] = [
     &["doctor", "--health"],
     &["setup", "--dry-run"],
     &["server", "health"],
     &["server", "setup", "--dry-run"],
+];
+
+/// `server logs` and `server updates` read the PC's own files and ask Windows about a restart there; everywhere else they are gated.
+const LOGS_AND_UPDATES: [&[&str]; 3] = [
     &["server", "updates"],
     &["server", "logs"],
     &["server", "logs", "nginx", "--since", "2h", "--errors"],
@@ -68,6 +72,7 @@ fn commands() -> Vec<&'static [&'static str]> {
         ]);
     }
     if !cfg!(windows) {
+        v.extend(LOGS_AND_UPDATES);
         v.extend([
             &["doctor"][..],
             &["status"],
@@ -120,13 +125,13 @@ fn json_says_not_applicable_and_keeps_the_usual_schema() {
             &["server", "health", "--json"][..],
             Some("stonewave.health/1"),
         ),
-        (
-            &["server", "updates", "--json"][..],
-            Some("stonewave.updates/1"),
-        ),
-        (&["server", "logs", "--json"][..], Some("stonewave.logs/1")),
     ];
     if !cfg!(windows) {
+        cases.push((
+            &["server", "updates", "--json"][..],
+            Some("stonewave.updates/1"),
+        ));
+        cases.push((&["server", "logs", "--json"][..], Some("stonewave.logs/1")));
         cases.push((&["doctor", "--json"][..], None));
         cases.push((&["server", "check", "--json"][..], None));
         cases.push((&["status", "--json"][..], None));
@@ -286,10 +291,11 @@ fn the_calm_line_follows_lang_and_the_json_does_not() {
         }
     }
     // the JSON says the same in both languages
-    for args in [
-        &["doctor", "--health", "--json"][..],
-        &["server", "updates", "--json"][..],
-    ] {
+    let mut json_cases: Vec<&[&str]> = vec![&["doctor", "--health", "--json"][..]];
+    if !cfg!(windows) {
+        json_cases.push(&["server", "updates", "--json"][..]);
+    }
+    for args in json_cases {
         let plain = run(args);
         let mut with = args.to_vec();
         with.extend(["--lang", "en"]);
@@ -320,6 +326,44 @@ fn on_windows_plain_doctor_runs_and_the_rest_is_still_gated() {
     assert!(!text.contains("Das ist ein Windows-PC"), "{text}");
     for args in [&["doctor", "--health"][..], &["server", "health"]] {
         assert_eq!(run(args).status.code(), Some(4), "{args:?}");
+    }
+}
+
+/// What stays gated on a Windows PC after `server logs` and `server updates` run there: `doctor --health`, `setup`, `agent-shell` and
+/// `revoke --device`, with the calm sentence and exit 4. (`server logs` and `server updates` are in `server_logs_updates.rs`.)
+#[test]
+fn on_windows_logs_and_updates_are_not_gated_and_the_four_others_still_are() {
+    if !cfg!(windows) {
+        return;
+    }
+    let local = std::env::temp_dir().join("stonewave-test-no-pc-here");
+    let gated_run = |args: &[&str]| {
+        common::stonewave()
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("LOCALAPPDATA", &local)
+            .output()
+            .expect("the binary runs")
+    };
+    for args in LOGS_AND_UPDATES {
+        let o = gated_run(args);
+        assert_ne!(o.status.code(), Some(4), "{args:?}");
+        let t = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(!t.contains("Das ist ein Windows-PC."), "{args:?}: {t}");
+    }
+    for args in [
+        &["doctor", "--health"][..],
+        &["doctor", "--health", "--json"],
+        &["setup", "--dry-run"],
+        &["agent-shell"],
+        &["revoke", "--dry-run", "--device", "x"],
+    ] {
+        let o = gated_run(args);
+        assert_eq!(o.status.code(), Some(4), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("Das ist ein Windows-PC."),
+            "{args:?}"
+        );
     }
 }
 

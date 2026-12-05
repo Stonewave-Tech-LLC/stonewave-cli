@@ -1,7 +1,7 @@
 //! The audit log of a Windows PC: `%LOCALAPPDATA%\stonewave\logs\audit.jsonl`.
 //!
 //! One JSON line for every step that `connect` and `revoke` take on this PC: the time (unix seconds), the event, how it ended and a short
-//! English detail. Lines are only ever appended; nothing in this program reads the file back or removes it, and `revoke` leaves it in place.
+//! English detail. Lines are only ever appended; nothing in this program removes it, and `revoke` leaves it in place. The only reader is `stonewave server logs` (`pc_logs.rs`), read only and redacted.
 //! It never holds a key, a token or a signed header: the detail is cleaned and cut like every other text from the machine.
 
 use std::fs::{self, OpenOptions};

@@ -238,6 +238,9 @@ pub fn updates(lines: &[String]) -> Option<Report> {
         label: label.into(),
         detail,
     };
+    if v["os"].as_str() == Some("windows") {
+        return Some(pc_updates(&v));
+    }
     let u = &v["updates"]["data"];
     let mut rows = Vec::new();
     match (u["security"].as_u64(), u["total"].as_u64()) {
@@ -311,6 +314,156 @@ pub fn updates(lines: &[String]) -> Option<Report> {
     })
 }
 
+/// `server updates --json` of a Windows PC: whether a restart is needed. The pending updates are not read (Windows Update looks after
+/// them), and the page says so instead of showing "not checked" rows of a Linux server.
+fn pc_updates(v: &Value) -> Report {
+    let row = |mark, label: &str, detail: &str| Row {
+        mark,
+        label: label.into(),
+        detail: detail.into(),
+    };
+    let rows = vec![
+        row(
+            Mark::Open,
+            "Windows-Updates",
+            "nicht gelesen: Windows Update kümmert sich darum",
+        ),
+        match v["reboot"]["data"]["required"].as_bool() {
+            Some(true) => row(Mark::Warn, "Neustart nötig", "ja"),
+            Some(false) => row(Mark::Ok, "Neustart nötig", "nein"),
+            None => row(Mark::Open, "Neustart nötig", "nicht geprüft"),
+        },
+    ];
+    let verdict = match v["reboot"]["data"]["required"].as_bool() {
+        Some(true) => {
+            "Starte Windows neu, wenn es dir passt, und speichere vorher deine Arbeit. Updates findest du in den Einstellungen unter Windows Update. Das Menü spielt nichts ein."
+        }
+        _ => {
+            "Updates findest du in den Einstellungen unter Windows Update. Das Menü spielt nichts ein."
+        }
+    };
+    Report {
+        title: "Updates dieses PCs".into(),
+        rows,
+        verdict: verdict.into(),
+        scroll: 0,
+    }
+}
+
+/// `server logs --json` of a Windows PC: the lines of the files of the PC (newest first within each file), or one sentence when there is
+/// no file yet. The journal source is "not collected" there and is not shown.
+fn pc_logs(v: &Value, errors: bool, since: &str, title: String) -> Report {
+    let files: Vec<&Value> = v["sources"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|s| s["kind"].as_str() == Some("file"))
+        .collect();
+    let mut rows = Vec::new();
+    let mut waiting = 0;
+    for src in &files {
+        let id = text(&src["id"]);
+        if src["readable"].as_bool() != Some(true) {
+            rows.push(Row {
+                mark: Mark::Open,
+                label: id,
+                detail: "nicht lesbar".into(),
+            });
+            continue;
+        }
+        if src["note"].is_string() {
+            waiting += 1;
+            continue;
+        }
+        let mark = if errors { Mark::Warn } else { Mark::Info };
+        for l in src["lines"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .rev()
+            .filter_map(Value::as_str)
+        {
+            let mut r = pc_log_row(l, mark);
+            if r.label.is_empty() {
+                r.label = id.clone();
+            }
+            rows.push(r);
+        }
+    }
+    let verdict = if !files.is_empty() && waiting == files.len() {
+        rows.push(Row {
+            mark: Mark::Open,
+            label: "Logs".into(),
+            detail: "noch keine Datei".into(),
+        });
+        "Auf diesem PC gibt es noch keine Logs. Sie entstehen, sobald der PC verbunden ist und die Hintergrundaufgabe läuft.".to_owned()
+    } else if rows.is_empty() {
+        rows.push(Row {
+            mark: Mark::Ok,
+            label: "Logs".into(),
+            detail: if errors {
+                format!("keine Fehler in den letzten {since}")
+            } else {
+                format!("keine Einträge in den letzten {since}")
+            },
+        });
+        "Alles ruhig.".to_owned()
+    } else {
+        format!(
+            "{} Zeilen. Im Terminal zeigt `stonewave server logs{}` dasselbe, auch für `stonewaved` oder `audit` einzeln.",
+            rows.len(),
+            if errors { " --errors" } else { "" }
+        )
+    };
+    Report {
+        title,
+        rows,
+        verdict,
+        scroll: 0,
+    }
+}
+
+/// One line of a file of a PC as a time and the rest: `2026-12-03T10:02:11Z text` of the background task, or a JSON line of the audit log
+/// (`{"ts":…,"event":…,"result":…,"detail":…}`) as its event, result and detail.
+fn pc_log_row(line: &str, mark: Mark) -> Row {
+    let clean: String = crate::agent::key::scrub(line)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    if let Ok(v) = serde_json::from_str::<Value>(&clean)
+        && v["event"].is_string()
+    {
+        let detail = text(&v["detail"]);
+        return Row {
+            mark,
+            label: String::new(),
+            detail: format!(
+                "{} · {}{}",
+                text(&v["event"]),
+                text(&v["result"]),
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {detail}")
+                }
+            ),
+        };
+    }
+    match clean.split_once(' ') {
+        Some((ts, rest)) if ts.len() >= 19 && ts.as_bytes()[10] == b'T' => Row {
+            mark,
+            label: ts[11..19].to_owned(),
+            detail: rest.to_owned(),
+        },
+        _ => Row {
+            mark,
+            label: String::new(),
+            detail: clean,
+        },
+    }
+}
+
 /// One journal line (`2026-12-03T10:02:11+0000 host unit[1]: text`) as a time and the rest.
 fn log_row(line: &str, mark: Mark) -> Row {
     let clean: String = crate::agent::key::scrub(line)
@@ -348,6 +501,9 @@ pub fn logs(lines: &[String]) -> Option<Report> {
         "Logs · {} · neueste zuerst · letzte {since}",
         if errors { "Fehler" } else { "alle Zeilen" }
     );
+    if v["os"].as_str() == Some("windows") {
+        return Some(pc_logs(&v, errors, &since, title));
+    }
     if src["readable"].as_bool() != Some(true) {
         let why = text(&src["reason"]);
         return Some(Report {
