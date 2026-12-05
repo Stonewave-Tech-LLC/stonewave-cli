@@ -222,6 +222,12 @@ pub struct StopReport {
 /// Ends what the wrapper recorded, each with the check and the ending in one step: node first, then the wrapper (which waits 20 seconds after a node ends before it starts the next
 /// one, so it cannot start another in between). Whatever fails the check is left alone.
 pub fn stop(rec: &ServiceRec, exec: &dyn Exec, lang: Lang) -> StopReport {
+    stop_as(rec, exec, lang, CHILD_IMAGE)
+}
+
+/// [`stop`] for a wrapper whose child is another program (the background part of a PC runs `stonewave`, not `node`): same record, same
+/// check of start time and program name, child first.
+pub fn stop_as(rec: &ServiceRec, exec: &dyn Exec, lang: Lang, child_image: &str) -> StopReport {
     let mut report = StopReport::default();
     let Some(wrapper) = rec.files.first() else {
         return report;
@@ -252,7 +258,7 @@ pub fn stop(rec: &ServiceRec, exec: &dyn Exec, lang: Lang) -> StopReport {
         return report;
     };
     let targets = [
-        file.child.map(|c| (c, CHILD_IMAGE, "node")),
+        file.child.map(|c| (c, child_image, child_image)),
         Some((file.wrapper, WRAPPER_IMAGE, "wrapper")),
     ];
     let mut clean = true;

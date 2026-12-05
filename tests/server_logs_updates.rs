@@ -196,6 +196,7 @@ fn the_help_names_the_new_commands() {
     assert!(t.contains("server logs") && t.contains("server updates") && t.contains("--since"));
 }
 
+#[cfg(target_os = "linux")]
 fn agent_shell(asked: &str) -> Output {
     common::stonewave()
         .arg("agent-shell")
@@ -206,6 +207,7 @@ fn agent_shell(asked: &str) -> Output {
 }
 
 #[test]
+#[cfg(target_os = "linux")] // gated on Windows and macOS (exit 4); see tests/lang.rs
 fn the_agent_shell_refuses_what_it_does_not_know_and_prints_no_log_line() {
     for asked in [
         "logs nginx",
@@ -229,7 +231,7 @@ fn the_agent_shell_refuses_what_it_does_not_know_and_prints_no_log_line() {
 
 // ---- SSH_USER_AUTH is the path of a file (OpenSSH ExposeAuthInfo), not the certificate itself
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod auth_file {
     use std::os::unix::fs::PermissionsExt;
 

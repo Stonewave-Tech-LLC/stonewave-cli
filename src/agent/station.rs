@@ -350,7 +350,12 @@ pub struct Request<'a> {
     pub lang: Lang,
 }
 
-fn run_ok(exec: &dyn Exec, program: &str, args: &[&str], lang: Lang) -> Result<(), String> {
+pub(crate) fn run_ok(
+    exec: &dyn Exec,
+    program: &str,
+    args: &[&str],
+    lang: Lang,
+) -> Result<(), String> {
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     match exec.run(program, &args) {
         Ok(o) if o.ok => Ok(()),

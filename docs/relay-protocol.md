@@ -69,6 +69,17 @@ NDJSON body, at most 256 KiB and 64 frames. Frames are sent in batches (frames t
 - `{"t":"data","ch","d"}`
 - `{"t":"health","v":{ts, version, checks[{id, level, detail}], metrics{...}, units{...}}}` once a minute: the `stonewave doctor` checks and a few fixed numbers (disk, memory, load, uptime, pending updates, whether the two SSH services run). Nothing else is ever sent: no file names, no process list, no logs.
 
+## A Windows PC (PC mode)
+
+On a Windows PC the same daemon (`stonewave daemon`, started by a scheduled task of the signed-in user, no administrator rights) uses the same two requests, with these differences:
+
+- **Health only, every `open` refused.** The PC sends the health report and nothing else. A `{"t":"open"}` is answered with `{"t":"open_failed"}` at once and **nothing is connected locally**: the settings of a PC have no address to connect to and no room for a channel (`Settings::pc`), so it holds even if the address were set by mistake. `data` for a channel that was never opened finds no channel. There is no agent sshd, no agent user and no open port on a PC. A test puts a real listener where a Linux server would connect and shows it never gets a connection.
+- **The report** has the same shape and the rules Wave applies when it rebuilds a frame (relay/protocol.ts: ids `^[a-z_]{1,24}$`, at most 20 checks, detail at most 200 characters, `version` `^[0-9A-Za-z.+-]{1,24}$`, at most one frame per 20 s; the daemon sends one a minute). Metrics: `disk_free_mb`, `disk_total_mb`, `mem_available_mb`, `mem_total_mb`, `uptime_s`; no `load1`, no `updates`, and a value that cannot be read is left out. `units` is `{}` (Wave keeps only sshd units). The checks are the `stonewave doctor` checks of a PC (`os`, `arch`, `curl`, `outbound`, `disk`, `connected`, `task`) plus `reboot_required`.
+- **`bye` revoked** is believed after the same two steps. After the second the daemon writes the marker file `revoked` next to the key and exits with 78. The wrapper of the task stops on 78 and whenever the marker is there; the daemon itself exits 0 without connecting when it starts with the marker present. `stonewave connect` (a new key) removes the marker.
+- **`403 relay_not_enabled`** on the stream (the company has no server connections switched on) is logged once in a calm sentence and shown by the `task` check of `doctor`; the daemon keeps asking with the usual pauses.
+- **Files:** everything lives under `%LOCALAPPDATA%\stonewave\`: `server\` (key, identity, `tunnel.json`, `health.json`, `revoked`, the wrapper and the record of process ids) and `logs\stonewaved.log` (about 1 MB, then one `.old`). Both folders are private to the user.
+- **Known limit, as on Linux:** nothing Wave sends is signed. Two injected `bye revoked` can stop the daemon for good (a denial of service, no access: the PC takes nothing in).
+
 ## Sizes and limits
 
 The daemon posts with the system's `curl` (one request per batch). Config goes to curl on stdin, so signatures never show in a process list. Plain `http://` addresses are accepted only for the local machine (`127.0.0.1`, `localhost`, `::1`), for tests.

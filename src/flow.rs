@@ -369,6 +369,8 @@ pub(crate) struct Machine<'a> {
     /// `Some` on a Windows PC ("PC mode"): there is no root and no setup. The key and the identity go to `paths`, locked to the current
     /// user with this [`Acl`](crate::agent::key::Acl), and `sys` and `checks` are never used.
     pub pc: Option<crate::agent::key::Acl<'a>>,
+    /// The background part of a PC: its scheduled task, and how `connect` waits for the line to come up. `Some` with `pc`.
+    pub bg: Option<&'a dyn crate::pc_service::Background>,
 }
 
 pub fn connect_real(
@@ -388,12 +390,14 @@ pub fn connect_real(
         paths: relay::Paths::system(),
         checks: &|| crate::doctor::run_all(&crate::doctor::SYSTEM),
         pc: None,
+        bg: None,
     };
     connect_on(term, host, account, http, enrol, lang, &machine)
 }
 
 /// `connect` on a Windows PC: the same sign-in and enrolment, then the key and identity go to `%LOCALAPPDATA%\stonewave\server`, for the
-/// current user only. No root, no users, no sshd, no service (that is the next step).
+/// current user only, and a scheduled task of this user starts the background part (`stonewave daemon`, PC mode). No root, no administrator,
+/// no sshd. A PC that is connected already only gets its task (re)installed.
 fn connect_pc(
     term: &mut Term,
     host: &Host,
@@ -403,7 +407,8 @@ fn connect_pc(
     lang: Lang,
     sys: &dyn setup::Sys,
 ) -> Result<Outcome> {
-    let Some(paths) = relay::Paths::pc() else {
+    let (Some(paths), Some(layout)) = (relay::Paths::pc(), crate::pc_service::Layout::current())
+    else {
         return fail(
             term,
             lang.pick(
@@ -424,6 +429,27 @@ fn connect_pc(
         .map(|d| d.win_user)
         .unwrap_or_default();
     let exec = crate::agent::exec::System;
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return fail(
+                term,
+                lang.pick(
+                    "Der Ort dieses Programms ist nicht bekannt",
+                    "The location of this program is not known",
+                ),
+                &e.to_string(),
+                nothing_changed(lang, true),
+            );
+        }
+    };
+    let bg = crate::pc_service::RealBackground {
+        layout,
+        exe,
+        user: user.clone(),
+        exec: &exec,
+        wait: crate::pc_service::WAIT_ONLINE,
+    };
     let machine = Machine {
         sys,
         paths,
@@ -432,8 +458,88 @@ fn connect_pc(
             exec: &exec,
             user: &user,
         }),
+        bg: Some(&bg),
     };
+    if let Some(enrol) = enrol
+        && pc_already_connected(&machine).is_some()
+    {
+        return connect_pc_again(term, host, enrol, lang, &machine);
+    }
     connect_on(term, host, account, http, enrol, lang, &machine)
+}
+
+/// The identity of a PC that is connected already: its key and identity are there, Wave has not cut it off (no marker), and the
+/// relay address in the identity is one the daemon can use. A PC whose address is unusable is enrolled anew by `connect`, which
+/// replaces the bad file (reusing it would stop the daemon again at once).
+fn pc_already_connected(machine: &Machine<'_>) -> Option<relay::Identity> {
+    if machine
+        .paths
+        .dir
+        .join(crate::pc_service::REVOKED_FILE)
+        .exists()
+    {
+        return None;
+    }
+    relay::load(&machine.paths)
+        .map(|(_, id)| id)
+        .filter(|id| Account::parse(&id.relay).is_ok())
+}
+
+/// `connect` on a PC that is connected already: no second enrolment, no sign-in (nothing new is asked of Wave). The key stays; the
+/// task is made again and started, so a task that was deleted or an old program path is repaired.
+fn connect_pc_again(
+    term: &mut Term,
+    host: &Host,
+    enrol: &Enrol<'_>,
+    lang: Lang,
+    machine: &Machine<'_>,
+) -> Result<Outcome> {
+    let Some(id) = pc_already_connected(machine) else {
+        unreachable!("checked by the caller");
+    };
+    crate::ui::set_german(lang.is_de());
+    let m = term.mode();
+    let w = lang.pick(9, 7);
+    banner::show_pc(term, lang.is_de())?;
+    term.line(&kv(
+        m,
+        INDENT,
+        lang.pick("Rechner", "host"),
+        w,
+        &format!("{} ({})", host.name, host.os),
+    ));
+    term.line(&kv(m, INDENT, lang.pick("Benutzer", "user"), w, &host.user));
+    term.blank();
+    term.line(&summary(
+        m,
+        lang.pick("Schon verbunden", "Already connected"),
+        &format!("{} · {}", id.name, id.company),
+    ));
+    for line in lang.pick(
+        [
+            "Dieser PC hat seinen Schlüssel schon, es wird nichts neu eingetragen.",
+            "Die Hintergrundaufgabe wird neu eingerichtet und gestartet.",
+        ],
+        [
+            "This PC has its key already; nothing is enrolled again.",
+            "The background task is set up again and started.",
+        ],
+    ) {
+        term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, line)));
+    }
+    term.blank();
+    if !enrol.yes && !ask_in(term, lang.pick("Weiter?", "Go on?"), lang)? {
+        term.line(&format!(
+            "{INDENT}{}",
+            m.fg(
+                pal::GREY,
+                lang.pick("Es wurde nichts geändert.", "Nothing was changed.")
+            )
+        ));
+        term.flush()?;
+        return Ok(Outcome::Declined);
+    }
+    pc_online(term, machine, lang)
 }
 
 pub(crate) fn connect_on(
@@ -453,9 +559,9 @@ pub(crate) fn connect_on(
     let pc = machine.pc.is_some();
     let nothing = nothing_changed(lang, pc);
     if pc {
-        banner::show_pc(term)?;
+        banner::show_pc(term, lang.is_de())?;
     } else {
-        banner::show(term)?;
+        banner::show(term, lang.is_de())?;
     }
     term.line(&kv(
         m,
@@ -683,14 +789,14 @@ fn enrol_and_set_up(
             "The daemon only connects outbound. New servers start with read-only rights for the agent.",
         ],
         (true, true) => [
-            "Das macht einen Schlüssel für diesen PC und trägt ihn bei Wave ein. Der Schlüssel liegt nur für dein Konto in deinem Benutzerordner;",
-            "dafür braucht es keine Administratorrechte, und es wird nichts installiert und kein Dienst eingerichtet.",
-            "Online ist der PC damit noch nicht: Der Hintergrunddienst dafür kommt mit dem nächsten Schritt.",
+            "Das macht einen Schlüssel für diesen PC und trägt ihn bei Wave ein. Der Schlüssel liegt nur für dein Konto in deinem Benutzerordner.",
+            "Dazu kommt eine Aufgabe, die startet, wenn du dich in Windows anmeldest (ohne Administratorrechte). Sie meldet jede Minute den Zustand des PCs nach außen.",
+            "Wave kann auf diesem PC nichts starten und nichts lesen: Der PC öffnet keinen Port und nimmt nichts an.",
         ],
         (true, false) => [
-            "Makes a key for this PC and enrols it with Wave. The key is kept for your account only, in your user folder;",
-            "this needs no administrator rights, and nothing is installed and no service is set up.",
-            "The PC is not online yet: the background service for that comes with the next step.",
+            "Makes a key for this PC and enrols it with Wave. The key is kept for your account only, in your user folder.",
+            "It adds a task that starts when you sign in to Windows (no administrator rights). Every minute it reports the state of the PC, outbound only.",
+            "Wave cannot start or read anything on this PC: it opens no port and accepts nothing.",
         ],
     };
     for line in lines {
@@ -812,7 +918,7 @@ fn enrol_and_set_up(
     ));
 
     if pc {
-        return pc_enrolled(term, machine, lang);
+        return pc_online(term, machine, lang);
     }
 
     let cfg = setup::Config {
@@ -901,33 +1007,142 @@ fn enrol_and_set_up(
     }
 }
 
-/// The end of `connect` on a PC: the key is stored, and that is all there is for now (the background service is the next step).
-fn pc_enrolled(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outcome> {
+/// The end of `connect` on a PC, once its key is stored: the task is set up and started, the line to Wave is waited for (a little), and
+/// then what is true is said: online, still connecting, or refused because the company has no server connections yet.
+fn pc_online(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outcome> {
+    use crate::pc_service::{Line, TASK_NAME};
     let m = term.mode();
-    term.blank();
-    term.line(&format!(
-        "{INDENT}{}",
-        m.fg_bold(
-            pal::GREEN,
+    let bg = machine
+        .bg
+        .expect("a PC always has its background part (`connect_pc`)");
+    // a new key makes the old cut-off void; the wrapper must not find the marker and stay off
+    let since = crate::daemon::now_secs().saturating_sub(1);
+    let installed = bg
+        .clear_revoked()
+        .map_err(|e| {
             lang.pick(
-                "Der PC ist in Wave eingetragen. Online geht er mit dem nächsten Schritt.",
-                "This PC is enrolled in Wave. It goes online with the next step."
+                format!("Die Sperr-Datei ließ sich nicht entfernen: {e}"),
+                format!("could not remove the marker file: {e}"),
             )
-        )
+        })
+        .and_then(|()| bg.install(lang));
+    let notes = match installed {
+        Ok(n) => n,
+        Err(e) => {
+            term.blank();
+            term.line(&format!(
+                "{INDENT}{} {}",
+                m.fg_bold(pal::RED, "✗"),
+                m.bold(lang.pick(
+                    "Der PC ist in Wave eingetragen, aber die Hintergrundaufgabe ließ sich nicht einrichten",
+                    "The PC is enrolled in Wave, but the background task could not be set up"
+                ))
+            ));
+            term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, &e)));
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    lang.pick(
+                        "Der Schlüssel bleibt. Starte `stonewave connect` noch einmal: Es richtet dann nur die Aufgabe neu ein.",
+                        "The key stays. Run `stonewave connect` again: it then only sets up the task."
+                    )
+                )
+            ));
+            term.flush()?;
+            return Ok(Outcome::Failed);
+        }
+    };
+    term.line(&summary(
+        m,
+        lang.pick("Aufgabe", "Task"),
+        &lang.pick(
+            format!("{TASK_NAME} · startet, wenn du dich in Windows anmeldest"),
+            format!("{TASK_NAME} · starts when you sign in to Windows"),
+        ),
     ));
-    let dir = machine.paths.dir.display().to_string();
+    for n in notes {
+        term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, &n)));
+    }
     term.line(&format!(
         "{DETAIL}{}",
         m.fg(
             pal::GREY,
-            &lang.pick(
-                format!("Der Schlüssel liegt nur für dein Konto in {dir}."),
-                format!("The key is kept for your account only, in {dir}.")
+            lang.pick(
+                "Warte kurz auf die Verbindung zu Wave …",
+                "Waiting a moment for the line to Wave …"
             )
         )
     ));
     term.flush()?;
-    Ok(Outcome::Done)
+    let line = bg.wait_online(since);
+    term.blank();
+    match line {
+        Line::Up => {
+            term.line(&format!(
+                "{INDENT}{}",
+                m.fg_bold(
+                    pal::GREEN,
+                    lang.pick("Der PC ist online in Wave.", "The PC is online in Wave.")
+                )
+            ));
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    lang.pick(
+                        "Er ist online, solange du in Windows angemeldet bist, und meldet jede Minute seinen Zustand. Wave kann auf diesem PC nichts starten oder lesen.",
+                        "It is online as long as you are signed in to Windows, and reports its state every minute. Wave cannot start or read anything on this PC."
+                    )
+                )
+            ));
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    lang.pick(
+                        "`stonewave doctor` zeigt, ob alles läuft.",
+                        "`stonewave doctor` shows whether everything runs."
+                    )
+                )
+            ));
+            term.flush()?;
+            Ok(Outcome::Done)
+        }
+        Line::NotYet => {
+            term.line(&format!(
+                "{INDENT}{}",
+                m.fg_bold(
+                    pal::AMBER,
+                    lang.pick(
+                        "Der PC ist in Wave eingetragen und verbindet sich noch.",
+                        "The PC is enrolled in Wave and is still connecting."
+                    )
+                )
+            ));
+            term.line(&format!(
+                "{DETAIL}{}",
+                m.fg(
+                    pal::GREY,
+                    lang.pick(
+                        "Das kann einen Moment dauern. Mit `stonewave doctor` siehst du, ob die Hintergrundaufgabe läuft. Online ist der PC, sobald die Verbindung steht und du in Windows angemeldet bist.",
+                        "This can take a moment. `stonewave doctor` shows whether the background task runs. The PC is online as soon as the line is up and while you are signed in to Windows."
+                    )
+                )
+            ));
+            term.flush()?;
+            Ok(Outcome::Done)
+        }
+        Line::NotEnabled => {
+            term.line(&format!(
+                "{INDENT}{} {}",
+                m.fg_bold(pal::AMBER, "◆"),
+                m.bold(crate::pc_service::relay_not_enabled_line(lang))
+            ));
+            term.flush()?;
+            Ok(Outcome::Failed)
+        }
+    }
 }
 
 fn fail(term: &mut Term, what: &str, detail: &str, nothing: &str) -> Result<Outcome> {
@@ -1007,7 +1222,7 @@ impl Pace for TermPace<'_> {
 
 pub fn connect(term: &mut Term, host: &Host, rng: &mut Rng) -> Result<Outcome> {
     let m = term.mode();
-    banner::show(term)?;
+    banner::show(term, crate::ui::german())?;
     term.line(&dim_note(
         m,
         "demo · this prototype changes nothing on this machine",
@@ -1432,7 +1647,7 @@ pub fn doctor(
 // ---------------------------------------------------------------- banner
 
 pub fn banner_only(term: &mut Term) -> Result<Outcome> {
-    banner::show(term)?;
+    banner::show(term, crate::ui::german())?;
     term.blank();
     term.flush()?;
     Ok(Outcome::Done)
@@ -1555,6 +1770,7 @@ mod tests {
             },
             checks: &good_checks,
             pc: None,
+            bg: None,
         };
         let account_http = FakeHttp::new(account);
         let relay_http = FakeHttp::new(relay_replies);
@@ -1753,20 +1969,61 @@ mod tests {
 
     // ---------------------------------------------------------------- the connect of a Windows PC
 
+    /// A made-up background part: it records what `connect` asked of it and answers as the test says.
+    struct FakeBg {
+        calls: std::cell::RefCell<Vec<String>>,
+        install: std::cell::RefCell<std::result::Result<Vec<String>, String>>,
+        line: std::cell::Cell<crate::pc_service::Line>,
+        dir: std::path::PathBuf,
+    }
+
+    impl crate::pc_service::Background for FakeBg {
+        fn install(&self, _: Lang) -> std::result::Result<Vec<String>, String> {
+            self.calls.borrow_mut().push("install".into());
+            // the key is on disk when the task is made
+            assert!(self.dir.join("server.key").is_file());
+            self.install.borrow().clone()
+        }
+        fn wait_online(&self, _since: u64) -> crate::pc_service::Line {
+            self.calls.borrow_mut().push("wait".into());
+            self.line.get()
+        }
+        fn clear_revoked(&self) -> std::io::Result<()> {
+            self.calls.borrow_mut().push("clear".into());
+            match std::fs::remove_file(self.dir.join("revoked")) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+    }
+
     /// A made-up PC: the folder under `%LOCALAPPDATA%`, the machine that must not be touched, and what `icacls` was asked.
     struct Pc {
         dir: TempDir,
         sys: crate::setup::fake::Fake,
         exec: crate::agent::exec::fake::Fake,
+        bg: FakeBg,
     }
 
     impl Pc {
         fn new() -> Pc {
+            let dir = TempDir::new("connect-pc");
+            let server = relay::Paths::pc_in(dir.path()).dir;
             Pc {
-                dir: TempDir::new("connect-pc"),
+                bg: FakeBg {
+                    calls: Default::default(),
+                    install: std::cell::RefCell::new(Ok(Vec::new())),
+                    line: std::cell::Cell::new(crate::pc_service::Line::Up),
+                    dir: server,
+                },
+                dir,
                 sys: crate::setup::fake::Fake::new(),
                 exec: crate::agent::exec::fake::Fake::new(&[]),
             }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.bg.calls.borrow().clone()
         }
 
         fn paths(&self) -> relay::Paths {
@@ -1811,6 +2068,7 @@ mod tests {
                 exec: &pc.exec,
                 user: "TESTPC\\ada",
             }),
+            bg: Some(&pc.bg),
         };
         let account_http = FakeHttp::new(account);
         let relay_http = FakeHttp::new(relay_replies);
@@ -1898,6 +2156,11 @@ mod tests {
                 assert!(icacls.is_empty(), "{icacls:?}");
             }
 
+            // the task was set up after the key was stored, and the line was waited for; the marker was cleared first
+            assert_eq!(pc.calls(), ["clear", "install", "wait"]);
+            // `stonewave status` is not promised yet
+            assert!(!shown.contains("stonewave status"), "{shown}");
+
             // the secret is not on the screen
             let seed = std::fs::read_to_string(pc.paths().seed()).unwrap();
             assert!(!shown.contains(seed.trim()), "the key is on the screen");
@@ -1906,10 +2169,12 @@ mod tests {
                     "diesen PC zu verbinden",
                     "Diesen PC mit Wave verbinden",
                     "office-pc mit Acme GmbH verbinden?",
-                    "keine Administratorrechte",
+                    "ohne Administratorrechte",
                     "Registriert",
-                    "Der PC ist in Wave eingetragen. Online geht er mit dem nächsten Schritt.",
-                    "Der Schlüssel liegt nur für dein Konto in",
+                    "Der PC ist online in Wave.",
+                    "solange du in Windows angemeldet bist",
+                    "Wave kann auf diesem PC nichts starten oder lesen",
+                    "`stonewave doctor`",
                 ] {
                     assert!(shown.contains(want), "{want} missing in:\n{shown}");
                 }
@@ -1921,8 +2186,10 @@ mod tests {
                     "Sign in to connect this PC",
                     "Connect office-pc to Acme GmbH?",
                     "no administrator rights",
-                    "This PC is enrolled in Wave. It goes online with the next step.",
-                    "The key is kept for your account only, in",
+                    "The PC is online in Wave.",
+                    "as long as you are signed in to Windows",
+                    "Wave cannot start or read anything on this PC",
+                    "`stonewave doctor`",
                 ] {
                     assert!(shown.contains(want), "{want} missing in:\n{shown}");
                 }
@@ -1965,6 +2232,247 @@ mod tests {
         assert!(!de.contains("sudo"), "{de}");
         assert!(pc.names().is_empty());
         assert!(pc.exec.lines().is_empty());
+        assert!(pc.calls().is_empty(), "no task without an enrolment");
+    }
+
+    #[test]
+    fn a_line_that_is_not_up_yet_is_said_as_it_is() {
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            pc.bg.line.set(crate::pc_service::Line::NotYet);
+            let (out, shown) = run_connect_pc(
+                &pc,
+                lang,
+                signed_in(),
+                vec![reply(201, ENROLLED)],
+                true,
+                false,
+            );
+            println!("---- still connecting ({lang:?})\n{shown}");
+            // the PC is enrolled and the task runs: that is no failure
+            assert!(matches!(out, Outcome::Done), "{shown}");
+            let (want, not) = if lang == Lang::De {
+                ("verbindet sich noch", "ist online in Wave")
+            } else {
+                ("is still connecting", "is online in Wave")
+            };
+            assert!(shown.contains(want), "{shown}");
+            assert!(shown.contains("`stonewave doctor`"), "{shown}");
+            assert!(!shown.contains(not), "must not claim online:\n{shown}");
+            assert!(!shown.contains("stonewave status"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_company_without_server_connections_gets_the_calm_sentence_at_the_end_too() {
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            pc.bg.line.set(crate::pc_service::Line::NotEnabled);
+            let (out, shown) = run_connect_pc(
+                &pc,
+                lang,
+                signed_in(),
+                vec![reply(201, ENROLLED)],
+                true,
+                false,
+            );
+            assert!(matches!(out, Outcome::Failed), "{shown}");
+            let want = crate::pc_service::relay_not_enabled_line(lang);
+            assert!(shown.trim_end().ends_with(want), "{shown}");
+            assert!(!shown.contains("relay_not_enabled"), "{shown}");
+            // the key stays
+            assert_eq!(pc.names(), ["server.json", "server.key"]);
+        }
+    }
+
+    #[test]
+    fn a_task_that_cannot_be_made_leaves_the_pc_enrolled_and_says_so_calmly() {
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            *pc.bg.install.borrow_mut() =
+                Err("`schtasks /Create` failed: Access is denied.".into());
+            let (out, shown) = run_connect_pc(
+                &pc,
+                lang,
+                signed_in(),
+                vec![reply(201, ENROLLED)],
+                true,
+                false,
+            );
+            println!("---- no task ({lang:?})\n{shown}");
+            assert!(matches!(out, Outcome::Failed), "{shown}");
+            // the key stays, nothing was waited for
+            assert_eq!(pc.names(), ["server.json", "server.key"]);
+            assert_eq!(pc.calls(), ["clear", "install"]);
+            let want = if lang == Lang::De {
+                "ließ sich nicht einrichten"
+            } else {
+                "could not be set up"
+            };
+            assert!(shown.contains(want), "{shown}");
+            assert!(shown.contains("Access is denied"), "{shown}");
+            assert!(shown.contains("`stonewave connect`"), "{shown}");
+            assert!(!shown.contains("online in Wave"), "{shown}");
+        }
+    }
+
+    /// A PC that is connected already: the key is reused, nothing is enrolled, nobody is asked to sign in, and only the task is made again.
+    #[test]
+    fn a_connected_pc_only_gets_its_task_again() {
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            // first connect
+            let (out, _) = run_connect_pc(
+                &pc,
+                lang,
+                signed_in(),
+                vec![reply(201, ENROLLED)],
+                true,
+                false,
+            );
+            assert!(matches!(out, Outcome::Done));
+            let seed = std::fs::read_to_string(pc.paths().seed()).unwrap();
+            pc.bg.calls.borrow_mut().clear();
+
+            let machine = Machine {
+                sys: &pc.sys,
+                paths: pc.paths(),
+                checks: &|| panic!("a PC runs no checks of a server"),
+                pc: Some(crate::agent::key::Acl {
+                    exec: &pc.exec,
+                    user: "TESTPC\\ada",
+                }),
+                bg: Some(&pc.bg),
+            };
+            assert_eq!(
+                pc_already_connected(&machine).map(|i| i.name),
+                Some("web-01".to_owned())
+            );
+            // no answers are given for the account or the relay: any call to them would fail the test
+            let relay_acct = Account::parse("https://relay.test").unwrap();
+            let relay_http = FakeHttp::new(vec![]);
+            let enrol = Enrol {
+                relay: &relay_acct,
+                http: &relay_http,
+                yes: true,
+                trust: Vec::new(),
+            };
+            let mut term = Term::capture();
+            let out = connect_pc_again(&mut term, &host_pc(), &enrol, lang, &machine).unwrap();
+            let shown = term.shown();
+            println!("---- connect again ({lang:?})\n{shown}");
+            assert!(matches!(out, Outcome::Done), "{shown}");
+            assert_eq!(pc.calls(), ["clear", "install", "wait"]);
+            assert_eq!(
+                std::fs::read_to_string(pc.paths().seed()).unwrap(),
+                seed,
+                "the same key"
+            );
+            assert!(shown.contains("web-01"), "{shown}");
+            assert!(
+                shown.contains(lang.pick("Schon verbunden", "Already connected")),
+                "{shown}"
+            );
+            // and without --yes it asks first, and a no changes nothing
+            pc.bg.calls.borrow_mut().clear();
+            let ask = Enrol {
+                yes: false,
+                ..Enrol {
+                    relay: &relay_acct,
+                    http: &relay_http,
+                    yes: false,
+                    trust: Vec::new(),
+                }
+            };
+            let mut term = Term::capture();
+            let out = connect_pc_again(&mut term, &host_pc(), &ask, lang, &machine).unwrap();
+            assert!(matches!(out, Outcome::Declined), "{}", term.shown());
+            assert!(pc.calls().is_empty());
+        }
+    }
+
+    /// Wave cut the PC off earlier (the marker is there): the old key is no use, so `connect` goes the whole way again.
+    #[test]
+    fn a_pc_that_wave_cut_off_is_not_taken_as_connected() {
+        let pc = Pc::new();
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let machine = Machine {
+            sys: &pc.sys,
+            paths: pc.paths(),
+            checks: &|| panic!("no checks"),
+            pc: None,
+            bg: None,
+        };
+        assert!(pc_already_connected(&machine).is_some());
+        std::fs::write(pc.paths().dir.join("revoked"), "x").unwrap();
+        assert!(pc_already_connected(&machine).is_none());
+        // a new connect clears the marker before the task is made
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        assert!(!pc.paths().dir.join("revoked").exists());
+    }
+
+    /// The daemon stopped because the relay address in `server.json` is unusable: `connect` must not reuse that file, it enrols anew.
+    #[test]
+    fn a_pc_with_an_unusable_relay_address_is_enrolled_anew_by_connect() {
+        let pc = Pc::new();
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let machine = Machine {
+            sys: &pc.sys,
+            paths: pc.paths(),
+            checks: &|| panic!("no checks"),
+            pc: None,
+            bg: None,
+        };
+        let good = relay::load(&pc.paths()).unwrap().1;
+        assert!(Account::parse(&good.relay).is_ok());
+        assert!(pc_already_connected(&machine).is_some());
+        // the file now holds an address nobody can use
+        let bad = relay::Identity {
+            relay: "this is not an address".into(),
+            ..good.clone()
+        };
+        std::fs::write(pc.paths().identity(), bad.to_json()).unwrap();
+        assert!(
+            pc_already_connected(&machine).is_none(),
+            "not taken as connected"
+        );
+        // connect goes the whole way again and replaces the file
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let now = relay::load(&pc.paths()).unwrap().1;
+        assert!(Account::parse(&now.relay).is_ok(), "{}", now.relay);
+        assert!(pc_already_connected(&machine).is_some());
     }
 
     /// Wave only switches the relay on for some companies: one calm sentence, nothing written, no code on the screen.

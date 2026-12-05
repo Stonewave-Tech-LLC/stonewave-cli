@@ -156,7 +156,7 @@ impl Ui for TermUi<'_> {
     }
 
     fn banner(&mut self) -> Result<()> {
-        crate::banner::show_agent(self.term)
+        crate::banner::show_agent(self.term, crate::ui::german())
     }
 
     fn flush(&mut self) -> Result<()> {

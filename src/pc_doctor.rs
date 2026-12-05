@@ -101,9 +101,19 @@ fn curl(p: &dyn Probe) -> Finding {
     }
 }
 
-/// The account only: a PC has no `server.json` with a relay address yet.
+/// The account, and the relay once this PC is connected (its `server.json` says where) or `STONEWAVE_RELAY_URL` names one.
 fn outbound(p: &dyn Probe) -> Finding {
-    outbound_to(p, None)
+    outbound_to(p, relay_endpoint(p), crate::doctor::Who::Pc)
+}
+
+/// Where the background part of this PC connects: the address `STONEWAVE_RELAY_URL` names, else the relay in its `server.json`; `None` when the
+/// PC is not connected yet.
+fn relay_endpoint(p: &dyn Probe) -> Option<(String, u16)> {
+    if let Some(e) = crate::doctor::env_endpoint(p, "STONEWAVE_RELAY_URL") {
+        return Some(e);
+    }
+    let id = crate::relay::Identity::parse(&p.read(&identity_path(p)?)?)?;
+    Some(crate::doctor::host_port(&id.relay))
 }
 
 /// The profile folder of the user, where Stonewave keeps what it needs on a PC (never `%APPDATA%`, which roams).
@@ -157,15 +167,129 @@ fn connected(p: &dyn Probe) -> Finding {
     }
 }
 
+/// A path in the server folder of this PC (`<LOCALAPPDATA>\stonewave\server\<file>`), as text.
+fn server_file(p: &dyn Probe, file: &str) -> Option<String> {
+    local_app_data(p).map(|d| format!("{d}\\stonewave\\server\\{file}"))
+}
+
+/// A state is fresh when it was written at most this long ago. The daemon reports once a minute.
+const FRESH_S: u64 = 150;
+
+/// Whether the background task exists, and whether it keeps the line to Wave (`task`). Windows tells whether a task exists, but not in
+/// words that are the same on every PC, so "it runs" is what the daemon itself shows: its report is fresh, or its line says connected.
+fn task(p: &dyn Probe) -> Finding {
+    use crate::pc_service::{HEALTH_FILE, REVOKED_FILE, TASK_NAME, TUNNEL_FILE, TunnelNote};
+    let enrolled = identity_path(p).is_some_and(|f| p.exists(&f));
+    if !enrolled {
+        return found(
+            Level::Info,
+            "not needed yet · this PC is not connected",
+            "noch nicht nötig · dieser PC ist nicht verbunden",
+        );
+    }
+    if server_file(p, REVOKED_FILE).is_some_and(|f| p.exists(&f)) {
+        return found(
+            Level::Info,
+            "stopped · Wave cut this PC off; `stonewave connect` connects it again",
+            "angehalten · Wave hat diesen PC getrennt; `stonewave connect` verbindet ihn wieder",
+        );
+    }
+    let Some(ran) = p.run_checked("schtasks", &["/Query", "/TN", TASK_NAME]) else {
+        return found(
+            Level::Info,
+            "unknown (Windows did not answer about the background task)",
+            "unbekannt (Windows hat zur Hintergrundaufgabe nicht geantwortet)",
+        );
+    };
+    if ran.code != Some(0) {
+        return found(
+            Level::Warn,
+            "the background task is missing · run `stonewave connect` to set it up again",
+            "die Hintergrundaufgabe fehlt · starte `stonewave connect`, um sie neu einzurichten",
+        );
+    }
+    let now = p.now_secs();
+    let fresh = |ts: u64| now.saturating_sub(ts) <= FRESH_S;
+    let report_ts = server_file(p, HEALTH_FILE)
+        .and_then(|f| p.read(&f))
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("ts")?.as_u64());
+    let note = server_file(p, TUNNEL_FILE)
+        .and_then(|f| p.read(&f))
+        .and_then(|t| TunnelNote::parse(&t));
+    let up = report_ts.is_some_and(fresh)
+        || note
+            .as_ref()
+            .is_some_and(|n| n.state == "connected" && fresh(n.ts));
+    if up {
+        return found(
+            Level::Ok,
+            "the background task runs · the line to Wave is up",
+            "die Hintergrundaufgabe läuft · die Verbindung zu Wave steht",
+        );
+    }
+    match note {
+        Some(n) if n.is_not_enabled() => found(
+            Level::Warn,
+            crate::pc_service::relay_not_enabled_line(crate::lang::Lang::En),
+            crate::pc_service::relay_not_enabled_line(crate::lang::Lang::De),
+        ),
+        Some(n) if n.is_stopped() => found(
+            Level::Warn,
+            "the line to Wave has stopped (the address of Wave saved on this PC is not usable) · run `stonewave connect` to set it up again",
+            "die Verbindung zu Wave ist angehalten (die auf diesem PC gespeicherte Adresse von Wave ist nicht nutzbar) · starte `stonewave connect`, um sie neu einzurichten",
+        ),
+        Some(n) if matches!(n.state.as_str(), "connecting" | "connected") && fresh(n.ts) => found(
+            Level::Info,
+            "the background task is there · it is connecting to Wave",
+            "die Hintergrundaufgabe ist da · sie verbindet sich gerade mit Wave",
+        ),
+        Some(n) => found(
+            Level::Warn,
+            format!(
+                "the background task is there, but the line to Wave is not up ({})",
+                crate::connect::tame(&n.detail, 80)
+            ),
+            "die Hintergrundaufgabe ist da, aber die Verbindung zu Wave steht nicht",
+        ),
+        None => found(
+            Level::Info,
+            "the background task is there · no report from it yet (it starts when you sign in to Windows)",
+            "die Hintergrundaufgabe ist da · noch kein Bericht von ihr (sie startet, wenn du dich in Windows anmeldest)",
+        ),
+    }
+}
+
+/// "Restart needed": Windows Update or the component store waits for a restart. Only in the health report (`pc_health.rs`).
+fn reboot_required(p: &dyn Probe) -> Finding {
+    match p.reboot_pending() {
+        Some(true) => found(
+            Level::Warn,
+            "a restart is needed to finish updates",
+            "ein Neustart ist nötig, um Updates abzuschließen",
+        ),
+        Some(false) => found(Level::Ok, "no restart needed", "kein Neustart nötig"),
+        None => found(
+            Level::Info,
+            "unknown (Windows did not say whether a restart is needed)",
+            "unbekannt (Windows hat nicht gesagt, ob ein Neustart nötig ist)",
+        ),
+    }
+}
+
+/// The checks the health report has on top of the doctor's list.
+pub const HEALTH_EXTRA: [Def; 1] = [("reboot_required", "Restart", "Neustart", reboot_required)];
+
 /// All checks of a PC, in the order they are shown: id, English label, German label, check. No root, systemd, OpenSSH, clock or firewall
 /// check: they do not mean anything on a PC.
-pub const PC_CHECKS: [Def; 6] = [
+pub const PC_CHECKS: [Def; 7] = [
     ("os", "System", "System", os),
     ("arch", "CPU", "CPU", arch),
     ("curl", "curl", "curl", curl),
     ("outbound", "Outbound", "Verbindung zu Stonewave", outbound),
     ("disk", "Disk", "Festplatte", disk),
     ("connected", "Connected", "Verbunden", connected),
+    ("task", "Task", "Aufgabe", task),
 ];
 
 /// The few Windows functions the checks stand on. On every other system they know nothing (`None`), and the tests use made-up values.
@@ -197,6 +321,41 @@ pub(crate) mod sys {
                 total: *mut u64,
                 total_free: *mut u64,
             ) -> i32;
+            pub fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+            pub fn GetTickCount64() -> u64;
+        }
+
+        /// `MEMORYSTATUSEX`.
+        #[repr(C)]
+        pub struct MemoryStatusEx {
+            pub length: u32,
+            pub memory_load: u32,
+            pub total_phys: u64,
+            pub avail_phys: u64,
+            pub total_page_file: u64,
+            pub avail_page_file: u64,
+            pub total_virtual: u64,
+            pub avail_virtual: u64,
+            pub avail_extended_virtual: u64,
+        }
+
+        /// `HKEY_LOCAL_MACHINE` (a predefined handle: the sign-extended `0x80000002`).
+        pub const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+        /// `KEY_READ`: read only.
+        pub const KEY_READ: u32 = 0x0002_0019;
+        pub const ERROR_SUCCESS: i32 = 0;
+        pub const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            pub fn RegOpenKeyExW(
+                key: isize,
+                sub_key: *const u16,
+                options: u32,
+                desired: u32,
+                result: *mut isize,
+            ) -> i32;
+            pub fn RegCloseKey(key: isize) -> i32;
         }
     }
 
@@ -234,8 +393,9 @@ pub(crate) mod sys {
         None
     }
 
+    /// Free (for the caller) and total megabytes of the drive of `path`.
     #[cfg(windows)]
-    pub fn free_mb(path: &str) -> Option<u64> {
+    fn disk_mb(path: &str) -> Option<(u64, u64)> {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = std::ffi::OsStr::new(path)
             .encode_wide()
@@ -252,7 +412,111 @@ pub(crate) mod sys {
                 &mut total_free,
             )
         };
-        (ok != 0).then_some(free_to_caller / (1024 * 1024))
+        (ok != 0).then_some((free_to_caller / (1024 * 1024), total / (1024 * 1024)))
+    }
+
+    #[cfg(windows)]
+    pub fn free_mb(path: &str) -> Option<u64> {
+        disk_mb(path).map(|d| d.0)
+    }
+
+    #[cfg(windows)]
+    pub fn total_mb(path: &str) -> Option<u64> {
+        disk_mb(path).map(|d| d.1)
+    }
+
+    #[cfg(not(windows))]
+    pub fn total_mb(_path: &str) -> Option<u64> {
+        None
+    }
+
+    /// Available and total physical memory in megabytes (`GlobalMemoryStatusEx`).
+    #[cfg(windows)]
+    pub fn memory_mb() -> Option<(u64, u64)> {
+        let mut m = win::MemoryStatusEx {
+            length: std::mem::size_of::<win::MemoryStatusEx>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        // SAFETY: `m` is a live MEMORYSTATUSEX with its length set; the function only fills it in.
+        let ok = unsafe { win::GlobalMemoryStatusEx(&mut m) };
+        (ok != 0).then_some((m.avail_phys / (1024 * 1024), m.total_phys / (1024 * 1024)))
+    }
+
+    #[cfg(not(windows))]
+    pub fn memory_mb() -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Seconds since the system started (`GetTickCount64`).
+    #[cfg(windows)]
+    pub fn uptime_s() -> Option<u64> {
+        // SAFETY: GetTickCount64 has no arguments and cannot fail.
+        Some(unsafe { win::GetTickCount64() } / 1000)
+    }
+
+    #[cfg(not(windows))]
+    pub fn uptime_s() -> Option<u64> {
+        None
+    }
+
+    /// Whether a key under `HKEY_LOCAL_MACHINE` is there: `Some(true)` / `Some(false)`, or `None` when the registry did not say
+    /// (no right to look, or an error). Read only: the key is opened with `KEY_READ` and closed again.
+    #[cfg(windows)]
+    fn hklm_key_exists(sub_key: &str) -> Option<bool> {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::ffi::OsStr::new(sub_key)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut handle: isize = 0;
+        // SAFETY: `wide` is a NUL-terminated string that outlives the call, and `handle` is a live out value.
+        let status = unsafe {
+            win::RegOpenKeyExW(
+                win::HKEY_LOCAL_MACHINE,
+                wide.as_ptr(),
+                0,
+                win::KEY_READ,
+                &mut handle,
+            )
+        };
+        match status {
+            win::ERROR_SUCCESS => {
+                // SAFETY: `handle` was just opened by RegOpenKeyExW and is closed exactly once.
+                unsafe { win::RegCloseKey(handle) };
+                Some(true)
+            }
+            win::ERROR_FILE_NOT_FOUND => Some(false),
+            _ => None,
+        }
+    }
+
+    /// "Restart needed": one of the two keys Windows Update and the component store create when they wait for a restart.
+    #[cfg(windows)]
+    pub fn reboot_pending() -> Option<bool> {
+        let keys = [
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
+        ];
+        let answers = keys.map(hklm_key_exists);
+        if answers.contains(&Some(true)) {
+            Some(true)
+        } else if answers.iter().all(|a| *a == Some(false)) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn reboot_pending() -> Option<bool> {
+        None
     }
 
     #[cfg(not(windows))]
@@ -289,6 +553,18 @@ mod tests {
         }
         fn run(&self, _: &str, _: &[&str]) -> Option<String> {
             panic!("a PC check must not run a command");
+        }
+        /// The only command a PC check asks: whether the background task is there.
+        fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<doctor::Ran> {
+            assert_eq!(
+                (cmd, args),
+                ("schtasks", &["/Query", "/TN", "Stonewave-PC"][..])
+            );
+            Some(doctor::Ran {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
         }
         fn connect(&self, host: &str, port: u16) -> Result<Duration, String> {
             assert_eq!(
@@ -353,12 +629,25 @@ mod tests {
     fn a_good_pc_passes_and_has_exactly_these_checks() {
         let checks = run(&good_pc());
         let ids: Vec<_> = checks.iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["os", "arch", "curl", "outbound", "disk", "connected"]);
+        assert_eq!(
+            ids,
+            [
+                "os",
+                "arch",
+                "curl",
+                "outbound",
+                "disk",
+                "connected",
+                "task"
+            ]
+        );
         assert!(doctor::passed(&checks));
         for id in ["os", "arch", "curl", "outbound", "disk"] {
             assert_eq!(get(&checks, id).level, Level::Ok, "{id}");
         }
         assert_eq!(get(&checks, "connected").level, Level::Info);
+        // not connected: no task is needed, and none is looked for
+        assert_eq!(get(&checks, "task").level, Level::Info);
         assert_eq!(get(&checks, "os").detail, "Windows 11 · build 26200");
         assert_eq!(get(&checks, "os").detail_de, "Windows 11 · Build 26200");
         assert_eq!(get(&checks, "disk").detail, "120000 MB free on C:");
@@ -533,7 +822,7 @@ mod tests {
         assert_eq!(v["applicable"], true);
         assert_eq!(v["os"], "windows");
         let items = v["checks"].as_array().unwrap();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 7);
         for c in items {
             let keys: Vec<_> = c.as_object().unwrap().keys().cloned().collect();
             assert_eq!(keys.len(), 3, "{c}");
@@ -622,5 +911,235 @@ mod tests {
         // curl.exe is part of every supported Windows
         assert_eq!(sys::system_file_exists("curl.exe"), Some(true));
         assert_eq!(sys::system_file_exists("no-such-file.exe"), Some(false));
+    }
+
+    // ---- the `task` check
+
+    const LOCAL: &str = "C:\\Users\\someone\\AppData\\Local";
+
+    /// A PC that is connected, with what its background part wrote and what Windows says about the task.
+    struct Tasked {
+        enrolled: bool,
+        marker: bool,
+        /// `Some(code)` of `schtasks /Query`; `None`: it could not be run.
+        query: Option<i32>,
+        health: Option<&'static str>,
+        tunnel: Option<&'static str>,
+        now: u64,
+    }
+
+    impl Probe for Tasked {
+        fn read(&self, path: &str) -> Option<String> {
+            let text = if path.ends_with("health.json") {
+                self.health
+            } else if path.ends_with("tunnel.json") {
+                self.tunnel
+            } else {
+                None
+            };
+            text.map(str::to_owned)
+        }
+        fn exists(&self, path: &str) -> bool {
+            (self.enrolled && path.ends_with("server.json"))
+                || (self.marker && path.ends_with("revoked"))
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            panic!("only run_checked");
+        }
+        fn run_checked(&self, _: &str, _: &[&str]) -> Option<doctor::Ran> {
+            self.query.map(|code| doctor::Ran {
+                code: Some(code),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        fn connect(&self, _: &str, _: u16) -> Result<Duration, String> {
+            Ok(Duration::from_millis(5))
+        }
+        fn env(&self, name: &str) -> Option<String> {
+            (name == "LOCALAPPDATA").then(|| LOCAL.to_owned())
+        }
+        fn now_secs(&self) -> u64 {
+            self.now
+        }
+    }
+
+    fn tasked() -> Tasked {
+        Tasked {
+            enrolled: true,
+            marker: false,
+            query: Some(0),
+            health: None,
+            tunnel: None,
+            now: 10_000,
+        }
+    }
+
+    fn task_of(p: &Tasked) -> (Level, String, String) {
+        task(p)
+    }
+
+    #[test]
+    fn the_task_check_says_what_is_true_in_each_state() {
+        // not connected: nothing to run
+        let mut p = tasked();
+        p.enrolled = false;
+        assert_eq!(task_of(&p).0, Level::Info);
+
+        // connected, Wave cut it off: stopped, and how to start again
+        let mut p = tasked();
+        p.marker = true;
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Info);
+        assert!(
+            en.contains("stopped") && en.contains("stonewave connect"),
+            "{en}"
+        );
+        assert!(de.contains("angehalten"), "{de}");
+
+        // connected but the task is gone: a warning with the way out
+        let mut p = tasked();
+        p.query = Some(1);
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Warn);
+        assert!(
+            en.contains("missing") && en.contains("stonewave connect"),
+            "{en}"
+        );
+        assert!(de.contains("fehlt"), "{de}");
+
+        // Windows did not answer: unknown, no accusation
+        let mut p = tasked();
+        p.query = None;
+        assert_eq!(task_of(&p).0, Level::Info);
+
+        // the task is there and the daemon reported a minute ago: it runs
+        let mut p = tasked();
+        p.health = Some(r#"{"ts":9950,"health":{}}"#);
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Ok);
+        assert!(en.contains("runs") && de.contains("läuft"), "{en} / {de}");
+
+        // the line says connected a moment ago (the first report is not written yet)
+        let mut p = tasked();
+        p.tunnel = Some(r#"{"state":"connected","detail":"","ts":9990}"#);
+        assert_eq!(task_of(&p).0, Level::Ok);
+
+        // the same words an hour later are old news
+        let mut p = tasked();
+        p.now = 20_000;
+        p.health = Some(r#"{"ts":9950,"health":{}}"#);
+        p.tunnel = Some(r#"{"state":"connected","detail":"","ts":9990}"#);
+        assert_eq!(task_of(&p).0, Level::Warn);
+
+        // the task is there but nothing was ever written: still starting (it starts at logon)
+        let (l, en, _) = task_of(&tasked());
+        assert_eq!(l, Level::Info);
+        assert!(en.contains("no report from it yet"), "{en}");
+
+        // the daemon stopped because of the address saved on this PC: the way out is `connect`
+        let mut p = tasked();
+        p.tunnel = Some(
+            r#"{"state":"stopped","detail":"the relay address in server.json is not usable","ts":9990}"#,
+        );
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Warn);
+        assert!(
+            en.contains("stopped") && en.contains("stonewave connect"),
+            "{en}"
+        );
+        assert!(
+            de.contains("angehalten") && de.contains("stonewave connect"),
+            "{de}"
+        );
+
+        // Wave refuses the company: the calm sentence, no code
+        let mut p = tasked();
+        p.tunnel =
+            Some(r#"{"state":"reconnecting","detail":"refused: relay_not_enabled","ts":9990}"#);
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Warn);
+        assert_eq!(en, crate::pc_service::relay_not_enabled_line(Lang::En));
+        assert_eq!(de, crate::pc_service::relay_not_enabled_line(Lang::De));
+        assert!(!en.contains("relay_not_enabled") && !de.contains("relay_not_enabled"));
+
+        // the line is down for another reason: said, German without the English reason
+        let mut p = tasked();
+        p.tunnel = Some(r#"{"state":"reconnecting","detail":"curl: timed out","ts":9990}"#);
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Warn);
+        assert!(en.contains("timed out"), "{en}");
+        assert!(
+            !de.contains("timed out") && de.contains("steht nicht"),
+            "{de}"
+        );
+    }
+
+    #[test]
+    fn the_outbound_check_names_the_background_part_of_the_pc() {
+        /// A PC on which nothing can be reached.
+        struct Down;
+        impl Probe for Down {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn exists(&self, _: &str) -> bool {
+                false
+            }
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                None
+            }
+            fn connect(&self, _: &str, _: u16) -> Result<Duration, String> {
+                Err("timed out".into())
+            }
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let f = doctor::outbound_to(&Down, None, doctor::Who::Pc);
+        assert_eq!(f.0, Level::Fail);
+        assert!(
+            f.1.ends_with("the background part of this PC only connects outbound"),
+            "{}",
+            f.1
+        );
+        assert!(
+            f.2.ends_with("der Hintergrundteil dieses PCs baut die Verbindung nur nach außen auf"),
+            "{}",
+            f.2
+        );
+        for t in [&f.1, &f.2] {
+            assert!(
+                !t.contains("daemon") && !t.contains("Stonewave-Dienst"),
+                "{t}"
+            );
+        }
+        // and the Linux wording is unchanged
+        let f = doctor::outbound_to(&Down, None, doctor::Who::Server);
+        assert!(
+            f.1.ends_with("the daemon only connects outbound"),
+            "{}",
+            f.1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_real_calls_for_the_health_report_answer_on_windows() {
+        let (avail, total) = sys::memory_mb().expect("GlobalMemoryStatusEx answers");
+        assert!(
+            total >= 512 && avail > 0 && avail <= total,
+            "{avail} of {total}"
+        );
+        let up = sys::uptime_s().expect("GetTickCount64 answers");
+        assert!(up < 3_650 * 86_400, "{up}");
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        let (free, size) = (
+            sys::free_mb(&local).unwrap(),
+            sys::total_mb(&local).unwrap(),
+        );
+        assert!(size >= free && size > 0, "{free} of {size}");
+        // read only; the answer depends on this PC, so only that it is an answer is checked
+        assert!(sys::reboot_pending().is_some(), "the registry answered");
     }
 }

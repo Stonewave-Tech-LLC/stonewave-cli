@@ -146,51 +146,43 @@ pub fn frame(mode: ColorMode, crest: Option<f32>) -> Vec<String> {
     lines
 }
 
-/// Set by the agent screens: the banner then talks about connecting an agent, not about a server.
-static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-static PC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the banner talks about under the name. Passed to the drawing code, never kept in a global, so screens running side by side cannot see each other's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Setting up a server.
+    Server,
+    /// Connecting an agent (`agent connect`, `login`).
+    Agent,
+    /// Connecting a Windows PC.
+    Pc,
+}
 
 /// [`show`] for the connect of a Windows PC.
-pub fn show_pc(term: &mut Term) -> Result<()> {
-    PC.store(true, std::sync::atomic::Ordering::Relaxed);
-    let r = show(term);
-    PC.store(false, std::sync::atomic::Ordering::Relaxed);
-    r
+pub fn show_pc(term: &mut Term, german: bool) -> Result<()> {
+    show_as(term, Kind::Pc, german)
 }
 
 /// [`show`] for the agent screens (`agent connect`, `login`).
-pub fn show_agent(term: &mut Term) -> Result<()> {
-    AGENT.store(true, std::sync::atomic::Ordering::Relaxed);
-    let r = show(term);
-    AGENT.store(false, std::sync::atomic::Ordering::Relaxed);
-    r
+pub fn show_agent(term: &mut Term, german: bool) -> Result<()> {
+    show_as(term, Kind::Agent, german)
 }
 
-/// What the banner says under the name: German when the run is German (`crate::ui::german`, set by the commands that speak one language).
-fn tagline() -> &'static str {
-    if AGENT.load(std::sync::atomic::Ordering::Relaxed) {
-        if crate::ui::german() {
-            "Agent mit Wave verbinden"
-        } else {
-            "Connect an agent to Wave"
-        }
-    } else if PC.load(std::sync::atomic::Ordering::Relaxed) {
-        if crate::ui::german() {
-            "Diesen PC mit Wave verbinden"
-        } else {
-            "Connect this PC to Wave"
-        }
-    } else if crate::ui::german() {
-        "Server einrichten für deinen Dev-Agenten"
-    } else {
-        "server setup for your dev agent"
+/// What the banner says under the name: German when the caller says so (each screen knows its own language; nothing is read from a
+/// process-wide setting, so screens of different languages can run side by side).
+fn tagline(kind: Kind, german: bool) -> &'static str {
+    match (kind, german) {
+        (Kind::Agent, true) => "Agent mit Wave verbinden",
+        (Kind::Agent, false) => "Connect an agent to Wave",
+        (Kind::Pc, true) => "Diesen PC mit Wave verbinden",
+        (Kind::Pc, false) => "Connect this PC to Wave",
+        (Kind::Server, true) => "Server einrichten für deinen Dev-Agenten",
+        (Kind::Server, false) => "server setup for your dev agent",
     }
 }
 
 /// The tagline and the version, right-aligned under the banner.
-fn subtitle(mode: ColorMode) -> String {
-    let left = tagline();
+fn subtitle(mode: ColorMode, kind: Kind, german: bool) -> String {
+    let left = tagline(kind, german);
     let right = format!("v{VERSION}");
     let gap = WIDTH
         .saturating_sub(left.chars().count() + right.len())
@@ -222,10 +214,14 @@ fn with_margin(lines: Vec<String>) -> Vec<String> {
 }
 
 /// Shows the banner, animated when the terminal allows it.
-pub fn show(term: &mut Term) -> Result<()> {
+pub fn show(term: &mut Term, german: bool) -> Result<()> {
+    show_as(term, Kind::Server, german)
+}
+
+fn show_as(term: &mut Term, kind: Kind, german: bool) -> Result<()> {
     let mode = term.mode();
     if !fits(term) {
-        term.line(&compact(mode, tagline()));
+        term.line(&compact(mode, tagline(kind, german)));
         return Ok(());
     }
 
@@ -255,7 +251,7 @@ pub fn show(term: &mut Term) -> Result<()> {
             term.line(&l);
         }
     }
-    term.line(&format!("{MARGIN}{}", subtitle(mode)));
+    term.line(&format!("{MARGIN}{}", subtitle(mode, kind, german)));
     term.flush()?;
     Ok(())
 }
@@ -302,6 +298,11 @@ mod tests {
 
     #[test]
     fn subtitle_is_as_wide_as_the_banner() {
-        assert_eq!(width(&subtitle(ColorMode::None)), WIDTH);
+        assert_eq!(width(&subtitle(ColorMode::None, Kind::Server, true)), WIDTH);
+        for kind in [Kind::Server, Kind::Agent, Kind::Pc] {
+            for german in [true, false] {
+                assert_eq!(width(&subtitle(ColorMode::None, kind, german)), WIDTH);
+            }
+        }
     }
 }

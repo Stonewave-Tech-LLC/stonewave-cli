@@ -16,7 +16,15 @@ fn run(args: &[&str]) -> Output {
         .expect("the binary runs")
 }
 
-const IDS: [&str; 6] = ["os", "arch", "curl", "outbound", "disk", "connected"];
+const IDS: [&str; 7] = [
+    "os",
+    "arch",
+    "curl",
+    "outbound",
+    "disk",
+    "connected",
+    "task",
+];
 
 #[test]
 fn doctor_json_has_the_shape_of_the_linux_doctor_plus_os() {
@@ -83,12 +91,21 @@ fn doctor_text_lists_the_pc_checks_in_both_languages() {
                 "Verbindung zu Stonewave",
                 "Festplatte",
                 "Verbunden",
+                "Aufgabe",
             ],
         ),
         (
             &["doctor", "--lang", "en"][..],
             "This computer · Windows PC",
-            ["System", "CPU", "curl", "Outbound", "Disk", "Connected"],
+            [
+                "System",
+                "CPU",
+                "curl",
+                "Outbound",
+                "Disk",
+                "Connected",
+                "Task",
+            ],
         ),
     ] {
         let o = run(args);

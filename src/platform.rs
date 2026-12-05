@@ -3,8 +3,8 @@
 //! `doctor`, `status` and `server …` look at a Linux server (`/etc/os-release`, systemd, `/var/lib/stonewave`). On a Windows PC or a Mac
 //! there is nothing to look at, and a red list of failed Linux checks would only frighten. So these commands ask [`gate`] first: on anything
 //! but Linux it prints one calm German sentence (or one JSON object with `--json`) and the exit code is [`EXIT_NOT_HERE`].
-//! Two exceptions on a Windows PC: plain `doctor` runs with the short list of `pc_doctor.rs` ([`has_pc_doctor`]), and `connect` enrols the
-//! PC with Wave ([`has_pc_connect`]).
+//! Three exceptions on a Windows PC: plain `doctor` runs with the short list of `pc_doctor.rs` ([`has_pc_doctor`]), `connect` enrols the
+//! PC with Wave and sets up its background task ([`has_pc_connect`]), and `daemon` is that background part ([`has_pc_daemon`]).
 //!
 //! The platform is a parameter ([`Os`]), not a `cfg`: the tests cover Windows, macOS and Linux on every runner.
 
@@ -94,6 +94,12 @@ pub fn has_pc_doctor(os: &Os) -> bool {
 /// Whether `connect` (also `connect --sign-in-only`) runs here as the connect of a PC instead of the calm sentence: on Windows, yes. It signs
 /// in, enrols the PC with Wave and keeps the key for the current user; it needs no administrator rights and sets up no services.
 pub fn has_pc_connect(os: &Os) -> bool {
+    matches!(os, Os::Windows)
+}
+
+/// Whether `daemon` runs here as the background part of a PC ("PC mode": it reports health and takes nothing in) instead of the calm
+/// sentence: on Windows, yes. A Mac is gated for it like for everything else. (`agent-shell` has no meaning on a PC: it stays gated there.)
+pub fn has_pc_daemon(os: &Os) -> bool {
     matches!(os, Os::Windows)
 }
 
