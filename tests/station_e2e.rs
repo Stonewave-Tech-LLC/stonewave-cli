@@ -3,11 +3,13 @@
 //! `docs/station.md` for what was and was not run against the real program.
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -135,7 +137,7 @@ fn fake_claude_version(dir: &Path, record: &Path, version: &str) -> PathBuf {
 }
 
 fn station(home: &Home, wave: &Wave, claude: &Path, work: &Path, extra: &[&str]) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
+    let mut c = common::stonewave();
     c.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &home.0)
@@ -152,7 +154,7 @@ fn station(home: &Home, wave: &Wave, claude: &Path, work: &Path, extra: &[&str])
             "--agent",
             "demo",
             "--wave",
-            &wave.url,
+            &common::loopback(&wave.url),
             "--key-env",
             "DEMO_KEY",
             "--workdir",
@@ -339,7 +341,7 @@ fn without_rooms_the_station_does_not_start() {
     let record = home.0.join("record.txt");
     let claude = fake_claude(&home.0, &record);
     let wave = serve(vec![inbox(vec![], 1)]);
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
+    let mut c = common::stonewave();
     c.env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", &home.0)
@@ -351,7 +353,7 @@ fn without_rooms_the_station_does_not_start() {
             "--agent",
             "demo",
             "--wave",
-            &wave.url,
+            &common::loopback(&wave.url),
             "--key-env",
             "DEMO_KEY",
             "--workdir",

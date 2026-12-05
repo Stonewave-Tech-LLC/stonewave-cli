@@ -3,12 +3,13 @@
 //!
 //! The program that is told to update is always a COPY of the built binary in a scratch folder, never the one cargo made.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use sha2::{Digest, Sha256};
 
-const EXE: &str = env!("CARGO_BIN_EXE_stonewave");
 const NEW_VERSION: &str = "99.0.0";
 const NEW_COMMIT: &str = "cafe0123";
 
@@ -31,7 +32,7 @@ impl Scratch {
         };
         let p = self.0.join("bin").join(name);
         if !p.exists() {
-            std::fs::copy(EXE, &p).unwrap();
+            std::fs::copy(common::binary_path(), &p).unwrap();
         }
         p
     }
@@ -101,8 +102,7 @@ fn good_release(dir: &Path, content: &[u8]) {
 
 fn run(program: &Path, rel: &Path, args: &[&str]) -> Output {
     output_of(
-        Command::new(program)
-            .args(args)
+        common::offline(Command::new(program).args(args))
             .env("STONEWAVE_UPDATE_TEST_DIR", rel)
             .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null()),
@@ -152,7 +152,7 @@ fn assert_refused(s: &Scratch, before: &[u8], o: &Output, reason: &str) {
 }
 
 fn own_version_line() -> String {
-    let o = Command::new(EXE).arg("--version").output().unwrap();
+    let o = common::stonewave().arg("--version").output().unwrap();
     out(&o).trim().to_owned()
 }
 
@@ -173,7 +173,7 @@ fn check_says_neu_for_a_newer_release_and_exits_1() {
     // looking changes nothing and fetches no file
     assert_eq!(
         std::fs::read(s.program()).unwrap(),
-        std::fs::read(EXE).unwrap()
+        std::fs::read(common::binary_path()).unwrap()
     );
 }
 

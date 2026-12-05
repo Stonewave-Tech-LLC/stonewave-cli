@@ -1,10 +1,12 @@
 //! `stonewave server check|health|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup`, `revoke`: the
 //! same options, the same output, the same exit codes. The real binary is run both ways.
 
-use std::process::{Command, Output};
+mod common;
+
+use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .args(args)
         .env("NO_COLOR", "1")
         .output()

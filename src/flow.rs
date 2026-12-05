@@ -452,7 +452,11 @@ pub(crate) fn connect_on(
     let wd = lang.pick(8, 6);
     let pc = machine.pc.is_some();
     let nothing = nothing_changed(lang, pc);
-    banner::show(term)?;
+    if pc {
+        banner::show_pc(term)?;
+    } else {
+        banner::show(term)?;
+    }
     term.line(&kv(
         m,
         INDENT,
@@ -739,10 +743,17 @@ fn enrol_and_set_up(
         Err(e) => {
             return fail(
                 term,
-                lang.pick(
-                    "Wave hat diesen Server nicht angenommen",
-                    "Wave did not accept this server",
-                ),
+                if pc {
+                    lang.pick(
+                        "Wave hat diesen PC nicht angenommen",
+                        "Wave did not accept this PC",
+                    )
+                } else {
+                    lang.pick(
+                        "Wave hat diesen Server nicht angenommen",
+                        "Wave did not accept this server",
+                    )
+                },
                 &relay_trouble(&e, lang),
                 nothing_changed(lang, pc),
             );
@@ -756,19 +767,36 @@ fn enrol_and_set_up(
         term.line(&format!(
             "{INDENT}{} {}",
             m.fg_bold(pal::RED, "✗"),
-            m.bold(lang.pick(
-                "Der Schlüssel des Servers ließ sich nicht speichern",
-                "Could not save the server key"
-            ))
+            m.bold(if pc {
+                lang.pick(
+                    "Der Schlüssel dieses PCs ließ sich nicht speichern",
+                    "Could not save the key of this PC",
+                )
+            } else {
+                lang.pick(
+                    "Der Schlüssel des Servers ließ sich nicht speichern",
+                    "Could not save the server key",
+                )
+            })
         ));
         term.line(&format!(
             "{DETAIL}{}",
             m.fg(
                 pal::GREY,
-                &lang.pick(
-                    format!("{e} · der Server ist bei Wave angemeldet; starte connect noch einmal"),
-                    format!("{e} · the server is registered at Wave; run connect again")
-                )
+                &match (pc, lang.is_de()) {
+                    (true, true) => format!(
+                        "{e} · es wurde kein Schlüssel auf diesem PC abgelegt; der PC ist aber bei Wave eingetragen, starte connect noch einmal"
+                    ),
+                    (true, false) => format!(
+                        "{e} · no key was left on this PC, but the PC is registered at Wave; run connect again"
+                    ),
+                    (false, true) => format!(
+                        "{e} · der Server ist bei Wave angemeldet; starte connect noch einmal"
+                    ),
+                    (false, false) => format!(
+                        "{e} · the server is registered at Wave; run connect again"
+                    ),
+                }
             )
         ));
         term.flush()?;
@@ -1849,6 +1877,8 @@ mod tests {
                 "Vorprüfung",
                 "Precheck",
                 "daemon",
+                "Server einrichten",
+                "server setup",
                 "Daemon",
                 "systemd",
             ] {
@@ -1874,6 +1904,7 @@ mod tests {
             if lang == Lang::De {
                 for want in [
                     "diesen PC zu verbinden",
+                    "Diesen PC mit Wave verbinden",
                     "office-pc mit Acme GmbH verbinden?",
                     "keine Administratorrechte",
                     "Registriert",

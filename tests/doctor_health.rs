@@ -4,10 +4,10 @@
 //! This also runs on a machine that has none of the tools (a developer laptop): what cannot be read is
 //! listed under `not_collected`, and the program still answers.
 
-use std::process::Command;
+mod common;
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .args(args)
         .env_remove("NO_COLOR")
         .output()

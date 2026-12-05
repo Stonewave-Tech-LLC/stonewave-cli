@@ -2,6 +2,8 @@
 //! on this machine, a temporary home folder, and **the keychain switched off** (`STONEWAVE_KEYCHAIN=off`), so nothing here ever touches
 //! the keychain of the person who runs the tests. What is stored in a keychain is tested in `src/agent/signin/tests.rs` with a fake one.
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -28,7 +30,7 @@ impl Home {
     fn command(&self) -> Command {
         let tmp = self.0.join("tmp");
         std::fs::create_dir_all(&tmp).unwrap();
-        let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
+        let mut c = common::stonewave();
         c.env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
             .env("APPDATA", self.0.join("roaming"))
@@ -41,8 +43,6 @@ impl Home {
             .env("STONEWAVE_NO_ANIM", "1")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("NO_COLOR")
-            .env_remove("STONEWAVE_ACCOUNT_URL")
-            .env_remove("STONEWAVE_WAVE_URL")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");
         c
@@ -144,7 +144,14 @@ fn login_through_the_real_binary_never_lets_the_token_out_even_where_it_cannot_b
     let home = Home::new();
     let out = home
         .command()
-        .args(["login", "--no-browser", "--account", &addr, "--wave", &addr])
+        .args([
+            "login",
+            "--no-browser",
+            "--account",
+            &common::loopback(&addr),
+            "--wave",
+            &common::loopback(&addr),
+        ])
         .output()
         .unwrap();
     let log = server.join().unwrap();

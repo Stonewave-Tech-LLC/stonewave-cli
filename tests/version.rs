@@ -1,14 +1,11 @@
 //! `stonewave --version` says the real version and the commit it was built from, in the one form the installers check:
 //! `stonewave <x.y.z> (<commit>)`, where the commit is 8 hex characters, `-dirty` for a tree with changes, or `unknown` without git.
 
-use std::process::Command;
+mod common;
 
 #[test]
 fn version_says_the_cargo_version_and_the_commit() {
-    let out = Command::new(env!("CARGO_BIN_EXE_stonewave"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = common::stonewave().arg("--version").output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.trim();

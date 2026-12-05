@@ -270,6 +270,9 @@ pub fn save_private(
     ];
     for (path, text) in &files {
         if let Some(warning) = write_private_file(path, text.as_bytes(), acl)? {
+            // fail closed: a key file that could not be locked down is not left lying there
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(paths.seed());
             return Err(std::io::Error::other(warning));
         }
     }
@@ -606,6 +609,36 @@ mod tests {
             assert!(l.contains("TESTPC\\ada:"), "{l}");
             assert!(l.contains("/remove:g *S-1-5-18 *S-1-5-32-544"), "{l}");
         }
+        let _ = std::fs::remove_dir_all(local);
+    }
+
+    /// A key file that `icacls` could not lock down is not left behind (Windows: the only system where the file step can fail).
+    #[cfg(windows)]
+    #[test]
+    fn a_key_that_could_not_be_locked_down_is_deleted() {
+        use crate::agent::exec::fake::{Fake, failed};
+        use crate::agent::key::Acl;
+        let local =
+            std::env::temp_dir().join(format!("sw-test-{}", b64::encode_url(&random_bytes::<6>())));
+        let paths = Paths::pc_in(&local);
+        // the folder works, the files do not
+        let fake = Fake::new(&[]).with(|_, a| {
+            (!a.iter().any(|x| x.contains("(OI)(CI)"))).then(|| failed("access denied"))
+        });
+        let acl = Acl {
+            exec: &fake,
+            user: "TESTPC\\ada",
+        };
+        let id = Identity {
+            server_ref: REF.into(),
+            relay: "https://r.example".into(),
+            company: "acme".into(),
+            name: "office-pc".into(),
+        };
+        let e = save_private(&paths, &ServerKey::generate(), &id, &acl).unwrap_err();
+        assert!(e.to_string().contains("icacls"), "{e}");
+        assert!(!paths.seed().exists(), "no key file is left");
+        assert!(!paths.identity().exists());
         let _ = std::fs::remove_dir_all(local);
     }
     #[test]

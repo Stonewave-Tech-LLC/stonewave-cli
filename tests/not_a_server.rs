@@ -3,10 +3,12 @@
 //! `pc_doctor.rs`). The real binary is run; what it should say depends on the system the test runs on, so every runner checks its own case
 //! (the three cases themselves are covered by the unit tests of `platform.rs` and `main.rs`, whatever the runner is).
 
-use std::process::{Command, Output};
+mod common;
+
+use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .args(args)
         .env("NO_COLOR", "1")
         .output()
@@ -327,4 +329,34 @@ fn on_a_mac_plain_doctor_is_still_gated() {
     for args in [&["doctor"][..], &["doctor", "--json"], &["server", "check"]] {
         assert_eq!(run(args).status.code(), Some(4), "{args:?}");
     }
+}
+
+/// On a Windows PC `connect` runs. The helper points the account at a port where nothing listens, so the sign-in cannot start: exit 1, nothing
+/// written, and no live host is ever asked.
+#[test]
+fn on_windows_connect_runs_and_with_no_account_to_talk_to_it_stops_calmly() {
+    if !cfg!(windows) {
+        return;
+    }
+    let local = std::env::temp_dir().join(format!("sw-connect-nothing-{}", std::process::id()));
+    std::fs::create_dir_all(&local).unwrap();
+    for args in [&["connect", "--yes"][..], &["connect", "--sign-in-only"]] {
+        let o = common::stonewave()
+            .args(args)
+            .arg("--no-anim")
+            .env("LOCALAPPDATA", &local)
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            text.contains("Das Anmelden ließ sich nicht starten"),
+            "{text}"
+        );
+        assert!(!text.contains("stonewavetech"), "{text}");
+    }
+    assert!(!local.join("stonewave").exists(), "nothing was written");
+    let _ = std::fs::remove_dir_all(&local);
 }

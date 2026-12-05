@@ -5,6 +5,8 @@
 //! checks that no key is written anywhere and that the terminal is given back cleanly.
 #![cfg(unix)]
 
+mod common;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::FromRawFd;
@@ -307,7 +309,7 @@ impl Pty {
 }
 
 fn menu(home: &Dir, bin: &Dir, wave: Option<&str>) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
+    let mut c = common::stonewave();
     c.env_clear()
         .env(
             "PATH",
@@ -321,7 +323,7 @@ fn menu(home: &Dir, bin: &Dir, wave: Option<&str>) -> Command {
         .env("STONEWAVE_KEYCHAIN", "off")
         .env("DEMO_KEY", KEY);
     if let Some(w) = wave {
-        c.env("STONEWAVE_WAVE_URL", w);
+        c.env("STONEWAVE_WAVE_URL", common::loopback(w));
     }
     c
 }
@@ -693,7 +695,8 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     let (home, bin) = rig();
     let (url, bodies) = serve_account();
     let mut c = menu(&home, &bin, None);
-    c.env("DISPLAY", ":0").env("STONEWAVE_ACCOUNT_URL", &url);
+    c.env("DISPLAY", ":0")
+        .env("STONEWAVE_ACCOUNT_URL", common::loopback(&url));
     let mut t = Pty::spawn(c, 40, 110);
     open_agents(&mut t);
     t.send(DOWN); // past "Agent hinzufügen" to "Agent verbinden"
