@@ -987,8 +987,8 @@ mod tests {
         };
         assert_eq!(words(de), words(en));
         // `status --demo` is not under the "not a server" rule, said in both languages
-        assert!(de.contains("`status --demo` ist davon nicht betroffen"));
-        assert!(en.contains("`status --demo` is not affected"));
+        assert!(de.contains("`connect --demo` und `status --demo` sind davon nicht betroffen"));
+        assert!(en.contains("`connect --demo` and `status --demo` are not affected"));
         assert!(de.contains("--lang <de|en>") && en.contains("--lang <de|en>"));
     }
     #[test]
