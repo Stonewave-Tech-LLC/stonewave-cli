@@ -2749,21 +2749,27 @@ fn the_plain_start_page_names_the_server_commands_only_on_a_linux_server() {
         assert!(page.trim_end().lines().last().unwrap().contains(commands));
     }
     // a Mac: those commands only answer "not here", so the page says the calm sentence of `platform` instead (a Windows PC has its own line, tested below)
-    for (os, de, en) in [(Os::Mac, "Das ist ein Mac.", "This is a Mac.")] {
-        s.os = os;
-        let page = render_start(&s, None, Lang::De);
-        assert!(!page.contains(commands), "{page}");
-        assert!(
-            page.trim_end().lines().last().unwrap().contains(de),
-            "{page}"
-        );
-        let page = render_start(&s, None, Lang::En);
-        assert!(!page.contains(commands), "{page}");
-        assert!(
-            page.trim_end().lines().last().unwrap().contains(en),
-            "{page}"
-        );
-    }
+    s.os = Os::Mac;
+    let page = render_start(&s, None, Lang::De);
+    assert!(!page.contains(commands), "{page}");
+    assert!(
+        page.trim_end()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("Das ist ein Mac."),
+        "{page}"
+    );
+    let page = render_start(&s, None, Lang::En);
+    assert!(!page.contains(commands), "{page}");
+    assert!(
+        page.trim_end()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("This is a Mac."),
+        "{page}"
+    );
 }
 
 // ------------------------------------------------------------------ the sign-in
