@@ -17,7 +17,7 @@ through a light visual menu instead of typed commands, *"it has to be easy"*.
 - **A single binary** (`stonewave`) for Linux, macOS and Windows, installed without admin rights for a person, and as
   root with a pinned checksum on a server.
 - **A full-screen menu** (`stonewave` on a terminal): the banner with the wave, arrow keys, Enter, Esc. The menu's
-  screens are German (the server setup steps are still English); code, docs and commits are English.
+  screens are German unless `--lang en` asks for English; code, docs and commits are English.
 - **Typed commands behind every menu entry.** The menu only starts commands that also exist typed, as separate
   processes, and never bypasses their checks (`docs/menu.md`, "What it never does").
 - **A stable interface for agents.** Today `doctor`, `status` and `agent status` take `--json` (one object, no colours,

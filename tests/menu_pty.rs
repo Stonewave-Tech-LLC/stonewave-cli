@@ -709,7 +709,7 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     t.expect("WAVE-7K4Q-X2MP");
     t.expect("amber · river · cedar · fox");
     t.expect("Dein Browser ist offen. Gib dort den Code ein.");
-    t.expect("Key saved");
+    t.expect("Schlüssel gespeichert");
     // a sign-in that worked: the menu comes straight back, no waiting for Enter
     // the name is the one Wave made, read back; "Später" is the default
     t.expect("Verbunden: ops-bot");

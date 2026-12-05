@@ -112,7 +112,11 @@ impl Rig {
     }
 
     fn connect(&self, exec: &Fake, ui: &mut TestUi, o: &ConnectOpts) -> Outcome {
-        match self.run(exec, |ctx| connect(ctx, ui, o)) {
+        self.connect_in(Lang::En, exec, ui, o)
+    }
+
+    fn connect_in(&self, lang: Lang, exec: &Fake, ui: &mut TestUi, o: &ConnectOpts) -> Outcome {
+        match self.run_in(lang, exec, |ctx| connect(ctx, ui, o)) {
             Ok(x) => x,
             Err(e) => panic!("{e:?}"),
         }
@@ -129,7 +133,6 @@ fn opts(engine: Option<Engine>) -> ConnectOpts {
         account: Account::parse("https://account.test").unwrap(),
         wave: None,
         no_browser: true,
-        german: false,
         env: |_| None,
     }
 }
@@ -1291,6 +1294,54 @@ fn a_step_that_cannot_be_undone_keeps_the_state_file_for_another_try() {
     assert!(rig.dirs.state_file("agent-demo").exists());
     assert!(ui.has(Kind::Fail, "Could not remove `wave`"));
     assert!(ui.has(Kind::Warn, "can be run again"));
+    assert!(ui.has(Kind::Warn, "1 thing could not be removed."));
+
+    // one problem is "eine Sache", two are "Sachen": the count is not a "(e)"
+    let go = |engines: usize| {
+        let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+        let mut st = connected(&rig, false);
+        st.mcp_entry = Some(state::EntryRec {
+            kind: "grok".into(),
+            name: "wave".into(),
+            file: None,
+        });
+        st.save(&rig.dirs.state_file("agent-demo")).unwrap();
+        // a directory where the wake log should be: removing it fails too
+        if engines == 2 {
+            let log = rig.dirs.wake_log("agent-demo");
+            std::fs::create_dir_all(log.join("inner")).unwrap();
+            st.wake_log = Some(log.to_string_lossy().into_owned());
+            st.save(&rig.dirs.state_file("agent-demo")).unwrap();
+        }
+        let exec =
+            Fake::new(&["grok"]).with(|p, _| (p != "icacls").then(|| failed("permission denied")));
+        let mut ui = TestUi::new(&[]);
+        rig.run_in(Lang::De, &exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: None,
+                    wave: None,
+                    yes: true,
+                    keep_remote: false,
+                },
+            )
+        })
+        .unwrap();
+        ui.text()
+    };
+    assert!(
+        go(1).contains("Eine Sache ließ sich nicht entfernen."),
+        "{}",
+        go(1)
+    );
+    let two = go(2);
+    assert!(
+        two.contains("2 Sachen ließen sich nicht entfernen."),
+        "{two}"
+    );
+    assert!(!two.contains("(e)"), "{two}");
 }
 
 // ---------------------------------------------------------------- the browser, the waiting lines, the long wait for an admin
@@ -1479,8 +1530,10 @@ fn the_same_in_german_when_asked() {
     let mut ui = TestUi::new(&[]);
     let mut o = opts(Some(Engine::Grok));
     o.no_station = true;
-    o.german = true;
-    assert!(matches!(rig.connect(&exec, &mut ui, &o), Outcome::Failed));
+    assert!(matches!(
+        rig.connect_in(Lang::De, &exec, &mut ui, &o),
+        Outcome::Failed
+    ));
     assert!(ui.has(Kind::Heading, "Im Browser anmelden"));
     assert!(ui.has(Kind::Kv, "amber"));
     assert!(
@@ -1511,4 +1564,427 @@ fn a_short_wait_never_mentions_an_admin() {
     o.no_station = true;
     assert!(matches!(rig.connect(&exec, &mut ui, &o), Outcome::Done));
     assert!(!ui.text().contains("admin"), "{}", ui.text());
+}
+
+// ------------------------------------------------------------------ one language, end to end
+
+/// Words that only the English screens have (the first column of a row, a heading, a hint): none of them may be on a German screen.
+const ENGLISH_ON_A_GERMAN_SCREEN: [&str; 21] = [
+    "Found ",
+    "Signed in",
+    "Set it up",
+    "Wake service",
+    "wake service",
+    "Key saved",
+    "Asking Wave",
+    "Follow it",
+    "is connected to",
+    "was not set up",
+    "background program",
+    "Nothing was changed",
+    "Sign in to",
+    "Words ",
+    "Open ",
+    "Remove ",
+    "Check ",
+    "expires",
+    "in its configuration",
+    "Wave address",
+    "Cannot ",
+];
+
+/// Words that only the German screens have: none of them may be on an English screen.
+const GERMAN_ON_AN_ENGLISH_SCREEN: [&str; 21] = [
+    "Schlüssel",
+    "verbunden",
+    "gefunden",
+    "Weck",
+    "Einrichten",
+    "Angemeldet",
+    "Prüfen",
+    "Entfernen",
+    "Starten",
+    "läuft",
+    "Seite",
+    "Wörter",
+    "Rechner",
+    "Konto",
+    "wurde",
+    "Wave-Adresse",
+    "Mitlesen",
+    "Dienst",
+    "Agent ",
+    "geändert",
+    "Einstellungen",
+];
+
+fn full_connect(lang: Lang) -> (Outcome, String) {
+    let rig = Rig::new(
+        Os::Linux,
+        account_ok(json!({"engine": "claude-code"})),
+        vec![reply(201, &minted(true))],
+    );
+    let exec = Fake::new(&["claude", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect_in(lang, &exec, &mut ui, &opts(None));
+    assert_no_key(&ui);
+    (out, ui.screen())
+}
+
+#[test]
+fn agent_connect_is_german_by_default_and_english_with_lang_en_from_the_sign_in_to_the_success_screen()
+ {
+    let (de_out, de) = full_connect(Lang::De);
+    let (en_out, en) = full_connect(Lang::En);
+    println!("---- stonewave agent connect (German, the default)\n{de}\n");
+    println!("---- stonewave --lang en agent connect\n{en}\n");
+    assert!(matches!(de_out, Outcome::Done), "{de}");
+    assert!(matches!(en_out, Outcome::Done), "{en}");
+    for want in [
+        "Claude Code gefunden.",
+        "Im Browser anmelden, um den Agenten zu verbinden",
+        "Seite ",
+        "Wörter ",
+        "Angemeldet",
+        "Acme GmbH · Team Ops · Grok (Mac)",
+        "Weck-Dienst",
+        "Ein kleines Programm läuft im Hintergrund, unter deinem Benutzer (nie als root).",
+        "Einrichten?  [answered yes]",
+        "Ich frage Wave nach dem Schlüssel ...",
+        "Schlüssel gespeichert",
+        "nur du kannst die Datei lesen",
+        "Claude Code",
+        "`wave` hinzugefügt, kein Schlüssel in den Einstellungen",
+        "läuft",
+        "Mitlesen: tail -n 0 -F",
+        "loginctl enable-linger",
+        "das erlaubt deinem Benutzer, Dienste auch ohne Anmeldung laufen zu lassen",
+        "Grok (Mac) ist verbunden mit Acme GmbH · Team Ops",
+        "gilt bis 2099-02-20 (in ",
+        "Tagen)",
+        "Starten ",
+        "stonewave agent run -- claude",
+        "Prüfen ",
+        "Entfernen ",
+        "stonewave agent disconnect",
+    ] {
+        assert!(de.contains(want), "{want:?} missing in:\n{de}");
+    }
+    for want in [
+        "Found Claude Code.",
+        "Sign in to connect this agent",
+        "Signed in",
+        "Wake service",
+        "Set it up?  [answered yes]",
+        "Asking Wave for the key ...",
+        "Key saved",
+        "`wave` added, no key in its configuration",
+        "Follow it: tail -n 0 -F",
+        "To keep it running when you are logged out: loginctl enable-linger",
+        "Grok (Mac) is connected to Acme GmbH · team Ops",
+        "expires 2099-02-20 (in ",
+        "Start ",
+        "Check ",
+        "Remove ",
+    ] {
+        assert!(en.contains(want), "{want:?} missing in:\n{en}");
+    }
+    for w in ENGLISH_ON_A_GERMAN_SCREEN {
+        assert!(!de.contains(w), "{w:?} on the German screen:\n{de}");
+    }
+    for w in GERMAN_ON_AN_ENGLISH_SCREEN {
+        assert!(!en.contains(w), "{w:?} on the English screen:\n{en}");
+    }
+}
+
+#[test]
+fn what_stops_agent_connect_is_said_in_german_too_and_never_half_english() {
+    let go = |account: Vec<Result<Reply, ConnectError>>,
+              wave: Vec<Result<Reply, ConnectError>>,
+              exec: Fake,
+              mut o: ConnectOpts| {
+        let rig = Rig::new(Os::Linux, account, wave);
+        let mut ui = TestUi::new(&[]);
+        o.no_station = true;
+        let out = rig.connect_in(Lang::De, &exec, &mut ui, &o);
+        (out, ui.screen())
+    };
+    let mut screens = Vec::new();
+    // no program for the engine
+    screens.push(go(vec![], vec![], Fake::new(&[]), opts(Some(Engine::Grok))).1);
+    // no Wave address anywhere
+    screens.push(
+        go(
+            account_ok(json!({"wave_url": null})),
+            vec![],
+            Fake::new(&["grok"]),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    // a bad address on the command line
+    let mut bad = opts(Some(Engine::Grok));
+    bad.wave = Some("wave.test".into());
+    screens.push(go(vec![], vec![], Fake::new(&["grok"]), bad).1);
+    // denied, expired, an account that does not answer as agreed
+    screens.push(
+        go(
+            vec![
+                reply(200, STARTED),
+                reply(400, r#"{"error":"access_denied"}"#),
+            ],
+            vec![],
+            Fake::new(&["grok"]),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    screens.push(
+        go(
+            vec![
+                reply(200, STARTED),
+                reply(400, r#"{"error":"expired_token"}"#),
+            ],
+            vec![],
+            Fake::new(&["grok"]),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    screens.push(
+        go(
+            vec![reply(500, r#"{"error":"boom"}"#)],
+            vec![],
+            Fake::new(&["grok"]),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    // Wave refuses the key in each of its ways
+    for (status, code) in [
+        (409, "already_minted"),
+        (403, "forbidden"),
+        (403, "agent_connect_not_enabled"),
+        (401, "token_expired"),
+        (401, "invalid_token"),
+    ] {
+        let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+        screens.push(
+            go(
+                account_ok(json!({})),
+                vec![reply(status, &body)],
+                Fake::new(&["grok"]),
+                opts(Some(Engine::Grok)),
+            )
+            .1,
+        );
+    }
+    // Wave never finishes, with and without the admin hint
+    screens.push(
+        go(
+            account_ok(json!({})),
+            (0..200).map(|_| not_ready()).collect(),
+            Fake::new(&["grok"]),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    // the engine's own command fails
+    screens.push(
+        go(
+            account_ok(json!({})),
+            vec![reply(201, &minted(false))],
+            Fake::new(&["grok"])
+                .with(|p, _| (p != "icacls").then(|| failed("config is read-only"))),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    // an address of the MCP server on another host
+    screens.push(
+        go(
+            account_ok(json!({})),
+            vec![reply(201, &minted(true).replace("wave.test", "evil.test"))],
+            Fake::new(&["grok"]),
+            opts(Some(Engine::Grok)),
+        )
+        .1,
+    );
+    // a foreign [mcp_servers.wave] in the Codex configuration
+    {
+        let rig = Rig::new(
+            Os::Linux,
+            account_ok(json!({"engine": "codex"})),
+            vec![reply(201, &minted(false))],
+        );
+        std::fs::create_dir_all(&rig.dirs.codex_home).unwrap();
+        std::fs::write(
+            rig.dirs.codex_config(),
+            "[mcp_servers.wave]\nurl = \"https://mine/mcp\"\n",
+        )
+        .unwrap();
+        let mut ui = TestUi::new(&[]);
+        let mut o = opts(Some(Engine::Codex));
+        o.no_station = true;
+        rig.connect_in(Lang::De, &Fake::new(&["codex"]), &mut ui, &o);
+        screens.push(ui.screen());
+    }
+    // a key that cannot be saved
+    {
+        let rig = Rig::new(
+            Os::Linux,
+            account_ok(json!({})),
+            vec![reply(201, &minted(false))],
+        );
+        std::fs::create_dir_all(rig.dirs.key_file("agent-demo")).unwrap();
+        let mut ui = TestUi::new(&[]);
+        let mut o = opts(Some(Engine::Grok));
+        o.no_station = true;
+        rig.connect_in(Lang::De, &Fake::new(&["grok"]), &mut ui, &o);
+        screens.push(ui.screen());
+    }
+    // no Node.js, nobody to ask, a service that does not start
+    {
+        let rig = Rig::new(
+            Os::Linux,
+            account_ok(json!({})),
+            vec![reply(201, &minted(false))],
+        );
+        let mut ui = TestUi::new(&[]);
+        rig.connect_in(
+            Lang::De,
+            &Fake::new(&["grok"]),
+            &mut ui,
+            &opts(Some(Engine::Grok)),
+        );
+        screens.push(ui.screen());
+        let rig = Rig::new(
+            Os::Linux,
+            account_ok(json!({})),
+            vec![reply(201, &minted(false))],
+        );
+        let mut ui = TestUi::new(&[]);
+        ui.can_ask = false;
+        rig.connect_in(
+            Lang::De,
+            &Fake::new(&["grok", "node"]).with(node_ok()),
+            &mut ui,
+            &opts(Some(Engine::Grok)),
+        );
+        screens.push(ui.screen());
+        let rig = Rig::new(
+            Os::Linux,
+            account_ok(json!({})),
+            vec![reply(201, &minted(false))],
+        );
+        let mut ui = TestUi::new(&[true]);
+        let exec = Fake::new(&["grok", "node"]).with(|p, a| {
+            if p == "systemctl" {
+                Some(failed("no bus"))
+            } else if a == ["--version"] {
+                Some(ok_out("v20.1.0\n"))
+            } else {
+                None
+            }
+        });
+        rig.connect_in(Lang::De, &exec, &mut ui, &opts(Some(Engine::Grok)));
+        screens.push(ui.screen());
+    }
+    for s in &screens {
+        for w in ENGLISH_ON_A_GERMAN_SCREEN {
+            // `Cannot ` and `Open ` are the English words only when they start a sentence or a row
+            assert!(!s.contains(w), "{w:?} on a German screen:\n{s}");
+        }
+        for english in [
+            "Nothing was changed",
+            "was not found",
+            "did not",
+            "is not usable",
+            "Could not",
+            "Lost the",
+            "The code ran out",
+            "the account",
+            "Wave is ",
+            "Wave refused",
+            "admin to apply",
+            "Neither the account",
+            "Which agent",
+            "No key was made",
+        ] {
+            assert!(!s.contains(english), "{english:?} on a German screen:\n{s}");
+        }
+    }
+}
+
+#[test]
+fn the_json_of_the_agent_commands_is_the_same_in_both_languages_connect_has_none() {
+    // `agent connect` has no JSON; `agent status --json` is the one the connect makes real, and it must not move with the language
+    let mut wave = vec![reply(201, &minted(false))];
+    wave.extend((0..4).map(|_| Err(ConnectError::Network("timeout".into()))));
+    let rig = Rig::new(Os::Linux, account_ok(json!({})), wave);
+    let exec = Fake::new(&["grok"]);
+    let mut ui = TestUi::new(&[]);
+    let mut o = opts(Some(Engine::Grok));
+    o.no_station = true;
+    assert!(matches!(
+        rig.connect_in(Lang::De, &exec, &mut ui, &o),
+        Outcome::Done
+    ));
+    let de = rig.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
+    let en = rig.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    assert_eq!(de, en);
+}
+
+#[test]
+fn the_wake_service_reports_in_the_language_of_the_run() {
+    use super::station;
+    let rig = Rig::new(Os::Linux, vec![], vec![]);
+    let exec = Fake::new(&["node"]).with(|p, a| {
+        if p == "systemctl" {
+            Some(failed("no bus"))
+        } else if a == ["--version"] {
+            Some(ok_out("v20.1.0\n"))
+        } else {
+            None
+        }
+    });
+    let acl = super::key::Acl {
+        exec: &exec,
+        user: "tester",
+    };
+    let node = std::path::PathBuf::from("/fake/bin/node");
+    std::fs::create_dir_all(&rig.dirs.config).unwrap();
+    for (lang, want) in [(Lang::De, "ist fehlgeschlagen"), (Lang::En, "failed")] {
+        let done = station::install(
+            &station::Request {
+                agent: "agent-demo",
+                mcp_url: "https://wave.test/mcp",
+                node: &node,
+                dirs: &rig.dirs,
+                exec: &exec,
+                lang,
+            },
+            &acl,
+        );
+        let p = done.problem.expect("the service manager says no");
+        assert!(p.contains(want), "{p}");
+        assert!(lang.is_de() == p.contains("ist fehlgeschlagen"), "{p}");
+    }
+    // Node.js: missing, too old, unreadable
+    assert!(
+        station::find_node(&Fake::new(&[]), Lang::De)
+            .unwrap_err()
+            .contains("wurde in deinem PATH nicht gefunden")
+    );
+    let old = Fake::new(&["node"]).with(|_, _| Some(ok_out("v16.0.0\n")));
+    assert!(
+        station::find_node(&old, Lang::De)
+            .unwrap_err()
+            .contains("zu alt")
+    );
+    assert!(
+        station::find_node(&old, Lang::En)
+            .unwrap_err()
+            .contains("too old")
+    );
 }

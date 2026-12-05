@@ -786,7 +786,7 @@ fn main() -> ExitCode {
                 yes: args.yes,
                 trust: Vec::new(),
             };
-            let trust = match flow::load_trust_files(&mut term, &args.trust_files) {
+            let trust = match flow::load_trust_files(&mut term, &args.trust_files, lang) {
                 Ok(t) => t,
                 Err(()) => return ExitCode::from(2),
             };
@@ -797,6 +797,7 @@ fn main() -> ExitCode {
                 &account,
                 &http,
                 (!args.sign_in_only).then_some(&enrol),
+                lang,
             )
         }
         Command::Status if args.demo => flow::status(&mut term, &host),

@@ -374,8 +374,16 @@ fn report_lines(rep: &Report, last_wait: &mut Option<String>, lang: Lang) -> Vec
         }
         for (why, n) in counts {
             say(&lang.pick(
-                format!("nicht geweckt für {n} Eintrag/Einträge: {why}"),
-                format!("did not wake for {n} item(s): {why}"),
+                if n == 1 {
+                    format!("nicht geweckt für 1 Eintrag: {why}")
+                } else {
+                    format!("nicht geweckt für {n} Einträge: {why}")
+                },
+                if n == 1 {
+                    format!("did not wake for 1 item: {why}")
+                } else {
+                    format!("did not wake for {n} items: {why}")
+                },
             ));
         }
     }
@@ -895,11 +903,8 @@ mod tests {
         let en = report_lines(&rep, &mut None, Lang::En);
         assert_eq!(de[0], "Sitzung von Raum room-123 geweckt (ok)");
         assert_eq!(en[0], "woke the session of room room-123 (ok)");
-        assert!(
-            de[1].starts_with("nicht geweckt für 2 Eintrag/Einträge"),
-            "{de:?}"
-        );
-        assert!(en[1].starts_with("did not wake for 2 item(s)"), "{en:?}");
+        assert!(de[1].starts_with("nicht geweckt für 2 Einträge"), "{de:?}");
+        assert!(en[1].starts_with("did not wake for 2 items"), "{en:?}");
         // a wait is said once, and "running again" when it is over
         let waiting = Report {
             waiting: Some("no connection to Wave".into()),

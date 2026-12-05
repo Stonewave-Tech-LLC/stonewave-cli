@@ -54,13 +54,16 @@ commands on Linux gains `"applicable": true`; nothing else in them changed. The 
 
 **One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
 `--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
-`agent connect` follows it too, and no longer guesses from your locale. JSON does not change with it: the same keys and values in both languages. The help of `agent` (also `agent station`), `update`, `login`, `logout`, `whoami`, `company` and `fleet`, their screens and messages, and the mistakes of the command line ("unbekannte Option", "Hilfe: `stonewave --help`") follow it as well; the exit codes do not change.
+`connect` and `agent connect` follow it too, and no longer guess from your locale. JSON does not change with it: the same keys and values in both languages. The help of `agent` (also `agent station`), `update`, `login`, `logout`, `whoami`, `company` and `fleet`, their screens and messages, and the mistakes of the command line ("unbekannte Option", "Hilfe: `stonewave --help`") follow it as well; the exit codes do not change.
 
-Still English for now:
-- the `setup` and `revoke` screens, `doctor --health` and the health details the daemon reports (named by another step);
-- `agent connect` after the sign-in: the key, the `wave` entry and the wake-service screens;
-- what the station says about its wakes while it runs (`agent station run`), and the sentences that come from the system or from Wave itself, such as an error text of the keychain, of a file or of a program that was started;
-- the sentence every refusal of `update` ends with: it is the installers' own sentence, "Nichts wurde installiert.", and stays so in both languages.
+`stonewave connect` (the server) and `agent connect` are German from the first line to the last (the sign-in, every question with its `j`/`n` hint, the key, the `wave` entry, the wake service, the success screen), and so are `setup`, `revoke` and `doctor --health`; `--lang en` makes each of them English from the first line to the last.
+
+Still English, on purpose:
+- **What is written for later and for other programs, not for the person at the screen:** the logs (`stonewaved`, the wake log `<agent>.wake.log`), the audit log `audit.jsonl` and its event names, the generated files (service units, the wake script, the state files, the lines in `sshd_config`), and the notes a station writes for the agent (the handover note, "Station note: ..." in the room). A log that changes language with a flag could not be searched, compared or handed to someone else.
+- **Sentences that are not ours:** the error text of the system (a keychain, a file, a program that was started, the reason a process was left alone), and what Wave writes in a `message` of its own. They are shown as they came, after a German or English sentence of ours, never inside one.
+- **The daemon's own words in its state files** (`tunnel.json`, the health report): `stonewave status` says the known ones in German and shows the rest after "Meldung des Dienstes:". The same for every JSON output: one set of English keys and values, in both languages.
+- **The demos** (`--demo`, `stonewave banner`), which are made for recordings.
+- **The last sentence of every refusal of `update`:** "Nichts wurde installiert." It is one fixed closing sentence, the same in both languages, so that a person or a script can rely on it (the tests pin it).
 
 | Check | Fails when |
 |---|---|
@@ -179,7 +182,7 @@ stonewave update                  # fetch, check and replace this program
 
 `stonewave update` reads `latest/manifest.txt` from the same fixed address as the installers and makes the same checks (size and SHA-256, the Authenticode
 signature or the Developer ID, then one run with `--version`); only then it replaces itself, and never with an older version. Every refusal ends with
-"Nichts wurde installiert." (the sentence of the installers, also with `--lang en`, so that it stays one sentence everywhere). On a server install (root, `/usr/local/bin`) only `--check` works: `install.sh` replaces there. The menu does the
+"Nichts wurde installiert." (one fixed closing sentence, also with `--lang en`, so that it stays one sentence everywhere). On a server install (root, `/usr/local/bin`) only `--check` works: `install.sh` replaces there. The menu does the
 same under **Werkzeug**, "Nach Updates suchen", and asks before it replaces anything. Details: [docs/install.md](docs/install.md#update-from-the-program).
 
 ### On a server (as root, pinned checksum)

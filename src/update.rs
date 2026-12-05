@@ -53,6 +53,9 @@ const WINDOWS_INSTALLER: &str = include_str!("../install/cli/install.ps1.in");
 
 const EXIT_NEWER: u8 = 1;
 const EXIT_REFUSED: u8 = 3;
+/// The last sentence of every refusal. It stays German in both languages on purpose: it is one fixed closing sentence that a person or a
+/// script can rely on, and it is the sentence the installers are meant to end their refusals with too, so a refusal reads the same whichever
+/// of them says it. The tests of `update` and the help pin it.
 const REFUSED_END: &str = "Nichts wurde installiert.";
 
 /// The help in German, the language of the program unless `--lang en` is given. Same options and exit codes as [`HELP_EN`].

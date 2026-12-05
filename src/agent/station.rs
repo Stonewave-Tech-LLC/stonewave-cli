@@ -18,6 +18,7 @@ use super::exec::Exec;
 use super::key::{Acl, atomic_write, ensure_private_dir, plain_path, scrub};
 use super::state::ServiceRec;
 use super::winproc;
+use crate::lang::Lang;
 
 pub const SCRIPT: &str = include_str!("../../assets/fleet-watch.mjs");
 pub const MIN_NODE_MAJOR: u32 = 18;
@@ -238,19 +239,34 @@ pub fn follow_command(os: Os, log: &str) -> String {
 }
 
 /// Node 18 or newer: its absolute path, or why not.
-pub fn find_node(exec: &dyn Exec) -> Result<PathBuf, String> {
-    let path = exec
-        .which("node")
-        .ok_or_else(|| "Node.js (version 18 or newer) was not found on your PATH".to_owned())?;
+pub fn find_node(exec: &dyn Exec, lang: Lang) -> Result<PathBuf, String> {
+    let path = exec.which("node").ok_or_else(|| {
+        lang.pick(
+            "Node.js (Version 18 oder neuer) wurde in deinem PATH nicht gefunden",
+            "Node.js (version 18 or newer) was not found on your PATH",
+        )
+        .to_owned()
+    })?;
     let out = exec
         .run(&text(&path), &["--version".to_owned()])
-        .map_err(|e| format!("cannot run node: {}", scrub(&e.to_string())))?;
+        .map_err(|e| {
+            lang.pick(
+                format!("node lässt sich nicht starten: {}", scrub(&e.to_string())),
+                format!("cannot run node: {}", scrub(&e.to_string())),
+            )
+        })?;
     match node_major(&out.stdout) {
         Some(m) if m >= MIN_NODE_MAJOR => Ok(path),
-        Some(m) => Err(format!(
-            "Node.js {m} is too old (version 18 or newer is needed)"
+        Some(m) => Err(lang.pick(
+            format!("Node.js {m} ist zu alt (nötig ist Version 18 oder neuer)"),
+            format!("Node.js {m} is too old (version 18 or newer is needed)"),
         )),
-        None => Err("could not tell which version of Node.js this is".to_owned()),
+        None => Err(lang
+            .pick(
+                "Welche Version von Node.js das ist, ließ sich nicht feststellen",
+                "could not tell which version of Node.js this is",
+            )
+            .to_owned()),
     }
 }
 
@@ -330,18 +346,33 @@ pub struct Request<'a> {
     pub node: &'a Path,
     pub dirs: &'a Dirs,
     pub exec: &'a dyn Exec,
+    /// The language of what is reported.
+    pub lang: Lang,
 }
 
-fn run_ok(exec: &dyn Exec, program: &str, args: &[&str]) -> Result<(), String> {
+fn run_ok(exec: &dyn Exec, program: &str, args: &[&str], lang: Lang) -> Result<(), String> {
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     match exec.run(program, &args) {
         Ok(o) if o.ok => Ok(()),
-        Ok(o) => Err(format!(
-            "`{program} {}` failed: {}",
-            args.join(" "),
-            scrub(&o.problem())
+        Ok(o) => Err(lang.pick(
+            format!(
+                "`{program} {}` ist fehlgeschlagen: {}",
+                args.join(" "),
+                scrub(&o.problem())
+            ),
+            format!(
+                "`{program} {}` failed: {}",
+                args.join(" "),
+                scrub(&o.problem())
+            ),
         )),
-        Err(e) => Err(format!("cannot run {program}: {}", scrub(&e.to_string()))),
+        Err(e) => Err(lang.pick(
+            format!(
+                "{program} lässt sich nicht starten: {}",
+                scrub(&e.to_string())
+            ),
+            format!("cannot run {program}: {}", scrub(&e.to_string())),
+        )),
     }
 }
 
@@ -361,6 +392,24 @@ pub fn install(r: &Request<'_>, acl: &Acl<'_>) -> Installed {
     }
 }
 
+fn cannot_make(lang: Lang, dir: &Path, e: &io::Error) -> String {
+    lang.pick(
+        format!("{} lässt sich nicht anlegen: {e}", dir.display()),
+        format!("cannot make {}: {e}", dir.display()),
+    )
+}
+
+fn cannot_write(lang: Lang, file: &Path, e: &io::Error) -> String {
+    lang.pick(
+        format!(
+            "{} lässt sich nicht schreiben: {}",
+            file.display(),
+            scrub(&e.to_string())
+        ),
+        format!("cannot write {}: {}", file.display(), scrub(&e.to_string())),
+    )
+}
+
 fn install_inner(
     r: &Request<'_>,
     acl: &Acl<'_>,
@@ -368,16 +417,31 @@ fn install_inner(
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let dirs = r.dirs;
-    let script = write_script(dirs)
-        .map_err(|e| format!("cannot write the wake script: {}", scrub(&e.to_string())))?;
-    let log = prepare_log(dirs, r.agent, acl)
-        .map_err(|e| format!("cannot prepare the wake log: {}", scrub(&e.to_string())))?;
+    let lang = r.lang;
+    let script = write_script(dirs).map_err(|e| {
+        lang.pick(
+            format!(
+                "das Weck-Skript lässt sich nicht schreiben: {}",
+                scrub(&e.to_string())
+            ),
+            format!("cannot write the wake script: {}", scrub(&e.to_string())),
+        )
+    })?;
+    let log = prepare_log(dirs, r.agent, acl).map_err(|e| {
+        lang.pick(
+            format!(
+                "das Weck-Protokoll lässt sich nicht vorbereiten: {}",
+                scrub(&e.to_string())
+            ),
+            format!("cannot prepare the wake log: {}", scrub(&e.to_string())),
+        )
+    })?;
     let key_file = dirs.key_file(r.agent);
     let paths = [script.as_path(), log.as_path(), key_file.as_path(), r.node];
     for p in paths {
-        plain_path(p)?;
+        plain_path(p, lang)?;
     }
-    plain_path(&dirs.config)?;
+    plain_path(&dirs.config, lang)?;
     let (script_s, log_s, key_s, node_s) =
         (text(&script), text(&log), text(&key_file), text(r.node));
     let unit = Unit {
@@ -392,32 +456,35 @@ fn install_inner(
         Os::Linux => {
             let name = unit_name(r.agent);
             let file = dirs.systemd_user.join(&name);
-            plain_path(&file)?;
+            plain_path(&file, lang)?;
             let existed = file.exists();
             fs::create_dir_all(&dirs.systemd_user)
-                .map_err(|e| format!("cannot make {}: {e}", dirs.systemd_user.display()))?;
-            atomic_write(&file, systemd_unit(&unit).as_bytes(), 0o644).map_err(|e| {
-                format!("cannot write {}: {}", file.display(), scrub(&e.to_string()))
-            })?;
+                .map_err(|e| cannot_make(lang, &dirs.systemd_user, &e))?;
+            atomic_write(&file, systemd_unit(&unit).as_bytes(), 0o644)
+                .map_err(|e| cannot_write(lang, &file, &e))?;
             rec.kind = "systemd".into();
             rec.name = name.clone();
             rec.files.push(text(&file));
-            run_ok(r.exec, "systemctl", &["--user", "daemon-reload"])?;
-            run_ok(r.exec, "systemctl", &["--user", "enable", "--now", &name])?;
+            run_ok(r.exec, "systemctl", &["--user", "daemon-reload"], lang)?;
+            run_ok(
+                r.exec,
+                "systemctl",
+                &["--user", "enable", "--now", &name],
+                lang,
+            )?;
             if existed {
                 // the file changed under a running service: make it read the new one
-                run_ok(r.exec, "systemctl", &["--user", "restart", &name])?;
+                run_ok(r.exec, "systemctl", &["--user", "restart", &name], lang)?;
             }
         }
         Os::Mac => {
             let label = launchd_label(r.agent);
             let file = dirs.launch_agents.join(format!("{label}.plist"));
-            plain_path(&file)?;
+            plain_path(&file, lang)?;
             fs::create_dir_all(&dirs.launch_agents)
-                .map_err(|e| format!("cannot make {}: {e}", dirs.launch_agents.display()))?;
-            atomic_write(&file, launchd_plist(&unit).as_bytes(), 0o644).map_err(|e| {
-                format!("cannot write {}: {}", file.display(), scrub(&e.to_string()))
-            })?;
+                .map_err(|e| cannot_make(lang, &dirs.launch_agents, &e))?;
+            atomic_write(&file, launchd_plist(&unit).as_bytes(), 0o644)
+                .map_err(|e| cannot_write(lang, &file, &e))?;
             rec.kind = "launchd".into();
             rec.name = label.clone();
             rec.files.push(text(&file));
@@ -427,56 +494,68 @@ fn install_inner(
                 "launchctl",
                 &["bootout".to_owned(), format!("{domain}/{label}")],
             );
-            run_ok(r.exec, "launchctl", &["bootstrap", &domain, &text(&file)])?;
+            run_ok(
+                r.exec,
+                "launchctl",
+                &["bootstrap", &domain, &text(&file)],
+                lang,
+            )?;
         }
         Os::Windows => {
             let name = task_name(r.agent);
             let file = dirs.config.join(format!("stonewave-wave-{}.ps1", r.agent));
-            plain_path(&file)?;
+            plain_path(&file, lang)?;
             let pid_file = winproc::pid_file_of(&text(&file));
-            plain_path(Path::new(&pid_file))?;
+            plain_path(Path::new(&pid_file), lang)?;
             let wrapper = winproc::wrapper_script(&unit, &pid_file);
-            atomic_write(&file, &winproc::script_bytes(&wrapper), 0o644).map_err(|e| {
-                format!("cannot write {}: {}", file.display(), scrub(&e.to_string()))
-            })?;
+            atomic_write(&file, &winproc::script_bytes(&wrapper), 0o644)
+                .map_err(|e| cannot_write(lang, &file, &e))?;
             rec.kind = "schtasks".into();
             rec.name = name.clone();
             rec.files.push(text(&file));
             if dirs.win_user.is_empty() {
-                return Err("cannot tell which Windows account to run the task as".into());
+                return Err(lang
+                    .pick(
+                        "Unter welchem Windows-Konto die Aufgabe laufen soll, ist nicht bekannt",
+                        "cannot tell which Windows account to run the task as",
+                    )
+                    .into());
             }
-            super::key::check_text("account name", &dirs.win_user)?;
+            super::key::check_text("account name", &dirs.win_user, lang)?;
             let task_file = dirs
                 .config
                 .join(format!("stonewave-wave-{}.task.xml", r.agent));
-            plain_path(&task_file)?;
+            plain_path(&task_file, lang)?;
             let xml = windows_task_xml(&dirs.win_user, &text(&file));
-            atomic_write(&task_file, &utf16le_with_bom(&xml), 0o644).map_err(|e| {
-                format!(
-                    "cannot write {}: {}",
-                    task_file.display(),
-                    scrub(&e.to_string())
-                )
-            })?;
+            atomic_write(&task_file, &utf16le_with_bom(&xml), 0o644)
+                .map_err(|e| cannot_write(lang, &task_file, &e))?;
             rec.files.push(text(&task_file));
             // a service that runs already is stopped first: the processes it recorded, checked one by one
-            let stopped = winproc::stop(rec, r.exec);
+            let stopped = winproc::stop(rec, r.exec, lang);
             notes.extend(stopped.notes);
             if let Some(p) = stopped.problems.into_iter().next() {
                 return Err(p);
             }
             let args = schtasks_create_args(&name, &text(&task_file));
-            let out = r
-                .exec
-                .run("schtasks", &args)
-                .map_err(|e| format!("cannot run schtasks: {}", scrub(&e.to_string())))?;
+            let out = r.exec.run("schtasks", &args).map_err(|e| {
+                lang.pick(
+                    format!(
+                        "schtasks lässt sich nicht starten: {}",
+                        scrub(&e.to_string())
+                    ),
+                    format!("cannot run schtasks: {}", scrub(&e.to_string())),
+                )
+            })?;
             if !out.ok {
-                return Err(format!(
-                    "`schtasks /Create` failed: {}",
-                    scrub(&out.problem())
+                return Err(lang.pick(
+                    format!(
+                        "`schtasks /Create` ist fehlgeschlagen: {}",
+                        scrub(&out.problem())
+                    ),
+                    format!("`schtasks /Create` failed: {}", scrub(&out.problem())),
                 ));
             }
-            run_ok(r.exec, "schtasks", &["/Run", "/TN", &name])?;
+            run_ok(r.exec, "schtasks", &["/Run", "/TN", &name], lang)?;
         }
     }
     Ok(())
@@ -518,23 +597,29 @@ pub fn status(rec: &ServiceRec, exec: &dyn Exec) -> ServiceStatus {
 
 /// Makes a running service read the key file again (the script reads it once, when it starts).
 /// Returns what is worth telling (a stale process id that was left alone).
-pub fn restart(rec: &ServiceRec, exec: &dyn Exec) -> Result<Vec<String>, String> {
+pub fn restart(rec: &ServiceRec, exec: &dyn Exec, lang: Lang) -> Result<Vec<String>, String> {
     match rec.kind.as_str() {
-        "systemd" => run_ok(exec, "systemctl", &["--user", "restart", &rec.name]).map(|()| vec![]),
+        "systemd" => {
+            run_ok(exec, "systemctl", &["--user", "restart", &rec.name], lang).map(|()| vec![])
+        }
         "launchd" => run_ok(
             exec,
             "launchctl",
             &["kickstart", "-k", &format!("gui/{}/{}", uid(), rec.name)],
+            lang,
         )
         .map(|()| vec![]),
         "schtasks" => {
-            let stopped = winproc::stop(rec, exec);
+            let stopped = winproc::stop(rec, exec, lang);
             if let Some(p) = stopped.problems.into_iter().next() {
                 return Err(p);
             }
-            run_ok(exec, "schtasks", &["/Run", "/TN", &rec.name]).map(|()| stopped.notes)
+            run_ok(exec, "schtasks", &["/Run", "/TN", &rec.name], lang).map(|()| stopped.notes)
         }
-        other => Err(format!("unknown service kind {other}")),
+        other => Err(lang.pick(
+            format!("unbekannte Art von Dienst: {other}"),
+            format!("unknown service kind {other}"),
+        )),
     }
 }
 
@@ -547,7 +632,7 @@ pub struct Removal {
 }
 
 /// Stops the service and removes the files recorded for it.
-pub fn uninstall(rec: &ServiceRec, exec: &dyn Exec) -> Removal {
+pub fn uninstall(rec: &ServiceRec, exec: &dyn Exec, lang: Lang) -> Removal {
     let mut out = Removal::default();
     let quiet = |program: &str, args: Vec<String>| {
         let _ = exec.run(program, &args);
@@ -567,9 +652,13 @@ pub fn uninstall(rec: &ServiceRec, exec: &dyn Exec) -> Removal {
             vec!["bootout".into(), format!("gui/{}/{}", uid(), rec.name)],
         ),
         "schtasks" => {
-            let stopped = winproc::stop(rec, exec);
-            out.removed
-                .extend(stopped.ended.iter().map(|p| format!("process {p}")));
+            let stopped = winproc::stop(rec, exec, lang);
+            out.removed.extend(
+                stopped
+                    .ended
+                    .iter()
+                    .map(|p| lang.pick(format!("Prozess {p}"), format!("process {p}"))),
+            );
             out.notes.extend(stopped.notes);
             out.problems.extend(stopped.problems);
             let del = exec.run(
@@ -582,7 +671,10 @@ pub fn uninstall(rec: &ServiceRec, exec: &dyn Exec) -> Removal {
                 ],
             );
             match del {
-                Ok(o) if o.ok => out.removed.push(format!("scheduled task {}", rec.name)),
+                Ok(o) if o.ok => out.removed.push(lang.pick(
+                    format!("geplante Aufgabe {}", rec.name),
+                    format!("scheduled task {}", rec.name),
+                )),
                 Ok(o) => {
                     // gone already is fine
                     let gone = exec
@@ -593,16 +685,27 @@ pub fn uninstall(rec: &ServiceRec, exec: &dyn Exec) -> Removal {
                         .map(|q| !q.ok)
                         .unwrap_or(false);
                     if !gone {
-                        out.problems.push(format!(
-                            "scheduled task {} could not be removed: {}",
-                            rec.name,
-                            scrub(&o.problem())
+                        out.problems.push(lang.pick(
+                            format!(
+                                "Die geplante Aufgabe {} ließ sich nicht entfernen: {}",
+                                rec.name,
+                                scrub(&o.problem())
+                            ),
+                            format!(
+                                "scheduled task {} could not be removed: {}",
+                                rec.name,
+                                scrub(&o.problem())
+                            ),
                         ));
                     }
                 }
-                Err(e) => out
-                    .problems
-                    .push(format!("cannot run schtasks: {}", scrub(&e.to_string()))),
+                Err(e) => out.problems.push(lang.pick(
+                    format!(
+                        "schtasks lässt sich nicht starten: {}",
+                        scrub(&e.to_string())
+                    ),
+                    format!("cannot run schtasks: {}", scrub(&e.to_string())),
+                )),
             }
         }
         _ => {}
@@ -611,9 +714,10 @@ pub fn uninstall(rec: &ServiceRec, exec: &dyn Exec) -> Removal {
         match super::key::remove_if_there(Path::new(f)) {
             Ok(true) => out.removed.push(f.clone()),
             Ok(false) => {}
-            Err(e) => out
-                .problems
-                .push(format!("cannot remove {f}: {}", scrub(&e.to_string()))),
+            Err(e) => out.problems.push(lang.pick(
+                format!("{f} ließ sich nicht entfernen: {}", scrub(&e.to_string())),
+                format!("cannot remove {f}: {}", scrub(&e.to_string())),
+            )),
         }
     }
     if rec.kind == "systemd" {
@@ -1057,12 +1161,12 @@ mod tests {
         assert_eq!(node_major("nope"), None);
         let ok =
             Fake::new(&["node"]).with(|_, _| Some(super::super::exec::fake::ok_out("v20.1.0\n")));
-        assert!(find_node(&ok).is_ok());
+        assert!(find_node(&ok, Lang::En).is_ok());
         let old =
             Fake::new(&["node"]).with(|_, _| Some(super::super::exec::fake::ok_out("v16.0.0\n")));
-        assert!(find_node(&old).unwrap_err().contains("too old"));
+        assert!(find_node(&old, Lang::En).unwrap_err().contains("too old"));
         assert!(
-            find_node(&Fake::new(&[]))
+            find_node(&Fake::new(&[]), Lang::En)
                 .unwrap_err()
                 .contains("not found")
         );
@@ -1128,6 +1232,7 @@ mod tests {
             node,
             dirs,
             exec,
+            lang: Lang::En,
         }
     }
 
@@ -1253,7 +1358,7 @@ mod tests {
         let bystander = dirs.systemd_user.join("other.service");
         fs::write(&bystander, "x").unwrap();
         let fake = Fake::new(&[]);
-        let r = uninstall(&done.rec, &fake);
+        let r = uninstall(&done.rec, &fake, Lang::En);
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         assert_eq!(r.removed.len(), 1);
         assert!(!Path::new(&done.rec.files[0]).exists());
@@ -1266,7 +1371,11 @@ mod tests {
             ]
         );
         // a second time: nothing left, no problem
-        assert!(uninstall(&done.rec, &Fake::new(&[])).problems.is_empty());
+        assert!(
+            uninstall(&done.rec, &Fake::new(&[]), Lang::En)
+                .problems
+                .is_empty()
+        );
         let st = status(&done.rec, &Fake::new(&[]));
         assert!(!st.installed);
     }
@@ -1297,7 +1406,7 @@ mod tests {
             .push((4242, proc(100, "powershell")));
         // the recorded node id belongs to another process now: left alone
         fake.procs.borrow_mut().push((5252, proc(999, "node")));
-        let r = uninstall(&rec, &fake);
+        let r = uninstall(&rec, &fake, Lang::En);
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         assert_eq!(*fake.ended.borrow(), vec![4242]);
         assert_eq!(r.notes.len(), 1);
@@ -1310,12 +1419,12 @@ mod tests {
         // delete fails and the task is still there: a problem; task gone already: fine
         let stuck =
             Fake::new(&[]).with(|_, a| (a[0] == "/Delete").then(|| fail_out("Access is denied.")));
-        assert_eq!(uninstall(&rec, &stuck).problems.len(), 1);
+        assert_eq!(uninstall(&rec, &stuck, Lang::En).problems.len(), 1);
         let gone = Fake::new(&[]).with(|_, a| {
             matches!(a[0].as_str(), "/Delete" | "/Query")
                 .then(|| fail_out("ERROR: The system cannot find the file specified."))
         });
-        assert!(uninstall(&rec, &gone).problems.is_empty());
+        assert!(uninstall(&rec, &gone, Lang::En).problems.is_empty());
     }
 
     #[test]
@@ -1343,7 +1452,10 @@ mod tests {
                 },
             ));
         }
-        assert_eq!(restart(&rec, &fake).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            restart(&rec, &fake, Lang::En).unwrap(),
+            Vec::<String>::new()
+        );
         assert_eq!(
             *fake.ended.borrow(),
             vec![5252, 4242],
@@ -1370,8 +1482,8 @@ mod tests {
         };
         for rec in [&rec_sd, &rec_ld] {
             let fake = Fake::new(&[]);
-            restart(rec, &fake).unwrap();
-            uninstall(rec, &fake);
+            restart(rec, &fake, Lang::En).unwrap();
+            uninstall(rec, &fake, Lang::En);
             status(rec, &fake);
             let lines = fake.lines();
             assert!(!lines.is_empty());
@@ -1441,7 +1553,7 @@ mod tests {
         struct Cleanup(ServiceRec);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = uninstall(&self.0, &System);
+                let _ = uninstall(&self.0, &System, Lang::En);
             }
         }
 
@@ -1470,6 +1582,7 @@ mod tests {
                 node: &node,
                 dirs: &dirs,
                 exec: &System,
+                lang: Lang::En,
             },
             &acl,
         );
@@ -1502,7 +1615,7 @@ mod tests {
         assert!(log.contains("fleet:"), "node's output reaches the wake log");
 
         // restart: the recorded processes are gone, a new pair runs
-        let notes = restart(&done.rec, &System).unwrap();
+        let notes = restart(&done.rec, &System, Lang::En).unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         std::thread::sleep(Duration::from_millis(500));
         let after_stop = ids();
@@ -1516,7 +1629,7 @@ mod tests {
         assert_ne!(second.child.as_ref().unwrap().pid, child1.pid);
 
         // uninstall: exactly the recorded processes end, the task and the files are gone
-        let r = uninstall(&done.rec, &System);
+        let r = uninstall(&done.rec, &System, Lang::En);
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         assert!(r.notes.is_empty(), "{:?}", r.notes);
         assert_eq!(

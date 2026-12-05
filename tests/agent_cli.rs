@@ -245,8 +245,35 @@ fn connect_with_a_missing_engine_program_stops_before_any_network_and_writes_not
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    // German unless `--lang en` asks for English: the whole run, not only the sign-in
+    let t = text(&out);
+    assert!(
+        t.contains("`grok` wurde in deinem PATH nicht gefunden"),
+        "{t}"
+    );
+    assert!(t.contains("Es wurde nichts geändert."), "{t}");
+    assert!(!t.contains("Nothing was changed"), "{t}");
+    assert!(!h.config().exists());
+
+    let out = h
+        .command()
+        .env("PATH", empty)
+        .args([
+            "--lang",
+            "en",
+            "agent",
+            "connect",
+            "--engine",
+            "grok",
+            "--account",
+            "http://127.0.0.1:1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     let t = text(&out);
     assert!(t.contains("`grok` was not found"), "{t}");
-    assert!(t.contains("Nothing was changed"));
+    assert!(t.contains("Nothing was changed"), "{t}");
+    assert!(!t.contains("nicht gefunden"), "{t}");
     assert!(!h.config().exists());
 }

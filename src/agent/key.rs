@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::exec::Exec;
+use crate::lang::Lang;
 
 pub const KEY_PREFIX: &str = "wak_";
 
@@ -98,7 +99,7 @@ fn icacls(acl: &Acl<'_>, path: &Path, dir: bool) -> io::Result<()> {
     if acl.user.is_empty() {
         return Err(io::Error::other("the user name is not known"));
     }
-    check_text("account name", acl.user).map_err(io::Error::other)?;
+    check_text("account name", acl.user, Lang::En).map_err(io::Error::other)?;
     let grant = if dir {
         format!("{}:(OI)(CI)F", acl.user)
     } else {
@@ -382,20 +383,33 @@ fn first_unsafe(s: &str) -> Option<char> {
 
 /// A path that stays out of the way of anything a shell, a script or a config file could take apart. The straight apostrophe is
 /// allowed (every writer quotes it); the curly quotes, the double quote, control and invisible characters are refused.
-pub fn plain_path(p: &Path) -> Result<PathBuf, String> {
-    check_text("path", &p.to_string_lossy())?;
+pub fn plain_path(p: &Path, lang: Lang) -> Result<PathBuf, String> {
+    check_text("path", &p.to_string_lossy(), lang)?;
     Ok(p.to_path_buf())
 }
 
 /// The same check for a name that ends up in a file or a command (for example the Windows account name).
-pub fn check_text(what: &str, s: &str) -> Result<(), String> {
+pub fn check_text(what: &str, s: &str, lang: Lang) -> Result<(), String> {
     match first_unsafe(s) {
         None => Ok(()),
-        Some(c) => Err(format!(
-            "the {what} {} has the character U+{:04X}, which cannot be used safely in a service file or script; use a {what} without it",
-            scrub(&s.replace(unsafe_char, "?")),
-            c as u32
-        )),
+        Some(c) => {
+            let shown = scrub(&s.replace(unsafe_char, "?"));
+            let what_de = match what {
+                "path" => "Pfad",
+                "account name" => "Kontoname",
+                other => other,
+            };
+            Err(lang.pick(
+                format!(
+                    "Der {what_de} {shown} enthält das Zeichen U+{:04X}. Das lässt sich in einer Dienstdatei oder einem Skript nicht sicher verwenden; nimm einen {what_de} ohne dieses Zeichen.",
+                    c as u32
+                ),
+                format!(
+                    "the {what} {shown} has the character U+{:04X}, which cannot be used safely in a service file or script; use a {what} without it",
+                    c as u32
+                ),
+            ))
+        }
     }
 }
 
@@ -667,24 +681,24 @@ mod tests {
 
     #[test]
     fn plain_path_refuses_what_breaks_service_files() {
-        assert!(plain_path(Path::new("/home/a b/x")).is_ok());
-        assert!(plain_path(Path::new("/home/a\"b")).is_err());
-        assert!(plain_path(Path::new("/home/a\nb")).is_err());
+        assert!(plain_path(Path::new("/home/a b/x"), Lang::En).is_ok());
+        assert!(plain_path(Path::new("/home/a\"b"), Lang::En).is_err());
+        assert!(plain_path(Path::new("/home/a\nb"), Lang::En).is_err());
         // the apostrophe is fine (it is quoted everywhere); the look-alikes PowerShell takes for one are not
-        assert!(plain_path(Path::new("/home/it's")).is_ok());
+        assert!(plain_path(Path::new("/home/it's"), Lang::En).is_ok());
         for c in [
             '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{200B}', '\u{202E}', '\u{FEFF}',
             '\u{AD}', '\0',
         ] {
             let p = format!("/home/O{c}Brien");
-            let e = plain_path(Path::new(&p)).unwrap_err();
+            let e = plain_path(Path::new(&p), Lang::En).unwrap_err();
             assert!(e.contains("U+"), "{e}");
         }
         // a crafted path is refused, and the message does not print the quote
         let crafted = format!("C:\\x{}; calc; {}", '\u{2019}', '\u{2019}');
-        let e = plain_path(Path::new(&crafted)).unwrap_err();
+        let e = plain_path(Path::new(&crafted), Lang::En).unwrap_err();
         assert!(e.contains("U+2019") && !e.contains('\u{2019}'), "{e}");
-        assert!(check_text("account name", "PC\\ada").is_ok());
-        assert!(check_text("account name", "PC\\a\u{2019}da").is_err());
+        assert!(check_text("account name", "PC\\ada", Lang::En).is_ok());
+        assert!(check_text("account name", "PC\\a\u{2019}da", Lang::En).is_err());
     }
 }

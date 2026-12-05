@@ -11,13 +11,15 @@ use super::Ctx;
 use super::dirs::Os;
 use super::engine::{self, Engine, Registered};
 use super::key::{Acl, check_writable, ensure_private_dir, write_private_file};
+use super::signin::account_sentence;
 use super::state::{EntryRec, State};
 use super::station;
 use super::timefmt;
 use super::ui::Ui;
 use super::wave::{self, MintRequest, WaveError};
-use crate::connect::{Account, MAX_FAILURES, Purpose, Wait, Want};
+use crate::connect::{Account, ConnectError, MAX_FAILURES, Purpose, Wait, Want};
 use crate::flow::Outcome;
+use crate::lang::Lang;
 use crate::term::Result;
 
 pub struct ConnectOpts {
@@ -31,19 +33,12 @@ pub struct ConnectOpts {
     pub wave: Option<String>,
     /// `--no-browser`: only show the link and the code.
     pub no_browser: bool,
-    /// The sign-in and waiting lines in German.
-    pub german: bool,
     /// Reads an environment variable (tests replace it).
     pub env: fn(&str) -> Option<String>,
 }
 
 pub fn real_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
-/// `en`, or `de` when the screens are German.
-fn t(german: bool, en: &str, de: &str) -> String {
-    if german { de } else { en }.to_owned()
 }
 
 fn mmss(d: Duration) -> String {
@@ -82,6 +77,29 @@ pub(super) fn open_link(
     ctx.exec.start_detached(program, &args).is_ok()
 }
 
+/// What the account said went wrong: English keeps the exact words of the account (they help whoever reads a log), German is one plain
+/// sentence, the same one the sign-in screens use.
+fn account_text(e: &ConnectError, lang: Lang) -> String {
+    if lang.is_de() {
+        account_sentence(e, lang)
+    } else {
+        e.to_string()
+    }
+}
+
+/// What is wrong with an address: the words of the parser in English, one plain sentence in German.
+fn address_problem(lang: Lang, e: &ConnectError) -> String {
+    match e {
+        ConnectError::BadAddress(_) => lang
+            .pick(
+                "Die Adresse muss mit https:// beginnen und darf danach nur den Namen des Rechners haben (ohne Pfad, ohne @, ohne Leerzeichen).",
+                "The address must start with https:// and have only the name of the machine after it (no path, no @, no spaces).",
+            )
+            .to_owned(),
+        other => other.to_string(),
+    }
+}
+
 fn stop(ui: &mut dyn Ui, what: &str, detail: &str, unchanged: &str) -> Result<Outcome> {
     ui.fail(what);
     if !detail.is_empty() {
@@ -100,41 +118,71 @@ fn choose_engine(
     ui: &mut dyn Ui,
     yes: bool,
 ) -> Result<std::result::Result<Engine, String>> {
+    let lang = ctx.lang;
     let found = engine::detect(ctx.exec);
     match found.as_slice() {
         [] => {
-            ui.note("No Claude Code, Codex or Grok found on your PATH: setting up for another agent (the address is shown at the end).");
+            ui.note(lang.pick(
+                "Weder Claude Code noch Codex noch Grok liegt in deinem PATH: ich richte alles für einen anderen Agenten ein (die Adresse siehst du am Ende).",
+                "No Claude Code, Codex or Grok found on your PATH: setting up for another agent (the address is shown at the end).",
+            ));
             Ok(Ok(Engine::Other))
         }
         [one] => {
-            ui.note(&format!("Found {}.", one.label()));
+            ui.note(&lang.pick(
+                format!("{} gefunden.", one.label()),
+                format!("Found {}.", one.label()),
+            ));
             Ok(Ok(*one))
         }
         many => {
             let names: Vec<&str> = many.iter().map(|e| e.name()).collect();
             if !yes && ui.can_ask() {
                 for e in many {
-                    if ui.ask(&format!("Connect {}?", e.label()))? {
+                    if ui.ask(&lang.pick(
+                        format!("{} verbinden?", e.label()),
+                        format!("Connect {}?", e.label()),
+                    ))? {
                         return Ok(Ok(*e));
                     }
                 }
             }
-            Ok(Err(format!(
-                "Several agents were found ({}). Say which one with --engine.",
-                names.join(", ")
+            Ok(Err(lang.pick(
+                format!(
+                    "Es gibt mehrere Agenten ({}). Sag mit --engine, welchen du willst.",
+                    names.join(", ")
+                ),
+                format!(
+                    "Several agents were found ({}). Say which one with --engine.",
+                    names.join(", ")
+                ),
             )))
         }
     }
 }
 
+/// "in 1 day", "in 5 days" (the English words of the key's end date).
+fn days_en(d: i64) -> String {
+    if d == 1 {
+        "1 day".to_owned()
+    } else {
+        format!("{d} days")
+    }
+}
+
 pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcome> {
+    let lang = ctx.lang;
+    let nothing = lang.pick("Es wurde nichts geändert.", "Nothing was changed.");
     let acl = Acl {
         exec: ctx.exec,
         user: &ctx.dirs.win_user,
     };
     ui.banner()?;
-    ui.kv("host", &format!("{} ({})", ctx.host, ctx.os));
-    ui.kv("to", &o.account.host_text());
+    ui.kv(
+        lang.pick("Rechner", "host"),
+        &format!("{} ({})", ctx.host, ctx.os),
+    );
+    ui.kv(lang.pick("Konto", "to"), &o.account.host_text());
     ui.blank();
 
     // ---- everything that can be checked before anybody is asked to sign in
@@ -143,9 +191,12 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         Some(Err(e)) => {
             return stop(
                 ui,
-                "The Wave address is not usable",
-                &e.to_string(),
-                "Nothing was changed.",
+                lang.pick(
+                    "Die Adresse von Wave ist nicht brauchbar",
+                    "The Wave address is not usable",
+                ),
+                &address_problem(lang, &e),
+                nothing,
             );
         }
         None => None,
@@ -154,17 +205,22 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         Some(e) => e,
         None => match choose_engine(ctx, ui, o.yes)? {
             Ok(e) => e,
-            Err(m) => return stop(ui, "Which agent?", &m, "Nothing was changed."),
+            Err(m) => {
+                return stop(ui, lang.pick("Welcher Agent?", "Which agent?"), &m, nothing);
+            }
         },
     };
-    let mut program = match engine::locate(engine, ctx.exec) {
+    let mut program = match engine::locate(engine, ctx.exec, lang) {
         Ok(p) => p,
         Err(m) => {
             return stop(
                 ui,
-                &format!("Cannot connect {}", engine.label()),
+                &lang.pick(
+                    format!("{} lässt sich nicht verbinden", engine.label()),
+                    format!("Cannot connect {}", engine.label()),
+                ),
                 &m,
-                "Nothing was changed.",
+                nothing,
             );
         }
     };
@@ -182,45 +238,45 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             Err(e) => {
                 return stop(
                     ui,
-                    "Could not start the sign-in",
-                    &e.to_string(),
-                    "Nothing was changed.",
+                    lang.pick(
+                        "Das Anmelden ließ sich nicht starten",
+                        "Could not start the sign-in",
+                    ),
+                    &account_text(&e, lang),
+                    nothing,
                 );
             }
         };
     let mark = ui.mark();
-    let de = o.german;
     let (link, prefilled) = started.link(&o.account);
-    ui.heading(&t(
-        de,
-        "Sign in to connect this agent",
+    ui.heading(lang.pick(
         "Im Browser anmelden, um den Agenten zu verbinden",
+        "Sign in to connect this agent",
     ));
-    ui.kv(&t(de, "Open", "Seite"), link.trim_start_matches("https://"));
+    ui.kv(
+        lang.pick("Seite", "Open"),
+        link.trim_start_matches("https://"),
+    );
     ui.kv("Code", &started.user_code);
-    ui.kv(&t(de, "Words", "Wörter"), &started.words.join(" · "));
+    ui.kv(lang.pick("Wörter", "Words"), &started.words.join(" · "));
     let opened = open_browser(ctx, o, &link);
-    ui.note(&match (opened, prefilled) {
-        (true, true) => t(
-            de,
-            "Your browser is open, the code is already filled in.",
+    ui.note(match (opened, prefilled) {
+        (true, true) => lang.pick(
             "Dein Browser ist offen, der Code ist schon eingetragen.",
+            "Your browser is open, the code is already filled in.",
         ),
-        (true, false) => t(
-            de,
-            "Your browser is open. Type the code on the page.",
+        (true, false) => lang.pick(
             "Dein Browser ist offen. Gib dort den Code ein.",
+            "Your browser is open. Type the code on the page.",
         ),
-        (false, _) => t(
-            de,
-            "Open the link on any device with a browser and type the code.",
+        (false, _) => lang.pick(
             "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
+            "Open the link on any device with a browser and type the code.",
         ),
     });
-    ui.note(&t(
-        de,
-        "The page shows the same four words. Confirm only if they match and you started this yourself.",
+    ui.note(lang.pick(
         "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
+        "The page shows the same four words. Confirm only if they match and you started this yourself.",
     ));
     ui.blank();
     ui.flush()?;
@@ -240,25 +296,34 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         Err(e) => {
             return stop(
                 ui,
-                "Lost the connection to the account",
-                &e.to_string(),
-                "Nothing was changed.",
+                lang.pick(
+                    "Die Verbindung zum Konto ist abgebrochen",
+                    "Lost the connection to the account",
+                ),
+                &account_text(&e, lang),
+                nothing,
             );
         }
     };
     match waited.end {
         Wait::Denied => {
-            ui.fail("Not connected: the sign-in was declined");
-            ui.note("Nothing was changed.");
+            ui.fail(lang.pick(
+                "Nicht verbunden: Die Anmeldung wurde abgelehnt",
+                "Not connected: the sign-in was declined",
+            ));
+            ui.note(nothing);
             ui.flush()?;
             return Ok(Outcome::Declined);
         }
         Wait::Expired => {
             return stop(
                 ui,
-                "The code ran out",
-                "Run `stonewave agent connect` again for a new code.",
-                "Nothing was changed.",
+                lang.pick("Der Code ist abgelaufen", "The code ran out"),
+                lang.pick(
+                    "Starte `stonewave agent connect` noch einmal, dann bekommst du einen neuen Code.",
+                    "Run `stonewave agent connect` again for a new code.",
+                ),
+                nothing,
             );
         }
         Wait::Approved => {}
@@ -269,10 +334,16 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         .clone()
         .expect("an agent sign-in comes with the agent fields");
     ui.ok(
-        "Signed in",
-        &format!(
-            "{} · team {} · {}",
-            approved.company_name, grant.team_name, grant.agent_name
+        lang.pick("Angemeldet", "Signed in"),
+        &lang.pick(
+            format!(
+                "{} · Team {} · {}",
+                approved.company_name, grant.team_name, grant.agent_name
+            ),
+            format!(
+                "{} · team {} · {}",
+                approved.company_name, grant.team_name, grant.agent_name
+            ),
         ),
     );
 
@@ -280,21 +351,35 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     if let Some(confirmed) = Engine::parse(&grant.engine)
         && confirmed != engine
     {
-        ui.note(&format!(
-            "Wave has {} for this agent (the command line said {}): setting up {}.",
-            confirmed.label(),
-            engine.label(),
-            confirmed.label()
+        ui.note(&lang.pick(
+            format!(
+                "Wave hat für diesen Agenten {} eingetragen (auf der Kommandozeile stand {}): ich richte {} ein.",
+                confirmed.label_in(lang),
+                engine.label_in(lang),
+                confirmed.label_in(lang)
+            ),
+            format!(
+                "Wave has {} for this agent (the command line said {}): setting up {}.",
+                confirmed.label(),
+                engine.label(),
+                confirmed.label()
+            ),
         ));
         engine = confirmed;
-        program = match engine::locate(engine, ctx.exec) {
+        program = match engine::locate(engine, ctx.exec, lang) {
             Ok(p) => p,
             Err(m) => {
                 return stop(
                     ui,
-                    &format!("Cannot connect {}", engine.label()),
+                    &lang.pick(
+                        format!("{} lässt sich nicht verbinden", engine.label()),
+                        format!("Cannot connect {}", engine.label()),
+                    ),
                     &m,
-                    "No key was made and nothing was changed. This sign-in is used up; run connect again.",
+                    lang.pick(
+                        "Es wurde kein Schlüssel gemacht und nichts geändert. Diese Anmeldung ist verbraucht; starte `connect` noch einmal.",
+                        "No key was made and nothing was changed. This sign-in is used up; run connect again.",
+                    ),
                 );
             }
         };
@@ -308,18 +393,33 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             Err(e) => {
                 return stop(
                     ui,
-                    "The address of Wave that the account sent is not usable",
-                    &e.to_string(),
-                    "No key was made and nothing was changed. Run connect again with --wave <address>.",
+                    lang.pick(
+                        "Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar",
+                        "The address of Wave that the account sent is not usable",
+                    ),
+                    &address_problem(lang, &e),
+                    lang.pick(
+                        "Es wurde kein Schlüssel gemacht und nichts geändert. Starte `connect` noch einmal mit --wave <Adresse>.",
+                        "No key was made and nothing was changed. Run connect again with --wave <address>.",
+                    ),
                 );
             }
         },
         (None, None) => {
             return stop(
                 ui,
-                "Neither the account nor you said where Wave is",
-                "Run again with --wave <address> (or set STONEWAVE_WAVE_URL).",
-                "No key was made and nothing was changed. This sign-in is used up; the next run shows a new code.",
+                lang.pick(
+                    "Weder das Konto noch du habt gesagt, wo Wave ist",
+                    "Neither the account nor you said where Wave is",
+                ),
+                lang.pick(
+                    "Starte noch einmal mit --wave <Adresse> (oder setze STONEWAVE_WAVE_URL).",
+                    "Run again with --wave <address> (or set STONEWAVE_WAVE_URL).",
+                ),
+                lang.pick(
+                    "Es wurde kein Schlüssel gemacht und nichts geändert. Diese Anmeldung ist verbraucht; beim nächsten Start siehst du einen neuen Code.",
+                    "No key was made and nothing was changed. This sign-in is used up; the next run shows a new code.",
+                ),
             );
         }
     };
@@ -330,9 +430,15 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     {
         return stop(
             ui,
-            "Cannot prepare the folder for the key",
+            lang.pick(
+                "Der Ordner für den Schlüssel lässt sich nicht vorbereiten",
+                "Cannot prepare the folder for the key",
+            ),
             &format!("{}: {e}", ctx.dirs.config.display()),
-            "No key was made and nothing was changed. This sign-in is used up; the next run shows a new code.",
+            lang.pick(
+                "Es wurde kein Schlüssel gemacht und nichts geändert. Diese Anmeldung ist verbraucht; beim nächsten Start siehst du einen neuen Code.",
+                "No key was made and nothing was changed. This sign-in is used up; the next run shows a new code.",
+            ),
         );
     }
 
@@ -340,34 +446,49 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     let mut station_note = None;
     let mut node = None;
     if !o.no_station {
-        match station::find_node(ctx.exec) {
+        match station::find_node(ctx.exec, lang) {
             Err(why) => {
-                station_note = Some(format!(
-                    "The wake service was not set up: {why}. The agent works without it; install Node.js 18 or newer and run `stonewave agent connect` again to add it."
+                station_note = Some(lang.pick(
+                    format!("Der Weck-Dienst wurde nicht eingerichtet: {why}. Der Agent funktioniert auch ohne ihn; installiere Node.js 18 oder neuer und führe `stonewave agent connect` noch einmal aus, um ihn nachzuholen."),
+                    format!("The wake service was not set up: {why}. The agent works without it; install Node.js 18 or newer and run `stonewave agent connect` again to add it."),
                 ));
             }
             Ok(path) => {
                 ui.blank();
-                ui.heading("Wake service");
-                ui.note(
-                    "A small background program, under your user (never root), asks Wave what was",
-                );
-                ui.note(&format!(
-                    "addressed to the agent and writes one line per new thing to {}.",
-                    ctx.dirs.wake_log(&grant.agent).display()
+                ui.heading(lang.pick("Weck-Dienst", "Wake service"));
+                let log = ctx.dirs.wake_log(&grant.agent).display().to_string();
+                ui.note(&lang.pick(
+                    format!("Ein kleines Programm läuft im Hintergrund, unter deinem Benutzer (nie als root). Es fragt Wave, was an den Agenten gerichtet wurde, und schreibt für jede neue Sache eine Zeile nach {log}."),
+                    format!("A small background program, under your user (never root), asks Wave what was addressed to the agent and writes one line per new thing to {log}."),
+                ));
+                ui.note(lang.pick(
+                    "Eine Sitzung, die diese Datei verfolgt, kann damit aufwachen.",
+                    "A session that follows that file can wake up on it.",
                 ));
                 let yes = if o.yes {
                     true
                 } else if ui.can_ask() {
-                    ui.ask("Set it up?")?
+                    ui.ask(lang.pick("Einrichten?", "Set it up?"))?
                 } else {
-                    station_note = Some("The wake service was not set up (nobody to ask). Run with --yes to set it up.".to_owned());
+                    station_note = Some(
+                        lang.pick(
+                            "Der Weck-Dienst wurde nicht eingerichtet (niemand da, den man fragen kann). Mit --yes richtest du ihn ein.",
+                            "The wake service was not set up (nobody to ask). Run with --yes to set it up.",
+                        )
+                        .to_owned(),
+                    );
                     false
                 };
                 if yes {
                     node = Some(path);
                 } else if station_note.is_none() {
-                    station_note = Some("The wake service was not set up.".to_owned());
+                    station_note = Some(
+                        lang.pick(
+                            "Der Weck-Dienst wurde nicht eingerichtet.",
+                            "The wake service was not set up.",
+                        )
+                        .to_owned(),
+                    );
                 }
             }
         }
@@ -375,7 +496,10 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
 
     // ---- the key
     ui.blank();
-    ui.note("Asking Wave for the key ...");
+    ui.note(lang.pick(
+        "Ich frage Wave nach dem Schlüssel ...",
+        "Asking Wave for the key ...",
+    ));
     ui.flush()?;
     let wave_http = (ctx.http_for)(&wave_addr);
     let req = MintRequest {
@@ -402,27 +526,24 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 if not_ready_for >= ctx.timing.not_ready_notice {
                     if !told_admin {
                         told_admin = true;
-                        ui.note(&t(
-                            de,
-                            "This takes longer than usual: Wave is waiting for an admin to apply the plan. You can wait here, or press Ctrl-C and sign in again later (your confirmation stays valid).",
+                        ui.note(lang.pick(
                             "Das dauert länger als üblich: Wave wartet auf einen Admin, der den Plan anwendet. Du kannst hier warten oder Strg-C drücken und dich später noch einmal anmelden (deine Bestätigung bleibt gültig).",
+                            "This takes longer than usual: Wave is waiting for an admin to apply the plan. You can wait here, or press Ctrl-C and sign in again later (your confirmation stays valid).",
                         ));
                     }
                     (
                         ctx.timing.mint_retry,
-                        t(
-                            de,
-                            "Wave is waiting for an admin to apply the plan",
+                        lang.pick(
                             "Wave wartet auf einen Admin, der den Plan anwendet",
+                            "Wave is waiting for an admin to apply the plan",
                         ),
                     )
                 } else {
                     (
                         ctx.timing.mint_retry,
-                        t(
-                            de,
-                            "Wave is setting up the agent",
+                        lang.pick(
                             "Wave richtet den Agenten ein",
+                            "Wave is setting up the agent",
                         ),
                     )
                 }
@@ -435,10 +556,9 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 net_failures = 0;
                 (
                     Duration::from_secs(retry_after.unwrap_or(30).clamp(1, 120)),
-                    t(
-                        de,
-                        "Wave asks to wait a moment",
+                    lang.pick(
                         "Wave bittet um einen Moment Geduld",
+                        "Wave asks to wait a moment",
                     ),
                 )
             }
@@ -446,19 +566,24 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 net_failures += 1;
                 (
                     ctx.timing.mint_retry,
-                    t(
-                        de,
-                        "No answer from Wave, trying again",
+                    lang.pick(
                         "Keine Antwort von Wave, ich versuche es noch einmal",
+                        "No answer from Wave, trying again",
                     ),
                 )
             }
             _ => {
                 return stop(
                     ui,
-                    "Wave did not give a key",
-                    &e.to_string(),
-                    "Nothing was changed on this machine.",
+                    lang.pick(
+                        "Wave hat keinen Schlüssel gegeben",
+                        "Wave did not give a key",
+                    ),
+                    &e.text(lang),
+                    lang.pick(
+                        "Auf diesem Computer wurde nichts geändert.",
+                        "Nothing was changed on this machine.",
+                    ),
                 );
             }
         };
@@ -466,28 +591,34 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             if last_not_ready && told_admin {
                 return stop(
                     ui,
-                    &t(
-                        de,
-                        "Wave did not finish setting up the agent",
+                    lang.pick(
                         "Wave hat den Agenten nicht fertig eingerichtet",
+                        "Wave did not finish setting up the agent",
                     ),
-                    &t(
-                        de,
-                        "Wave is waiting for an admin to apply the plan. Tell an admin of the company.",
+                    lang.pick(
                         "Wave wartet auf einen Admin, der den Plan anwendet. Sag einem Admin der Firma Bescheid.",
+                        "Wave is waiting for an admin to apply the plan. Tell an admin of the company.",
                     ),
-                    &t(
-                        de,
-                        "Your confirmation stays valid on the account side. When the plan is applied, run `stonewave agent connect` again (a new code, the same choice). Nothing was changed on this machine.",
+                    lang.pick(
                         "Deine Bestätigung bleibt gültig. Wenn der Plan angewendet ist, starte `stonewave agent connect` noch einmal (neuer Code, dieselbe Wahl). Auf diesem Computer wurde nichts geändert.",
+                        "Your confirmation stays valid on the account side. When the plan is applied, run `stonewave agent connect` again (a new code, the same choice). Nothing was changed on this machine.",
                     ),
                 );
             }
             return stop(
                 ui,
-                "Wave did not finish within the time we wait",
-                &format!("Last answer: {e}"),
-                "Your confirmation stays valid on the account side. Run `stonewave agent connect` again (a new code, the same choice) to continue. Nothing was changed on this machine.",
+                lang.pick(
+                    "Wave war in der Wartezeit nicht fertig",
+                    "Wave did not finish within the time we wait",
+                ),
+                &lang.pick(
+                    format!("Letzte Antwort: {}", e.text(lang)),
+                    format!("Last answer: {}", e.text(lang)),
+                ),
+                lang.pick(
+                    "Deine Bestätigung bleibt gültig. Starte `stonewave agent connect` noch einmal (neuer Code, dieselbe Wahl), um weiterzumachen. Auf diesem Computer wurde nichts geändert.",
+                    "Your confirmation stays valid on the account side. Run `stonewave agent connect` again (a new code, the same choice) to continue. Nothing was changed on this machine.",
+                ),
             );
         }
         ui.pause(
@@ -495,7 +626,7 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             &format!(
                 "{msg} · {} {} {}",
                 mmss(slept),
-                t(de, "of at most", "von höchstens"),
+                lang.pick("von höchstens", "of at most"),
                 mmss(ctx.timing.mint_max_wait)
             ),
         )?;
@@ -509,28 +640,50 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         Ok(None) => {}
         Ok(Some(w)) => ui.warn(&w),
         Err(e) => {
-            ui.fail("Wave made a key, but it could not be saved");
+            ui.fail(lang.pick(
+                "Wave hat einen Schlüssel gemacht, aber er ließ sich nicht speichern",
+                "Wave made a key, but it could not be saved",
+            ));
             ui.note(&format!("{}: {e}", key_path.display()));
-            ui.note("The key is lost (it was never shown). Fix the problem above and run `stonewave agent connect` again: a new key replaces it.");
+            ui.note(lang.pick(
+                "Der Schlüssel ist verloren (er wurde nie angezeigt). Behebe das Problem oben und starte `stonewave agent connect` noch einmal: ein neuer Schlüssel ersetzt ihn.",
+                "The key is lost (it was never shown). Fix the problem above and run `stonewave agent connect` again: a new key replaces it.",
+            ));
             ui.flush()?;
             return Ok(Outcome::Failed);
         }
     }
     ui.ok(
-        "Key saved",
-        &format!("{} · only you can read it", key_path.display()),
+        lang.pick("Schlüssel gespeichert", "Key saved"),
+        &lang.pick(
+            format!("{} · nur du kannst die Datei lesen", key_path.display()),
+            format!("{} · only you can read it", key_path.display()),
+        ),
     );
 
     let old = State::load(&ctx.dirs.state_file(&agent)).ok();
     if old.is_some() {
-        ui.note("This agent was connected here before; the new key replaces the old one.");
+        ui.note(lang.pick(
+            "Dieser Agent war hier schon verbunden; der neue Schlüssel ersetzt den alten.",
+            "This agent was connected here before; the new key replaces the old one.",
+        ));
     }
     let mcp_url = match wave::mcp_address(&wave_addr, minted.mcp_url.as_deref()) {
         Ok(u) => u,
         Err(e) => {
-            ui.fail("The key is saved, but Wave's MCP address cannot be used");
-            ui.note(&e.to_string());
-            ui.note("The key file is in place; `stonewave agent disconnect` removes it.");
+            ui.fail(lang.pick(
+                "Der Schlüssel ist gespeichert, aber Waves MCP-Adresse (darüber bekommt der Agent seine Werkzeuge) ist nicht brauchbar",
+                "The key is saved, but Wave's MCP address cannot be used",
+            ));
+            ui.note(&match &e {
+                // the one thing `mcp_address` refuses: its English detail is for logs, the German is one plain sentence
+                WaveError::Protocol(_) if lang.is_de() => "Die Adresse liegt auf einem anderen Rechner als Wave. Der Schlüssel wird nicht dorthin geschickt.".to_owned(),
+                other => other.text(lang),
+            });
+            ui.note(lang.pick(
+                "Die Schlüsseldatei liegt bereit; `stonewave agent disconnect` entfernt sie.",
+                "The key file is in place; `stonewave agent disconnect` removes it.",
+            ));
             ui.flush()?;
             return Ok(Outcome::Failed);
         }
@@ -564,9 +717,15 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     let state_path = ctx.dirs.state_file(&agent);
     let save = |st: &State, ui: &mut dyn Ui| {
         if let Err(e) = st.save(&state_path) {
-            ui.warn(&format!(
-                "Could not write {}: {e}. `disconnect` will not know what was set up.",
-                state_path.display()
+            ui.warn(&lang.pick(
+                format!(
+                    "{} ließ sich nicht schreiben: {e}. `disconnect` weiß dann nicht, was eingerichtet wurde.",
+                    state_path.display()
+                ),
+                format!(
+                    "Could not write {}: {e}. `disconnect` will not know what was set up.",
+                    state_path.display()
+                ),
             ));
         }
     };
@@ -574,21 +733,40 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     let mut all_well = true;
 
     // ---- the engine
-    match engine::register(engine, ctx.exec, program.as_deref(), &mcp_url, ctx.dirs) {
+    match engine::register(
+        engine,
+        ctx.exec,
+        program.as_deref(),
+        &mcp_url,
+        ctx.dirs,
+        lang,
+    ) {
         Ok(Registered::NothingToWrite) => {
-            ui.ok("Wave address", &mcp_url);
-            ui.note(&format!("Header for your agent: {}", engine::HEADER));
+            ui.ok(lang.pick("Wave-Adresse", "Wave address"), &mcp_url);
+            ui.note(&lang.pick(
+                format!("Kopfzeile für deinen Agenten: {}", engine::HEADER),
+                format!("Header for your agent: {}", engine::HEADER),
+            ));
         }
         Ok(r) => {
             if r == Registered::Replaced {
-                ui.warn(&format!(
-                    "{} already had an entry named `wave`; it was replaced.",
-                    engine.label()
+                ui.warn(&lang.pick(
+                    format!(
+                        "{} hatte schon einen Eintrag namens `wave`; er wurde ersetzt.",
+                        engine.label()
+                    ),
+                    format!(
+                        "{} already had an entry named `wave`; it was replaced.",
+                        engine.label()
+                    ),
                 ));
             }
             ui.ok(
                 engine.label(),
-                &format!("`wave` added, no key in its configuration · {mcp_url}"),
+                &lang.pick(
+                    format!("`wave` hinzugefügt, kein Schlüssel in den Einstellungen · {mcp_url}"),
+                    format!("`wave` added, no key in its configuration · {mcp_url}"),
+                ),
             );
             let file =
                 (engine == Engine::Codex).then(|| super::dirs::text(&ctx.dirs.codex_config()));
@@ -601,18 +779,36 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         }
         Err(engine::RegisterError::Foreign(path)) => {
             all_well = false;
-            ui.fail(&format!("{} was not changed", engine.label()));
-            ui.note(&format!(
-                "{} already has a [mcp_servers.wave] that this tool did not write. It was left alone.",
-                path.display()
+            ui.fail(&lang.pick(
+                format!("{} wurde nicht geändert", engine.label()),
+                format!("{} was not changed", engine.label()),
             ));
-            ui.note("Remove or rename it, then run `stonewave agent connect` again. The key file is in place.");
+            ui.note(&lang.pick(
+                format!(
+                    "In {} gibt es schon einen Block [mcp_servers.wave], den dieses Programm nicht geschrieben hat. Er blieb unberührt.",
+                    path.display()
+                ),
+                format!(
+                    "{} already has a [mcp_servers.wave] that this tool did not write. It was left alone.",
+                    path.display()
+                ),
+            ));
+            ui.note(lang.pick(
+                "Entferne oder benenne ihn um und starte `stonewave agent connect` noch einmal. Die Schlüsseldatei liegt bereit.",
+                "Remove or rename it, then run `stonewave agent connect` again. The key file is in place.",
+            ));
         }
         Err(engine::RegisterError::Failed(m)) => {
             all_well = false;
-            ui.fail(&format!("{} was not set up", engine.label()));
+            ui.fail(&lang.pick(
+                format!("{} wurde nicht eingerichtet", engine.label()),
+                format!("{} was not set up", engine.label()),
+            ));
             ui.note(&m);
-            ui.note("The key file is in place. Fix the problem and run `stonewave agent connect` again.");
+            ui.note(lang.pick(
+                "Die Schlüsseldatei liegt bereit. Behebe das Problem und starte `stonewave agent connect` noch einmal.",
+                "The key file is in place. Fix the problem and run `stonewave agent connect` again.",
+            ));
         }
     }
 
@@ -625,6 +821,7 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 node: &node,
                 dirs: ctx.dirs,
                 exec: ctx.exec,
+                lang,
             },
             &acl,
         );
@@ -640,23 +837,47 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         match done.problem {
             None => {
                 let log = ctx.dirs.wake_log(&agent);
-                ui.ok("Wake service", &format!("{} running", done.rec.name));
-                ui.note(&format!(
-                    "Follow it: {}",
-                    station::follow_command(ctx.dirs.os, &super::dirs::text(&log))
+                ui.ok(
+                    lang.pick("Weck-Dienst", "Wake service"),
+                    &lang.pick(
+                        format!("{} läuft", done.rec.name),
+                        format!("{} running", done.rec.name),
+                    ),
+                );
+                ui.note(&lang.pick(
+                    format!(
+                        "Mitlesen: {}",
+                        station::follow_command(ctx.dirs.os, &super::dirs::text(&log))
+                    ),
+                    format!(
+                        "Follow it: {}",
+                        station::follow_command(ctx.dirs.os, &super::dirs::text(&log))
+                    ),
                 ));
                 if ctx.dirs.os == super::dirs::Os::Linux {
-                    ui.note(&format!(
-                        "To keep it running when you are logged out: loginctl enable-linger {}",
-                        std::env::var("USER").unwrap_or_else(|_| "<your user>".into())
+                    let user = std::env::var("USER")
+                        .unwrap_or_else(|_| lang.pick("<dein Benutzer>", "<your user>").to_owned());
+                    ui.note(&lang.pick(
+                        format!(
+                            "Damit er auch läuft, wenn du abgemeldet bist: loginctl enable-linger {user} (das erlaubt deinem Benutzer, Dienste auch ohne Anmeldung laufen zu lassen)"
+                        ),
+                        format!(
+                            "To keep it running when you are logged out: loginctl enable-linger {user}"
+                        ),
                     ));
                 }
             }
             Some(p) => {
                 all_well = false;
-                ui.fail("The wake service did not start");
+                ui.fail(lang.pick(
+                    "Der Weck-Dienst ist nicht gestartet",
+                    "The wake service did not start",
+                ));
                 ui.note(&p);
-                ui.note("What was written is recorded; `stonewave agent disconnect` removes it.");
+                ui.note(lang.pick(
+                    "Was geschrieben wurde, ist vermerkt; `stonewave agent disconnect` entfernt es.",
+                    "What was written is recorded; `stonewave agent disconnect` removes it.",
+                ));
             }
         }
     } else if let Some(n) = station_note {
@@ -669,24 +890,50 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     let expires = format!(
         "{}{}",
         timefmt::date_of(&minted.expires_at),
-        days.map_or(String::new(), |d| format!(" (in {d} days)"))
+        days.map_or(String::new(), |d| lang.pick(
+            format!(" (in {})", super::manage::days_de(d)),
+            format!(" (in {})", days_en(d))
+        ))
     );
-    ui.heading(&format!(
-        "{} is connected to {} · team {}",
-        minted.agent.name, approved.company_name, minted.team.name
+    ui.heading(&lang.pick(
+        format!(
+            "{} ist verbunden mit {} · Team {}",
+            minted.agent.name, approved.company_name, minted.team.name
+        ),
+        format!(
+            "{} is connected to {} · team {}",
+            minted.agent.name, approved.company_name, minted.team.name
+        ),
     ));
     ui.kv(
-        "Key",
-        &format!(
-            "expires {expires}; then `stonewave agent connect` again (`rotate` replaces a key, it does not extend it)"
+        lang.pick("Schlüssel", "Key"),
+        &lang.pick(
+            format!(
+                "gilt bis {expires}; danach noch einmal `stonewave agent connect` (`rotate` ersetzt einen Schlüssel, es verlängert ihn nicht)"
+            ),
+            format!(
+                "expires {expires}; then `stonewave agent connect` again (`rotate` replaces a key, it does not extend it)"
+            ),
         ),
     );
     match engine.program() {
-        Some(p) => ui.kv("Start", &format!("stonewave agent run -- {p}")),
-        None => ui.kv("Start", "stonewave agent run -- <your agent's command>"),
+        Some(p) => ui.kv(
+            lang.pick("Starten", "Start"),
+            &format!("stonewave agent run -- {p}"),
+        ),
+        None => ui.kv(
+            lang.pick("Starten", "Start"),
+            lang.pick(
+                "stonewave agent run -- <Befehl deines Agenten>",
+                "stonewave agent run -- <your agent's command>",
+            ),
+        ),
     }
-    ui.kv("Check", "stonewave agent status");
-    ui.kv("Remove", "stonewave agent disconnect");
+    ui.kv(lang.pick("Prüfen", "Check"), "stonewave agent status");
+    ui.kv(
+        lang.pick("Entfernen", "Remove"),
+        "stonewave agent disconnect",
+    );
     ui.flush()?;
     Ok(if all_well {
         Outcome::Done

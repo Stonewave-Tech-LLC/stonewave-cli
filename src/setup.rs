@@ -416,7 +416,7 @@ fn foreign_message(lines: &[usize], lang: Lang, revoking: bool) -> String {
             "In {TRUST} stehen Zeilen ({nums}), die Stonewave nicht versteht (kein ssh-ed25519- oder ecdsa-sha2-nistp256-Schlüssel ohne Optionen). Die Datei wurde nicht verändert: korrigiere oder entferne sie von Hand"
         ),
         (Lang::De, true) => format!(
-            "In {TRUST} stehen Zeilen ({nums}), die Stonewave nicht versteht (kein ssh-ed25519- oder ecdsa-sha2-nistp256-Schlüssel ohne Optionen). Sie wurden behalten: korrigiere oder entferne sie von Hand; bis dahin vertraut dieser Server ihnen noch als Zertifizierungsstellen"
+            "In {TRUST} stehen Zeilen ({nums}), die Stonewave nicht versteht (kein ssh-ed25519- oder ecdsa-sha2-nistp256-Schlüssel ohne Optionen). Sie wurden behalten: korrigiere oder entferne sie von Hand; bis dahin akzeptiert dieser Server weiter Anmeldungen, die mit diesen Zeilen unterschrieben wurden"
         ),
         (Lang::En, false) => format!(
             "{TRUST} has line(s) {nums} that stonewave does not understand (not an ssh-ed25519 or ecdsa-sha2-nistp256 key without options). It was left as it is: fix or remove them by hand"

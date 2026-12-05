@@ -105,6 +105,8 @@ pub struct TestUi {
     pub can_ask: bool,
     /// When set, a pause fails like Ctrl-C.
     pub interrupt_on_pause: bool,
+    /// The same lines as the terminal would show, in order, questions and pauses included.
+    transcript: Vec<String>,
 }
 
 impl TestUi {
@@ -117,7 +119,16 @@ impl TestUi {
             clock: Rc::new(Cell::new(Duration::ZERO)),
             can_ask: true,
             interrupt_on_pause: false,
+            transcript: Vec::new(),
         }
+    }
+
+    /// What a person would have read, line by line, as the terminal draws it (no colours).
+    pub fn screen(&self) -> String {
+        self.transcript.join(
+            "
+",
+        )
     }
 
     /// Everything said, one line each.
@@ -139,11 +150,28 @@ impl TestUi {
 impl Ui for TestUi {
     fn emit(&mut self, kind: Kind, a: &str, b: &str) {
         self.events.push((kind, a.to_owned(), b.to_owned()));
+        self.transcript.push(match kind {
+            Kind::Heading => format!("    ● {a}"),
+            Kind::Ok => format!(
+                "    ✓ {a}{}{b}",
+                " ".repeat(20usize.saturating_sub(a.chars().count()).max(1))
+            ),
+            Kind::Warn => format!("    ◆ {a}"),
+            Kind::Fail => format!("    ✗ {a}"),
+            Kind::Note => format!("      {a}"),
+            Kind::Kv => format!("      {a:<10}{b}"),
+            Kind::Blank => String::new(),
+        });
     }
 
     fn ask_raw(&mut self, question: &str) -> term::Result<bool> {
         self.asked.push(question.to_owned());
-        Ok(self.answers.pop_front().unwrap_or(false))
+        let yes = self.answers.pop_front().unwrap_or(false);
+        self.transcript.push(format!(
+            "      {question}  [answered {}]",
+            if yes { "yes" } else { "no" }
+        ));
+        Ok(yes)
     }
 
     fn pause(&mut self, d: Duration, msg: &str) -> term::Result<()> {
@@ -151,6 +179,7 @@ impl Ui for TestUi {
             return Err(term::Error::Interrupted);
         }
         self.pauses.push((d, msg.to_owned()));
+        self.transcript.push(format!("      ~ {msg}"));
         self.clock.set(self.clock.get() + d);
         Ok(())
     }

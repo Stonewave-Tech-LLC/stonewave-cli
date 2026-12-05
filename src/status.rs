@@ -75,11 +75,71 @@ fn tunnel_word(state: &str, lang: Lang) -> Option<&'static str> {
         ("revoked", Lang::De) => Some("von Wave gesperrt"),
         ("connecting", Lang::De) => Some("verbindet"),
         ("reconnecting", Lang::De) => Some("verbindet neu"),
+        ("checking", Lang::De) => Some("prüft noch einmal"),
         ("local", Lang::De) => Some("nur lokal"),
         ("connected", Lang::En) => Some("connected"),
         ("revoked", Lang::En) => Some("revoked by Wave"),
         _ => None,
     }
+}
+
+/// The kind of a network failure the daemon reports as the text of the system (an OS error such as "Connection refused (os error 111)", a
+/// failed name lookup, a curl that cannot be started), said in German by its kind the way the checks of `doctor` say theirs. `None`: not
+/// one of the known kinds, so the caller shows the text after the lead-in "Meldung des Dienstes:".
+fn network_kind_de(detail: &str) -> Option<String> {
+    let low = detail.to_lowercase();
+    // `curl: ...` is the text of a curl that could not be started at all
+    if let Some(why) = low.strip_prefix("curl: ") {
+        let missing = why.contains("no such file")
+            || why.contains("not found")
+            || why.contains("cannot find");
+        return Some(if missing {
+            "curl ist nicht installiert (der Dienst braucht es für die Verbindung zu Wave)"
+                .to_owned()
+        } else {
+            "curl lässt sich nicht starten".to_owned()
+        });
+    }
+    let has = |needles: &[&str]| needles.iter().any(|n| low.contains(n));
+    let kind = if has(&[
+        "failed to lookup address",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "nodename nor servname",
+        "could not resolve host",
+        "no address associated with hostname",
+        "name resolution",
+        "dns error",
+    ]) {
+        "Name nicht gefunden (Namenssuche fehlgeschlagen)"
+    } else if has(&["connection refused"]) {
+        "Verbindung abgelehnt"
+    } else if has(&["connection reset"]) {
+        "Verbindung zurückgesetzt"
+    } else if has(&[
+        "connection aborted",
+        "broken pipe",
+        "unexpected end of file",
+    ]) {
+        "Verbindung abgebrochen"
+    } else if has(&["timed out", "timeout"]) {
+        "keine Antwort in der Zeit"
+    } else if has(&["network is unreachable", "network unreachable"]) {
+        "Netz nicht erreichbar"
+    } else if has(&[
+        "no route to host",
+        "host is unreachable",
+        "host unreachable",
+    ]) {
+        "Rechner nicht erreichbar"
+    } else if has(&["permission denied", "operation not permitted"]) {
+        "nicht erlaubt"
+    } else if has(&["valid utf-8"]) {
+        "die Antwort war kein gültiger Text"
+    } else {
+        return None;
+    };
+    Some(format!("keine Verbindung zu Wave: {kind}"))
 }
 
 /// What the daemon wrote into the state of the line (why it is not connected), said in German. The daemon writes English; its report format is
@@ -107,6 +167,9 @@ fn tunnel_reason_de(detail: &str) -> Option<String> {
         "no status code" => "keine Statusangabe in der Antwort",
         "line too long" => "die Antwort war zu lang",
         "unknown_error" => "Wave meldet einen unbekannten Fehler",
+        "Wave says it cut this server off; asking again on a new connection" => {
+            "Wave meldet, es habe diesen Server abgekoppelt; der Dienst fragt auf einer neuen Verbindung noch einmal nach"
+        }
         _ => "",
     };
     if !known.is_empty() {
@@ -122,7 +185,10 @@ fn tunnel_reason_de(detail: &str) -> Option<String> {
         .strip_prefix("HTTP ")
         .filter(|n| n.len() == 3 && n.chars().all(|c| c.is_ascii_digit()))
     {
-        return Some(format!("Wave antwortet mit einem Fehler (HTTP {n})"));
+        return Some(format!("Die Antwort war ein Fehler (HTTP {n})"));
+    }
+    if let Some(kind) = network_kind_de(detail) {
+        return Some(kind);
     }
     None
 }
@@ -915,7 +981,7 @@ mod tests {
             ("the line ended", "die Leitung ist abgebrochen"),
             ("stopped", "angehalten"),
             ("no answer", "keine Antwort"),
-            ("HTTP 503", "Wave antwortet mit einem Fehler (HTTP 503)"),
+            ("HTTP 503", "Die Antwort war ein Fehler (HTTP 503)"),
             (
                 "refused: bad_token",
                 "Wave hat die Verbindung abgelehnt (Code: bad_token)",
@@ -935,7 +1001,7 @@ mod tests {
         }
         // unknown, or a reason that is a sentence and not a code: after a lead-in, in no German sentence
         for en in [
-            "curl: (7) Failed to connect to x",
+            "something nobody has seen (os error 999)",
             "refused: it did not like you",
             "HTTP 12x",
             "x",
@@ -945,6 +1011,106 @@ mod tests {
                 format!("Meldung des Dienstes: {en}")
             );
         }
+    }
+
+    /// Everything `tunnel.rs` can write as the state or the reason of the line has a German word, or is shown after the lead-in: the guard
+    /// for the three that were missing (the state `checking`, the reason of the second look, and the network errors of the system).
+    #[test]
+    fn the_state_checking_and_the_network_errors_of_the_line_are_said_in_german() {
+        assert_eq!(tunnel_word("checking", Lang::De), Some("prüft noch einmal"));
+        assert_eq!(
+            tunnel_word("checking", Lang::En),
+            None,
+            "English shows the state as the daemon wrote it"
+        );
+        for state in [
+            "connected",
+            "revoked",
+            "connecting",
+            "reconnecting",
+            "local",
+            "checking",
+        ] {
+            assert!(tunnel_word(state, Lang::De).is_some(), "{state}");
+        }
+        assert_eq!(
+            tunnel_reason(
+                "Wave says it cut this server off; asking again on a new connection",
+                Lang::De
+            ),
+            "Wave meldet, es habe diesen Server abgekoppelt; der Dienst fragt auf einer neuen Verbindung noch einmal nach"
+        );
+        // what the system says, by kind (Linux io errors, curl that cannot start, a failed name lookup)
+        for (en, de) in [
+            (
+                "Connection refused (os error 111)",
+                "keine Verbindung zu Wave: Verbindung abgelehnt",
+            ),
+            (
+                "Connection reset by peer (os error 104)",
+                "keine Verbindung zu Wave: Verbindung zurückgesetzt",
+            ),
+            (
+                "Broken pipe (os error 32)",
+                "keine Verbindung zu Wave: Verbindung abgebrochen",
+            ),
+            (
+                "Connection timed out (os error 110)",
+                "keine Verbindung zu Wave: keine Antwort in der Zeit",
+            ),
+            (
+                "Network is unreachable (os error 101)",
+                "keine Verbindung zu Wave: Netz nicht erreichbar",
+            ),
+            (
+                "No route to host (os error 113)",
+                "keine Verbindung zu Wave: Rechner nicht erreichbar",
+            ),
+            (
+                "failed to lookup address information: Name or service not known",
+                "keine Verbindung zu Wave: Name nicht gefunden (Namenssuche fehlgeschlagen)",
+            ),
+            (
+                "Temporary failure in name resolution",
+                "keine Verbindung zu Wave: Name nicht gefunden (Namenssuche fehlgeschlagen)",
+            ),
+            (
+                "Permission denied (os error 13)",
+                "keine Verbindung zu Wave: nicht erlaubt",
+            ),
+            (
+                "stream did not contain valid UTF-8",
+                "keine Verbindung zu Wave: die Antwort war kein gültiger Text",
+            ),
+            (
+                "curl: No such file or directory (os error 2)",
+                "curl ist nicht installiert (der Dienst braucht es für die Verbindung zu Wave)",
+            ),
+            (
+                "curl: Permission denied (os error 13)",
+                "curl lässt sich nicht starten",
+            ),
+        ] {
+            let said = tunnel_reason(en, Lang::De);
+            assert_eq!(said, de, "{en}");
+            assert!(!said.contains("os error"), "{said}");
+            assert_eq!(tunnel_reason(en, Lang::En), en);
+        }
+        // a text of the system that is of no known kind is not guessed at and not mixed into a German sentence
+        for en in [
+            "Operation not supported (os error 95)",
+            "something nobody has seen",
+        ] {
+            assert_eq!(
+                tunnel_reason(en, Lang::De),
+                format!("Meldung des Dienstes: {en}")
+            );
+        }
+        // the HTTP error says what it is: an error as the answer, not that Wave answered
+        assert_eq!(
+            tunnel_reason("HTTP 502", Lang::De),
+            "Die Antwort war ein Fehler (HTTP 502)"
+        );
     }
 
     #[test]
