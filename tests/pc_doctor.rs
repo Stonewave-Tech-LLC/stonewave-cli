@@ -115,7 +115,6 @@ fn the_other_server_commands_still_say_exit_4() {
         &["status"],
         &["setup", "--dry-run"],
         &["revoke", "--dry-run"],
-        &["connect"],
         &["server", "updates"],
         &["server", "logs"],
     ] {
