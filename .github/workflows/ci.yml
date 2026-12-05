@@ -252,8 +252,8 @@ jobs:
         run: |
           set -eu
           sudo stonewave setup --dry-run --trust-file "$RUNNER_TEMP/ca.pub" | tee dry.txt
-          grep -q "Optional: let the agent read the logs of our own service" dry.txt
-          grep -q "Own logs" dry.txt
+          grep -q "Freiwillig: Der Agent darf die Logs unseres eigenen Dienstes lesen" dry.txt
+          grep -q "Eigene Logs" dry.txt
           grep -q "stonewave-logs.conf" dry.txt
           sudo stonewave setup --yes --dry-run --trust-file "$RUNNER_TEMP/ca.pub" | tee dry-yes.txt
           grep -q "Eigene Log-Dateien: aus (mit --own-logs einschalten)" dry-yes.txt
@@ -280,10 +280,10 @@ jobs:
           set -eu
           export TERM=xterm-256color
           # the base is in place, so only the own-logs question is asked; Enter (the default) is no
-          sudo -E expect -c 'set timeout 120; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Let the agent read these logs?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
+          sudo -E expect -c 'set timeout 120; spawn /usr/local/bin/stonewave setup --trust-file '"$RUNNER_TEMP"'/ca.pub; expect "Soll der Agent diese Logs lesen?"; sleep 1; send "\r"; expect eof; catch wait r; exit [lindex $r 3]' | tee enter.txt || echo "setup exit status: $?"
           sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' enter.txt > enter-clean.txt
-          grep -a "Own logs" enter-clean.txt || true
-          if ! grep -a -q "Let the agent read these logs?  no" enter-clean.txt; then echo "the question was not answered with no"; cat enter-clean.txt; exit 1; fi
+          grep -a "Eigene Logs" enter-clean.txt || true
+          if ! grep -a -q "Soll der Agent diese Logs lesen?  nein" enter-clean.txt; then echo "the question was not answered with no"; cat enter-clean.txt; exit 1; fi
           sudo ls -la /var/log/stonewave
           test ! -e /var/log/stonewave/stonewaved.log
           test ! -e /var/log/stonewave/stonewave-sshd.log

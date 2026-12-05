@@ -91,8 +91,13 @@ fn the_text_of_every_server_command_follows_lang_on_linux() {
         return;
     }
     // (command, German marker, English marker): the first line of each screen says it
-    let cases: [(&[&str], &str, &str); 3] = [
+    let cases: [(&[&str], &str, &str); 4] = [
         (&["doctor"], "Prüfe ", "Checking "),
+        (
+            &["doctor", "--health"],
+            "Laufzeit und Kernel",
+            "Uptime and kernel",
+        ),
         (
             &["server", "updates"],
             "Es wird nichts eingespielt",
@@ -165,6 +170,7 @@ fn shape(o: &Output) -> String {
 fn the_json_is_the_same_in_both_languages() {
     for args in [
         &["doctor", "--json"][..],
+        &["doctor", "--health", "--json"][..],
         &["status", "--json"][..],
         &["server", "updates", "--json"][..],
         &["server", "logs", "--json", "--since", "1m"][..],
@@ -180,6 +186,7 @@ fn the_json_is_the_same_in_both_languages() {
         let en = run(&en_args);
         let en2 = run(&en_front);
         if args[0] != "doctor" {
+            // (the exit code of `doctor` depends on the network, see `shape`)
             for other in [&de, &en, &en2] {
                 assert_eq!(plain.status.code(), other.status.code(), "{args:?}");
             }

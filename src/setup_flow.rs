@@ -1,11 +1,13 @@
 //! The screens of `stonewave setup` and `stonewave revoke`: the plan first, then (after a yes) the work.
 //!
 //! The logic is in [`crate::setup`]; this file only shows it. Without a terminal to ask, every question is
-//! answered no, so a script has to say `--yes` on purpose.
+//! answered no, so a script has to say `--yes` on purpose. German is the default, `--lang en` gives English. The log files and the
+//! audit log that setup and revoke write are English in both.
 
 use crate::banner;
 use crate::doctor;
-use crate::flow::{Host, Outcome as FlowOutcome, ask, ask_default_no};
+use crate::flow::{Host, Outcome as FlowOutcome, ask_default_no, ask_in};
+use crate::lang::Lang;
 use crate::realsys::RealSys;
 use crate::setup::{self, Config, Outcome, StepReport, Sys, TrustKey};
 use crate::style::{ColorMode, pal};
@@ -21,14 +23,24 @@ pub struct SetupArgs {
 }
 
 /// What the optional own-logs step means, in plain words (shown with its plan).
-const OWN_LOGS_TEXT: [&str; 3] = [
-    "The daemon and the agent sshd then write to these files instead of the journal; `stonewave server logs` shows the files (with sudo).",
-    "Only root and the agent user's group can read those files; the journal and other services stay closed to the agent.",
-    "`sudo stonewave revoke` takes the read right back; the files stay.",
-];
+fn own_logs_text(lang: Lang) -> [&'static str; 3] {
+    match lang {
+        Lang::De => [
+            "Der Stonewave-Dienst und der SSH-Zugang der Agenten schreiben dann in diese Dateien statt ins Journal; `stonewave server logs` zeigt die Dateien (mit sudo).",
+            "Nur root und die Gruppe des Agenten-Benutzers können diese Dateien lesen; das Journal und andere Dienste bleiben für den Agenten verschlossen.",
+            "`sudo stonewave revoke` nimmt das Leserecht wieder weg; die Dateien bleiben.",
+        ],
+        Lang::En => [
+            "The daemon and the agent sshd then write to these files instead of the journal; `stonewave server logs` shows the files (with sudo).",
+            "Only root and the agent user's group can read those files; the journal and other services stay closed to the agent.",
+            "`sudo stonewave revoke` takes the read right back; the files stay.",
+        ],
+    }
+}
 
-pub(crate) fn row(m: ColorMode, r: &StepReport, dry: bool) -> Vec<String> {
-    let name = format!("{:<15}", r.name);
+pub(crate) fn row(m: ColorMode, r: &StepReport, dry: bool, lang: Lang) -> Vec<String> {
+    let width = lang.pick(26, 15);
+    let name = format!("{:<width$}", setup::step_name(lang, r.name));
     match &r.outcome {
         Outcome::Kept(text) => vec![format!(
             "{DETAIL}{} {}{}",
@@ -44,9 +56,12 @@ pub(crate) fn row(m: ColorMode, r: &StepReport, dry: bool) -> Vec<String> {
         )],
         Outcome::Changed(changes) => {
             let (icon, word) = if dry {
-                (m.fg_bold(pal::AMBER, "◆"), "would change")
+                (
+                    m.fg_bold(pal::AMBER, "◆"),
+                    lang.pick("würde ändern", "would change"),
+                )
             } else {
-                (m.fg_bold(pal::GREEN, "✓"), "changed")
+                (m.fg_bold(pal::GREEN, "✓"), lang.pick("geändert", "changed"))
             };
             let mut lines = vec![format!("{DETAIL}{icon} {name}{}", m.fg(pal::GREY, word))];
             for c in changes {
@@ -60,18 +75,28 @@ pub(crate) fn row(m: ColorMode, r: &StepReport, dry: bool) -> Vec<String> {
     }
 }
 
-fn show(term: &mut Term, reports: &[StepReport], dry: bool) {
+fn show(term: &mut Term, reports: &[StepReport], dry: bool, lang: Lang) {
     let m = term.mode();
     for r in reports {
-        for line in row(m, r, dry) {
+        for line in row(m, r, dry, lang) {
             term.line(&line);
         }
+    }
+}
+
+/// Why a file could not be read, in a few German words (the system's own words are English).
+fn read_error_de(e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "die Datei gibt es nicht",
+        std::io::ErrorKind::PermissionDenied => "keine Berechtigung",
+        _ => "sie ließ sich nicht lesen",
     }
 }
 
 pub(crate) fn load_trust(
     term: &mut Term,
     files: &[String],
+    lang: Lang,
 ) -> std::result::Result<Vec<TrustKey>, ()> {
     let m = term.mode();
     let mut keys = Vec::new();
@@ -81,12 +106,18 @@ pub(crate) fn load_trust(
             Err(e) => {
                 term.line(&format!(
                     "{INDENT}{}",
-                    m.fg(pal::RED, &format!("cannot read {f}: {e}"))
+                    m.fg(
+                        pal::RED,
+                        &lang.pick(
+                            format!("{f} lässt sich nicht lesen: {}", read_error_de(&e)),
+                            format!("cannot read {f}: {e}"),
+                        )
+                    )
                 ));
                 return Err(());
             }
         };
-        match setup::parse_trust_file(&text) {
+        match setup::parse_trust_file(&text, lang) {
             Ok(k) => keys.extend(k),
             Err(e) => {
                 term.line(&format!("{INDENT}{}", m.fg(pal::RED, &format!("{f}: {e}"))));
@@ -97,46 +128,55 @@ pub(crate) fn load_trust(
     Ok(keys)
 }
 
-fn needs_root(term: &mut Term, what: &str) {
+fn needs_root(term: &mut Term, what: &str, lang: Lang) {
     let m = term.mode();
     term.line(&format!(
         "{INDENT}{}",
         m.fg(
             pal::RED,
-            &format!(
-                "{what} changes this server and needs root. Run it with sudo, or add --dry-run to only look."
+            &lang.pick(
+                format!(
+                    "{what} ändert diesen Server und braucht root. Starte es mit sudo oder füge --dry-run hinzu, um nur zu schauen."
+                ),
+                format!(
+                    "{what} changes this server and needs root. Run it with sudo, or add --dry-run to only look."
+                )
             )
         )
     ));
 }
 
-fn no_terminal(term: &mut Term) {
+fn no_terminal(term: &mut Term, lang: Lang) {
     if term.caps.input == Input::None {
         let m = term.mode();
         term.line(&format!(
             "{DETAIL}{}",
             m.fg(
                 pal::GREY,
-                "No terminal to ask, so the answer is no. Add --yes to go ahead without asking."
+                lang.pick(
+                    "Hier gibt es kein Terminal zum Fragen, darum ist die Antwort Nein. Mit --yes geht es ohne Fragen weiter.",
+                    "No terminal to ask, so the answer is no. Add --yes to go ahead without asking."
+                )
             )
         ));
     }
 }
 
-pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutcome> {
+pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs, lang: Lang) -> Result<FlowOutcome> {
     let m = term.mode();
     term.blank();
     term.line(&banner::compact(m, &host.name));
     term.blank();
-    let Ok(trust) = load_trust(term, &args.trust_files) else {
+    let Ok(trust) = load_trust(term, &args.trust_files, lang) else {
         return Ok(FlowOutcome::Failed);
     };
     let sys = RealSys;
     if !args.dry_run && sys.euid() != 0 {
-        needs_root(term, "setup");
+        needs_root(term, "setup", lang);
         return Ok(FlowOutcome::Declined);
     }
     let cfg = Config {
+        lang,
         version: crate::VERSION,
         trust,
         restart_daemon: false,
@@ -154,12 +194,12 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
     term.line(&format!(
         "{INDENT}{}",
         m.bold(if args.dry_run {
-            "Plan (dry run)"
+            lang.pick("Plan (Probelauf mit --dry-run)", "Plan (dry run)")
         } else {
             "Plan"
         })
     ));
-    show(term, &plan, true);
+    show(term, &plan, true, lang);
     term.blank();
     if plan
         .iter()
@@ -169,7 +209,10 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
             "{INDENT}{}",
             m.fg(
                 pal::RED,
-                "Something needs a look first. Nothing was changed."
+                lang.pick(
+                    "Zuerst muss etwas angesehen werden. Es wurde nichts geändert.",
+                    "Something needs a look first. Nothing was changed."
+                )
             )
         ));
         term.flush()?;
@@ -180,7 +223,7 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
     let own_logs_plan = if own_logs_on {
         None
     } else {
-        match setup::own_logs(&sys, true, true) {
+        match setup::own_logs(&sys, true, true, lang) {
             Ok(r) => Some(r),
             Err(e) => {
                 term.line(&format!("{INDENT}{}", m.fg(pal::RED, &e)));
@@ -191,10 +234,13 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
     if let Some(r) = &own_logs_plan {
         term.line(&format!(
             "{INDENT}{}",
-            m.bold("Optional: let the agent read the logs of our own service")
+            m.bold(lang.pick(
+                "Freiwillig: Der Agent darf die Logs unseres eigenen Dienstes lesen",
+                "Optional: let the agent read the logs of our own service"
+            ))
         ));
-        show(term, std::slice::from_ref(r), true);
-        for text in OWN_LOGS_TEXT {
+        show(term, std::slice::from_ref(r), true, lang);
+        for text in own_logs_text(lang) {
             term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, text)));
         }
         if args.yes && !args.own_logs {
@@ -202,7 +248,10 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
                 "{DETAIL}{}",
                 m.fg(
                     pal::GREY,
-                    "Eigene Log-Dateien: aus (mit --own-logs einschalten)"
+                    lang.pick(
+                        "Eigene Log-Dateien: aus (mit --own-logs einschalten)",
+                        "Own log files: off (switch on with --own-logs)"
+                    )
                 )
             ));
         }
@@ -213,7 +262,10 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
             "{INDENT}{}",
             m.fg(
                 pal::GREY,
-                "Dry run: nothing was changed. Run without --dry-run to set it up."
+                lang.pick(
+                    "Probelauf: Es wurde nichts geändert. Starte ohne --dry-run, um es einzurichten.",
+                    "Dry run: nothing was changed. Run without --dry-run to set it up."
+                )
             )
         ));
         term.flush()?;
@@ -224,15 +276,21 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
             "{DETAIL}{}",
             m.fg(
                 pal::GREY,
-                "Setup only changes what is listed above and keeps what is already in place."
+                lang.pick(
+                    "Setup ändert nur, was oben steht, und lässt, was schon richtig ist, wie es ist.",
+                    "Setup only changes what is listed above and keeps what is already in place."
+                )
             )
         ));
-        if !ask(term, "Set this up?")? {
+        if !ask_in(term, lang.pick("Das einrichten?", "Set this up?"), lang)? {
             term.line(&format!(
                 "{INDENT}{}",
-                m.fg(pal::GREY, "Nothing was changed.")
+                m.fg(
+                    pal::GREY,
+                    lang.pick("Es wurde nichts geändert.", "Nothing was changed.")
+                )
             ));
-            no_terminal(term);
+            no_terminal(term, lang);
             term.flush()?;
             return Ok(FlowOutcome::Declined);
         }
@@ -244,25 +302,40 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
         args.own_logs,
         args.yes,
         own_logs_plan.is_some(),
-        || ask_default_no(term, "Let the agent read these logs?"),
+        || {
+            ask_default_no(
+                term,
+                lang.pick(
+                    "Soll der Agent diese Logs lesen?",
+                    "Let the agent read these logs?",
+                ),
+                lang,
+            )
+        },
     )?;
 
     match setup::run_steps(&sys, false, &cfg, &checks, |_| {}) {
         Ok(mut done) => {
-            match setup::own_logs(&sys, false, want_own_logs) {
+            match setup::own_logs(&sys, false, want_own_logs, lang) {
                 Ok(r) => done.push(r),
                 Err(e) => {
-                    show(term, &done, false);
+                    show(term, &done, false, lang);
                     term.line(&format!(
                         "{INDENT}{}",
-                        m.fg(pal::RED, &format!("Own logs: {e}. Run setup again."))
+                        m.fg(
+                            pal::RED,
+                            &lang.pick(
+                                format!("Eigene Logs: {e}. Starte setup noch einmal."),
+                                format!("Own logs: {e}. Run setup again.")
+                            )
+                        )
                     ));
                     term.flush()?;
                     return Ok(FlowOutcome::Failed);
                 }
             }
             term.line(&format!("{INDENT}{}", m.bold("Setup")));
-            show(term, &done, false);
+            show(term, &done, false, lang);
             term.blank();
             if done
                 .iter()
@@ -272,7 +345,10 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
                     "{INDENT}{}",
                     m.fg(
                         pal::RED,
-                        "Set up, but something above needs a look (a red cross). Fix it and run setup again."
+                        lang.pick(
+                            "Eingerichtet, aber oben braucht etwas einen Blick (ein rotes Kreuz). Behebe es und starte setup noch einmal.",
+                            "Set up, but something above needs a look (a red cross). Fix it and run setup again."
+                        )
                     )
                 ));
                 term.flush()?;
@@ -282,20 +358,26 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs) -> Result<FlowOutco
                 "{INDENT}{}",
                 m.fg_bold(
                     pal::GREEN,
-                    "Done. Run it again any time: it changes nothing that is already right."
+                    lang.pick(
+                        "Fertig. Du kannst es jederzeit noch einmal starten: Was schon stimmt, wird nicht angefasst.",
+                        "Done. Run it again any time: it changes nothing that is already right."
+                    )
                 )
             ));
             term.flush()?;
             Ok(FlowOutcome::Done)
         }
         Err((done, e)) => {
-            show(term, &done, false);
+            show(term, &done, false, lang);
             term.blank();
             term.line(&format!(
                 "{INDENT}{}",
                 m.fg(
                     pal::RED,
-                    &format!("Stopped: {e}. What ran is in place; running setup again is safe.")
+                    &lang.pick(
+                        format!("Angehalten: {e}. Was gelaufen ist, bleibt bestehen; setup noch einmal zu starten ist sicher."),
+                        format!("Stopped: {e}. What ran is in place; running setup again is safe.")
+                    )
                 )
             ));
             term.flush()?;
@@ -310,6 +392,7 @@ pub fn revoke(
     dry_run: bool,
     yes: bool,
     device: Option<&str>,
+    lang: Lang,
 ) -> Result<FlowOutcome> {
     let m = term.mode();
     term.blank();
@@ -317,31 +400,39 @@ pub fn revoke(
     term.blank();
     let sys = RealSys;
     if !dry_run && sys.euid() != 0 {
-        needs_root(term, "revoke");
+        needs_root(term, "revoke", lang);
         return Ok(FlowOutcome::Declined);
     }
-    let plan = match setup::revoke(&sys, true, device) {
+    let plan = match setup::revoke(&sys, true, device, lang) {
         Ok(p) => p,
         Err(e) => {
             term.line(&format!("{INDENT}{}", m.fg(pal::RED, &e)));
             return Ok(FlowOutcome::Failed);
         }
     };
-    let title = match device {
-        Some(d) => format!("Revoke the admin device \"{d}\"?"),
-        None => format!("Revoke all agent access on {}?", host.name),
+    let title = match (device, lang) {
+        (Some(d), Lang::De) => format!("Das Admin-Gerät „{d}“ widerrufen?"),
+        (None, Lang::De) => format!("Allen Zugang für Agenten auf {} widerrufen?", host.name),
+        (Some(d), Lang::En) => format!("Revoke the admin device \"{d}\"?"),
+        (None, Lang::En) => format!("Revoke all agent access on {}?", host.name),
     };
     term.line(&format!(
         "{INDENT}{} {}",
         m.fg_bold(pal::AMBER, "◆"),
         m.bold(&title)
     ));
-    show(term, &plan, true);
+    show(term, &plan, true, lang);
     term.blank();
     if dry_run {
         term.line(&format!(
             "{INDENT}{}",
-            m.fg(pal::GREY, "Dry run: nothing was changed.")
+            m.fg(
+                pal::GREY,
+                lang.pick(
+                    "Probelauf: Es wurde nichts geändert.",
+                    "Dry run: nothing was changed."
+                )
+            )
         ));
         term.flush()?;
         return Ok(FlowOutcome::Done);
@@ -350,23 +441,32 @@ pub fn revoke(
     if !setup::has_changes(&plan) && !looks(&plan) {
         term.line(&format!(
             "{INDENT}{}",
-            m.fg(pal::GREY, "Nothing to revoke: it is already closed.")
+            m.fg(
+                pal::GREY,
+                lang.pick(
+                    "Es gibt nichts zu widerrufen: Alles ist schon geschlossen.",
+                    "Nothing to revoke: it is already closed."
+                )
+            )
         ));
         term.flush()?;
         return Ok(FlowOutcome::Done);
     }
-    if !yes && !ask(term, "Revoke?")? {
+    if !yes && !ask_in(term, lang.pick("Widerrufen?", "Revoke?"), lang)? {
         term.line(&format!(
             "{INDENT}{}",
-            m.fg(pal::GREY, "Nothing was changed.")
+            m.fg(
+                pal::GREY,
+                lang.pick("Es wurde nichts geändert.", "Nothing was changed.")
+            )
         ));
-        no_terminal(term);
+        no_terminal(term, lang);
         term.flush()?;
         return Ok(FlowOutcome::Declined);
     }
-    match setup::revoke(&sys, false, device) {
+    match setup::revoke(&sys, false, device, lang) {
         Ok(done) => {
-            show(term, &done, false);
+            show(term, &done, false, lang);
             term.blank();
             if looks(&done) {
                 // Not "revoked": a step above could not finish (a red cross). Say so and fail, so a script sees it.
@@ -374,7 +474,10 @@ pub fn revoke(
                     "{INDENT}{}",
                     m.fg_bold(
                         pal::RED,
-                        "Not fully revoked: a step above needs a look. Fix it and run `sudo stonewave revoke` again."
+                        lang.pick(
+                            "Nicht ganz widerrufen: Ein Schritt oben braucht einen Blick. Behebe es und starte `sudo stonewave revoke` noch einmal.",
+                            "Not fully revoked: a step above needs a look. Fix it and run `sudo stonewave revoke` again."
+                        )
                     )
                 ));
                 term.flush()?;
@@ -382,13 +485,19 @@ pub fn revoke(
             }
             term.line(&format!(
                 "{INDENT}{}",
-                m.fg_bold(pal::GREEN, "Agent access revoked. The audit log stays.")
+                m.fg_bold(
+                    pal::GREEN,
+                    lang.pick(
+                        "Der Zugang für Agenten ist widerrufen. Das Protokoll bleibt.",
+                        "Agent access revoked. The audit log stays."
+                    )
+                )
             ));
             if device.is_none() {
                 term.line(&format!(
                     "{INDENT}{}  {}",
                     m.fg(pal::CYAN, "sudo stonewave setup"),
-                    m.fg(pal::GREY, "opens it again")
+                    m.fg(pal::GREY, lang.pick("öffnet ihn wieder", "opens it again"))
                 ));
             }
             term.flush()?;
@@ -397,7 +506,13 @@ pub fn revoke(
         Err(e) => {
             term.line(&format!(
                 "{INDENT}{}",
-                m.fg(pal::RED, &format!("Revoke stopped: {e}. Run it again."))
+                m.fg(
+                    pal::RED,
+                    &lang.pick(
+                        format!("Widerruf angehalten: {e}. Starte ihn noch einmal."),
+                        format!("Revoke stopped: {e}. Run it again.")
+                    )
+                )
             ));
             term.flush()?;
             Ok(FlowOutcome::Failed)

@@ -621,7 +621,7 @@ Try `stonewave --help`."
             if args.json {
                 println!("{}", health_checks::to_json(&host.name, root, now, &areas));
             } else {
-                print!("{}", health_checks::to_text(&host.name, root, &areas));
+                print!("{}", health_checks::to_text(&host.name, root, &areas, lang));
             }
             return ExitCode::from(health_checks::exit_code(&areas));
         }
@@ -726,6 +726,7 @@ Try `stonewave --help`."
             args.dry_run,
             args.yes,
             args.device.as_deref(),
+            lang,
         ),
         Command::Setup => setup_flow::setup(
             &mut term,
@@ -736,6 +737,7 @@ Try `stonewave --help`."
                 own_logs: args.own_logs,
                 trust_files: args.trust_files,
             },
+            lang,
         ),
         Command::Banner => flow::banner_only(&mut term),
         Command::Doctor => flow::doctor(&mut term, &host, lang),
