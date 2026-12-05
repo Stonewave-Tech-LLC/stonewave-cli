@@ -17,6 +17,7 @@ use super::ui::Kind;
 use super::{Ctx, Timing};
 use crate::connect::{Account, ConnectError, Http, Reply};
 use crate::flow::Outcome;
+use crate::lang::Lang;
 
 pub const KEY: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_s3cretS3cretS3cret";
 pub const KEY2: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_n3wN3wN3wN3wN3w";
@@ -86,6 +87,10 @@ impl Rig {
     }
 
     fn run<R>(&self, exec: &Fake, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
+        self.run_in(Lang::En, exec, f)
+    }
+
+    fn run_in<R>(&self, lang: Lang, exec: &Fake, f: impl FnOnce(&Ctx<'_>) -> R) -> R {
         let (a, w) = (self.account.clone(), self.wave.clone());
         let make = move |acct: &Account| -> Box<dyn Http> {
             if acct.base() == "https://account.test" {
@@ -101,6 +106,7 @@ impl Rig {
             host: "mac-1",
             os: "macOS",
             timing: Timing::default(),
+            lang,
         };
         f(&ctx)
     }
@@ -870,6 +876,150 @@ fn status_without_network_still_reports_the_local_part_and_warns_before_expiry()
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["remote"]["reachable"], false);
     assert_eq!(v["key_days_left"], 10);
+}
+
+#[test]
+fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_not_change() {
+    // four reads of Wave that fail: the screen in each language, then the JSON in each language
+    let rig = Rig::new(
+        Os::Linux,
+        vec![],
+        (0..4)
+            .map(|_| Err(ConnectError::Network("timeout".into())))
+            .collect(),
+    );
+    let mut st = connected(&rig, false);
+    st.key_expires_at = super::timefmt::format_iso(super::timefmt::now_secs() + 10 * 86_400 + 60);
+    st.save(&rig.dirs.state_file("agent-demo")).unwrap();
+    // only the owner may read the key, whatever the umask of the machine is
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            rig.dirs.key_file("agent-demo"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let exec = Fake::new(&[]);
+    let mut de = TestUi::new(&[]);
+    rig.run_in(Lang::De, &exec, |ctx| {
+        manage::status(ctx, &mut de, None, None)
+    })
+    .unwrap();
+    let mut en = TestUi::new(&[]);
+    rig.run_in(Lang::En, &exec, |ctx| {
+        manage::status(ctx, &mut en, None, None)
+    })
+    .unwrap();
+    for w in [
+        "Wave-Agent",
+        "Schlüsseldatei",
+        "Schlüssel bis",
+        "Weck-Dienst",
+        "nicht erreichbar",
+        "nur du kannst sie lesen",
+        "läuft in 10 Tagen ab",
+        "nicht eingerichtet",
+    ] {
+        let t = de.text();
+        assert!(t.contains(w), "{w} in {t}");
+    }
+    for w in [
+        "Wave agent",
+        "Key file",
+        "Key ends",
+        "not reachable",
+        "only you can read it",
+        "runs out in 10 days",
+        "not installed",
+    ] {
+        let t = en.text();
+        assert!(t.contains(w), "{w} in {t}");
+    }
+    // no English word in the German screen, no German word in the English one
+    for w in ["Key file", "not reachable", "runs out", "Wake"] {
+        assert!(!de.text().contains(w), "{w} in {}", de.text());
+    }
+    for w in ["Schlüssel", "nicht erreichbar", "Weck"] {
+        assert!(!en.text().contains(w), "{w} in {}", en.text());
+    }
+    assert_no_key(&de);
+    // the JSON: the same text in both languages
+    let json_de = rig.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
+    let json_en = rig.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    assert_eq!(json_de, json_en);
+    let v: Value = serde_json::from_str(&json_de).unwrap();
+    assert!(
+        v["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("runs out in 10 days"),
+        "{json_de}"
+    );
+    assert!(
+        v["remote"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no connection")
+    );
+    // not connected: the screen says it in the language, the JSON reason stays English
+    let none = Rig::new(Os::Linux, vec![], vec![]);
+    let mut de = TestUi::new(&[]);
+    none.run_in(Lang::De, &exec, |ctx| {
+        manage::status(ctx, &mut de, None, None)
+    })
+    .unwrap();
+    assert!(de.has(Kind::Note, "Nicht verbunden"), "{}", de.text());
+    let a = none.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
+    let b = none.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    assert_eq!(a, b);
+}
+
+#[test]
+fn rotate_and_disconnect_speak_german_by_default() {
+    let rotated = json!({"key": KEY2, "expires_at": "2099-02-20T10:00:00Z"}).to_string();
+    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, &rotated)]);
+    connected(&rig, false);
+    let exec = Fake::new(&[]);
+    let mut ui = TestUi::new(&[]);
+    rig.run_in(Lang::De, &exec, |ctx| {
+        manage::rotate(ctx, &mut ui, None, None)
+    })
+    .unwrap();
+    assert!(ui.has(Kind::Ok, "Schlüssel ersetzt"), "{}", ui.text());
+    assert!(ui.has(Kind::Ok, "gleiches Ablaufdatum"), "{}", ui.text());
+    assert!(!ui.text().contains("Key rotated"), "{}", ui.text());
+    // no connection: the refusal and the way out are German
+    let rig = Rig::new(
+        Os::Linux,
+        vec![],
+        vec![Err(ConnectError::Network("timeout".into()))],
+    );
+    connected(&rig, false);
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run_in(Lang::De, &exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: None,
+                    wave: None,
+                    yes: true,
+                    keep_remote: false,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Failed));
+    assert!(
+        ui.has(Kind::Fail, "Wave hat den Schlüssel nicht widerrufen"),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.text().contains("--keep-remote"), "{}", ui.text());
+    assert!(!ui.text().contains("did not revoke"), "{}", ui.text());
 }
 
 #[test]

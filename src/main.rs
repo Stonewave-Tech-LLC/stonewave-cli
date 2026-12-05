@@ -225,7 +225,13 @@ fn help_text(lang: Lang) -> (&'static str, &'static str) {
     lang.pick((HELP_STATUS_DE, HELP_DE), (HELP_STATUS_EN, HELP_EN))
 }
 
-fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
+/// The last line of every error about the command line: where the help is.
+fn try_help(lang: Lang) -> &'static str {
+    lang.pick("Hilfe: `stonewave --help`.", "Try `stonewave --help`.")
+}
+
+/// The command line, or what is wrong with it in words of `lang` (German unless `--lang en`; exit code 2 either way).
+fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, String> {
     let mut args = Args {
         command: Command::Connect,
         term: term::Options::default(),
@@ -257,10 +263,12 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
             _ => (arg.clone(), None),
         };
         let mut value = |name: &str| -> Result<String, String> {
-            inline
-                .clone()
-                .or_else(|| it.next())
-                .ok_or_else(|| format!("{name} needs a value"))
+            inline.clone().or_else(|| it.next()).ok_or_else(|| {
+                lang.pick(
+                    format!("{name} braucht einen Wert"),
+                    format!("{name} needs a value"),
+                )
+            })
         };
         match flag.as_str() {
             "-h" | "--help" | "help" => args.command = Command::Help,
@@ -284,22 +292,32 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--record" => args.term.record = Some(value("--record")?.into()),
             "--width" => {
                 let v = value("--width")?;
-                let w: u16 = v
-                    .parse()
-                    .map_err(|_| format!("--width: not a number: {v}"))?;
+                let w: u16 = v.parse().map_err(|_| {
+                    lang.pick(
+                        format!("--width: keine Zahl: {v}"),
+                        format!("--width: not a number: {v}"),
+                    )
+                })?;
                 args.term.width = Some(w.clamp(40, 400));
             }
             "--seed" => {
                 let v = value("--seed")?;
-                args.seed = Some(
-                    v.parse()
-                        .map_err(|_| format!("--seed: not a number: {v}"))?,
-                );
+                args.seed = Some(v.parse().map_err(|_| {
+                    lang.pick(
+                        format!("--seed: keine Zahl: {v}"),
+                        format!("--seed: not a number: {v}"),
+                    )
+                })?);
             }
             "--host" => args.host = Some(value("--host")?),
             "--os" => args.os = Some(value("--os")?),
             "--user" => args.user = Some(value("--user")?),
-            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if s.starts_with('-') => {
+                return Err(lang.pick(
+                    format!("unbekannte Option {s}"),
+                    format!("unknown option {s}"),
+                ));
+            }
             word if !command_set => {
                 args.command = match word {
                     "connect" => Command::Connect,
@@ -313,14 +331,24 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     // only reached through `stonewave server updates|logs` (see `expand_server`)
                     "server-updates" => Command::ServerUpdates,
                     "server-logs" => Command::ServerLogs,
-                    other => return Err(format!("unknown command {other}")),
+                    other => {
+                        return Err(lang.pick(
+                            format!("unbekannter Befehl {other}"),
+                            format!("unknown command {other}"),
+                        ));
+                    }
                 };
                 command_set = true;
             }
             unit if args.command == Command::ServerLogs && args.unit.is_none() => {
                 args.unit = Some(unit.to_owned());
             }
-            extra => return Err(format!("unexpected argument {extra}")),
+            extra => {
+                return Err(lang.pick(
+                    format!("unerwartetes Argument {extra}"),
+                    format!("unexpected argument {extra}"),
+                ));
+            }
         }
     }
     if args.json
@@ -334,57 +362,107 @@ fn parse(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 | Command::Version
         )
     {
-        return Err("--json only works with doctor, status, server updates and server logs".into());
+        return Err(lang
+            .pick(
+                "--json geht nur mit doctor, status, server updates und server logs",
+                "--json only works with doctor, status, server updates and server logs",
+            )
+            .into());
     }
     if (args.unit.is_some() || args.since.is_some() || args.errors)
         && args.command != Command::ServerLogs
     {
-        return Err("a service name, --since and --errors only work with server logs".into());
+        return Err(lang
+            .pick(
+                "Ein Dienstname, --since und --errors gehen nur mit server logs",
+                "a service name, --since and --errors only work with server logs",
+            )
+            .into());
     }
     if args.health && args.command != Command::Doctor {
-        return Err("--health only works with doctor".into());
+        return Err(lang
+            .pick(
+                "--health geht nur mit doctor",
+                "--health only works with doctor",
+            )
+            .into());
     }
     if args.json && args.demo {
-        return Err("--json shows the real state; it does not combine with --demo".into());
+        return Err(lang
+            .pick(
+                "--json zeigt den echten Zustand und passt nicht zu --demo",
+                "--json shows the real state; it does not combine with --demo",
+            )
+            .into());
     }
     if args.demo && !matches!(args.command, Command::Connect | Command::Status) {
-        return Err("--demo only works with connect and status".into());
+        return Err(lang
+            .pick(
+                "--demo geht nur mit connect und status",
+                "--demo only works with connect and status",
+            )
+            .into());
     }
     if (args.account.is_some() || args.relay.is_some() || args.sign_in_only)
         && args.command != Command::Connect
     {
-        return Err("--account, --relay and --sign-in-only only work with connect".into());
+        return Err(lang
+            .pick(
+                "--account, --relay und --sign-in-only gehen nur mit connect",
+                "--account, --relay and --sign-in-only only work with connect",
+            )
+            .into());
     }
     if args.demo
         && (args.account.is_some() || args.relay.is_some() || args.sign_in_only || args.yes)
     {
-        return Err("--demo talks to nobody, so --account, --relay, --sign-in-only and --yes make no sense with it".into());
+        return Err(lang.pick("--demo spricht mit niemandem, deshalb passen --account, --relay, --sign-in-only und --yes nicht dazu", "--demo talks to nobody, so --account, --relay, --sign-in-only and --yes make no sense with it").into());
     }
     if args.dry_run && args.command == Command::Connect {
-        return Err("connect has no --dry-run: `stonewave setup --dry-run` shows the setup, `connect --sign-in-only` only signs in".into());
+        return Err(lang.pick("connect hat kein --dry-run: `stonewave setup --dry-run` zeigt die Einrichtung, `connect --sign-in-only` meldet nur an", "connect has no --dry-run: `stonewave setup --dry-run` shows the setup, `connect --sign-in-only` only signs in").into());
     }
     let changes_server = matches!(
         args.command,
         Command::Setup | Command::Revoke | Command::Connect
     );
     if (args.dry_run || args.yes) && !changes_server {
-        return Err("--dry-run and --yes only work with connect, setup and revoke".into());
+        return Err(lang
+            .pick(
+                "--dry-run und --yes gehen nur mit connect, setup und revoke",
+                "--dry-run and --yes only work with connect, setup and revoke",
+            )
+            .into());
     }
     if !args.trust_files.is_empty() && !matches!(args.command, Command::Setup | Command::Connect) {
-        return Err("--trust-file only works with connect and setup".into());
+        return Err(lang
+            .pick(
+                "--trust-file geht nur mit connect und setup",
+                "--trust-file only works with connect and setup",
+            )
+            .into());
     }
     if args.own_logs && args.command != Command::Setup {
-        return Err("--own-logs only works with setup".into());
+        return Err(lang
+            .pick(
+                "--own-logs geht nur mit setup",
+                "--own-logs only works with setup",
+            )
+            .into());
     }
     if args.device.is_some() && args.command != Command::Revoke {
-        return Err("--device only works with revoke".into());
+        return Err(lang
+            .pick(
+                "--device geht nur mit revoke",
+                "--device only works with revoke",
+            )
+            .into());
     }
     Ok(args)
 }
 
 /// `stonewave server check|health|updates|logs|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
 /// the words are rewritten before parsing, so options, checks and exit codes are exactly those of the old commands.
-fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
+fn expand_server(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
     if raw.first().map(String::as_str) != Some("server") {
         return Ok(raw);
     }
@@ -401,9 +479,12 @@ fn expand_server(raw: Vec<String>) -> Result<Vec<String>, String> {
         Some(c @ ("status" | "setup" | "revoke")) => vec![c.to_owned()],
         Some("-h" | "--help" | "help") => return Ok(vec!["--help".into()]),
         _ => {
-            return Err(
-                "server needs one of: check, health, updates, logs, status, setup, revoke".into(),
-            );
+            return Err(lang
+                .pick(
+                    "server braucht eins von: check, health, updates, logs, status, setup, revoke",
+                    "server needs one of: check, health, updates, logs, status, setup, revoke",
+                )
+                .into());
         }
     };
     out.extend(rest[1..].iter().cloned());
@@ -434,10 +515,7 @@ fn server_logs(args: &Args, lang: Lang) -> ExitCode {
         match logs::Since::parse_in(args.since.as_deref().unwrap_or(logs::DEFAULT_SINCE), lang) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "stonewave: {e}
-Try `stonewave --help`."
-                );
+                eprintln!("stonewave: {e}\n{}", try_help(lang));
                 return ExitCode::from(2);
             }
         };
@@ -445,10 +523,7 @@ Try `stonewave --help`."
         None => logs::Scope::System,
         Some(Ok(u)) => logs::Scope::Unit(u),
         Some(Err(e)) => {
-            eprintln!(
-                "stonewave: {e}
-Try `stonewave --help`."
-            );
+            eprintln!("stonewave: {e}\n{}", try_help(lang));
             return ExitCode::from(2);
         }
     };
@@ -529,19 +604,17 @@ fn main() -> ExitCode {
     let (raw, asked) = match lang::take(raw) {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("stonewave: {e}\nTry `stonewave --help`.");
+            // the language is what is wrong: there is no `lang` to answer in yet, so the default one answers
+            eprintln!("stonewave: {e}\n{}", try_help(Lang::De));
             return ExitCode::from(2);
         }
     };
     let lang = asked.unwrap_or_default();
     // `stonewave agent ...` has its own words and options
-    let raw = match expand_server(raw) {
+    let raw = match expand_server(raw, lang) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!(
-                "stonewave: {e}
-Try `stonewave --help`."
-            );
+            eprintln!("stonewave: {e}\n{}", try_help(lang));
             return ExitCode::from(2);
         }
     };
@@ -550,14 +623,14 @@ Try `stonewave --help`."
     }
     // `stonewave update` has its own words and options
     if raw.first().map(String::as_str) == Some("update") {
-        return update::main(&raw[1..]);
+        return update::main(&raw[1..], lang);
     }
     // sign in, sign out, who am I, my company: `login`, `logout`, `whoami`, `company show`
     if matches!(
         raw.first().map(String::as_str),
         Some("login" | "logout" | "whoami" | "company" | "fleet")
     ) {
-        return agent::signin::main(&raw);
+        return agent::signin::main(&raw, lang);
     }
     // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
     if let Some(req) = menu_request(&raw) {
@@ -575,7 +648,8 @@ Try `stonewave --help`."
             // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
             if asked == Some(Lang::En) {
                 eprintln!(
-                    "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\nTry `stonewave --help`."
+                    "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\n{}",
+                    try_help(lang)
                 );
                 return ExitCode::from(2);
             }
@@ -585,10 +659,10 @@ Try `stonewave --help`."
             return agent::menu::main(false, lang);
         }
     }
-    let args = match parse(raw) {
+    let args = match parse(raw, lang) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("stonewave: {e}\nTry `stonewave --help`.");
+            eprintln!("stonewave: {e}\n{}", try_help(lang));
             return ExitCode::from(2);
         }
     };
@@ -656,7 +730,10 @@ Try `stonewave --help`."
     let mut term = match term::Term::open(&args.term) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("stonewave: cannot start: {e}");
+            eprintln!(
+                "stonewave: {}: {e}",
+                lang.pick("kann nicht starten", "cannot start")
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -689,7 +766,11 @@ Try `stonewave --help`."
             if !args.sign_in_only && setup::Sys::euid(&realsys::RealSys) != 0 {
                 drop(term);
                 eprintln!(
-                    "stonewave: connect sets this server up and needs root. Run `sudo stonewave connect` (or add --sign-in-only to only sign in)."
+                    "stonewave: {}",
+                    lang.pick(
+                        "connect richtet diesen Server ein und braucht root. Starte `sudo stonewave connect` (oder hänge --sign-in-only an, um dich nur anzumelden).",
+                        "connect sets this server up and needs root. Run `sudo stonewave connect` (or add --sign-in-only to only sign in)."
+                    )
                 );
                 return ExitCode::from(2);
             }
@@ -757,7 +838,13 @@ Try `stonewave --help`."
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::Declined | Outcome::Failed) => ExitCode::from(1),
         Err(term::Error::Interrupted) => {
-            eprintln!("\n  stopped · nothing was changed");
+            eprintln!(
+                "\n  {}",
+                lang.pick(
+                    "gestoppt · nichts wurde geändert",
+                    "stopped · nothing was changed"
+                )
+            );
             ExitCode::from(130)
         }
         // The reader went away (`stonewave | head`): nothing left to tell anyone.
@@ -774,7 +861,7 @@ mod tests {
     use super::*;
 
     fn p(args: &[&str]) -> Result<Args, String> {
-        parse(args.iter().map(|s| (*s).to_owned()))
+        parse(args.iter().map(|s| (*s).to_owned()), Lang::En)
     }
 
     #[test]
@@ -875,7 +962,7 @@ mod tests {
         }
         let (rest, lang) = lang::take(w(&["server", "--lang", "en", "updates"])).unwrap();
         assert_eq!(lang, Some(Lang::En));
-        assert_eq!(expand_server(rest).unwrap(), ["server-updates"]);
+        assert_eq!(expand_server(rest, Lang::En).unwrap(), ["server-updates"]);
         // the parser itself does not know it
         assert!(p(&["status", "--lang", "en"]).is_err());
     }
@@ -902,7 +989,7 @@ mod tests {
     }
     #[test]
     fn server_names_are_the_old_commands() {
-        let e = |a: &[&str]| expand_server(a.iter().map(|s| (*s).to_owned()).collect());
+        let e = |a: &[&str]| expand_server(a.iter().map(|s| (*s).to_owned()).collect(), Lang::En);
         assert_eq!(e(&["status", "--json"]).unwrap(), ["status", "--json"]);
         assert_eq!(e(&["server", "check"]).unwrap(), ["doctor"]);
         assert_eq!(

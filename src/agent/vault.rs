@@ -15,6 +15,52 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultError(pub String);
 
+impl VaultError {
+    /// The short reason in the language of the text for people. The reasons are a fixed set of German parts; each has its English twin, and
+    /// a reason that is not in the table is shown as it is.
+    pub fn text(&self, lang: crate::lang::Lang) -> String {
+        match lang {
+            crate::lang::Lang::De => self.0.clone(),
+            crate::lang::Lang::En => REASONS
+                .iter()
+                .find(|(de, _)| *de == self.0)
+                .map_or_else(|| self.0.clone(), |(_, en)| (*en).to_owned()),
+        }
+    }
+}
+
+/// (German, English) of every reason this file gives.
+const REASONS: [(&str, &str); 7] = [
+    (
+        "der Schlüsselbund ist ausgeschaltet (STONEWAVE_KEYCHAIN=off)",
+        "the keychain is switched off (STONEWAVE_KEYCHAIN=off)",
+    ),
+    (
+        "der Schlüsselbund antwortet nicht",
+        "the keychain does not answer",
+    ),
+    (
+        "der Eintrag im Schlüsselbund ist beschädigt",
+        "the entry in the keychain is damaged",
+    ),
+    (
+        "dieser Computer hat keinen Schlüsselbund",
+        "this computer has no keychain",
+    ),
+    (
+        "der Schlüsselbund ist gesperrt oder nicht erreichbar",
+        "the keychain is locked or cannot be reached",
+    ),
+    (
+        "der Eintrag ist für den Schlüsselbund zu lang",
+        "the entry is too long for the keychain",
+    ),
+    (
+        "der Schlüsselbund hat den Zugriff abgelehnt",
+        "the keychain refused the access",
+    ),
+];
+
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -182,6 +228,31 @@ impl Vault for MemVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_reason_has_an_english_twin() {
+        use crate::lang::Lang;
+        for (de, _) in REASONS {
+            let e = VaultError(de.to_owned());
+            assert_eq!(e.text(Lang::De), de);
+            let en = e.text(Lang::En);
+            assert!(en != de && !en.contains("Schlüssel"), "{de} -> {en}");
+        }
+        // the sentences this file really makes are all in the table
+        for made in [
+            "der Schlüsselbund ist ausgeschaltet (STONEWAVE_KEYCHAIN=off)",
+            "der Schlüsselbund antwortet nicht",
+            "der Eintrag im Schlüsselbund ist beschädigt",
+            "dieser Computer hat keinen Schlüsselbund",
+        ] {
+            assert!(REASONS.iter().any(|(de, _)| *de == made), "{made}");
+        }
+        assert!(
+            REASONS
+                .iter()
+                .any(|(de, _)| de.contains("gesperrt") || de.contains("zu lang"))
+        );
+    }
 
     #[test]
     fn the_memory_vault_behaves_like_the_contract() {

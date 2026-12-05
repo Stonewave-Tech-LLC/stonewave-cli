@@ -236,15 +236,29 @@ pub fn render_start(
         Lang::De => {
             o.push_str("  Das Vollbild-Menü öffnet `stonewave` auf einem Terminal.\n");
             o.push_str("  Agenten als Text: `stonewave agents --plain`.\n");
-            o.push_str("  Server: `stonewave server check`, `server health`, `server status`, `server setup`, `server revoke`.\n");
         }
         Lang::En => {
             o.push_str("  `stonewave` on a terminal opens the full-screen menu.\n");
             o.push_str("  Agents as text: `stonewave agents --plain --lang en`.\n");
-            o.push_str("  Server: `stonewave server check`, `server health`, `server status`, `server setup`, `server revoke`.\n");
         }
     }
+    o.push_str(&server_hint(snap.os, lang));
     o
+}
+
+/// The last line of the plain start page. On a Linux server it names the server commands; on a Windows PC or a Mac those commands only answer
+/// "not here", so the page says the calm sentence of `platform` instead (the same one `stonewave doctor` prints there).
+fn server_hint(os: crate::agent::dirs::Os, lang: Lang) -> String {
+    use crate::agent::dirs::Os;
+    let calm = match os {
+        Os::Linux => None,
+        Os::Windows => crate::platform::Os::Windows.message_in(lang),
+        Os::Mac => crate::platform::Os::Mac.message_in(lang),
+    };
+    match calm {
+        Some(sentence) => format!("  {sentence}\n"),
+        None => "  Server: `stonewave server check`, `server health`, `server status`, `server setup`, `server revoke`.\n".to_owned(),
+    }
 }
 
 /// `stonewave --plain`: the start page, once.

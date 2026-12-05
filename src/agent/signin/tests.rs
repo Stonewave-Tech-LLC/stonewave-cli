@@ -340,6 +340,7 @@ impl Rig {
             host: "box",
             os: "Linux",
             timing: Timing::default(),
+            lang: Lang::De,
         };
         f(&ctx)
     }
@@ -576,7 +577,7 @@ fn whoami_text_and_json() {
     let rig = Rig::new(World::new());
     rig.login(&mut TestUi::new(&[]));
     let me = rig.whoami().unwrap();
-    let text = whoami_text(&me);
+    let text = whoami_text(&me, Lang::De);
     assert_eq!(
         text,
         "Angemeldet als Ada Beispiel (admin) in Acme GmbH, gültig bis 2099-01-01.\n"
@@ -604,7 +605,7 @@ fn company_show_lists_name_members_modules_and_the_unit_tree() {
     rig.login(&mut TestUi::new(&[]));
     let c = rig.company().unwrap();
     assert_eq!(
-        company_text(&c),
+        company_text(&c, Lang::De),
         "Firma: Acme GmbH\nMitglieder: 12\nModule: wave, time\nEinheiten (3):\n  Vertrieb\n    Support\n  Technik\n"
     );
     let v: Value = serde_json::from_str(&company_json(&c)).unwrap();
@@ -658,7 +659,7 @@ fn a_company_unit_loop_or_a_missing_parent_cannot_hang_or_vanish() {
             },
         ],
     };
-    let t = company_text(&c);
+    let t = company_text(&c, Lang::De);
     assert!(t.contains("Orphan") && t.contains("Module: keine"), "{t}");
 }
 
@@ -698,13 +699,17 @@ fn wave_refusals_are_one_german_sentence_each() {
     assert!(!e.contains("stonewave login"), "{e}");
 
     // a 405 and an unexpected status are sentences too
-    assert!(Fail::Method.sentence().contains("neueste Version"));
-    let other = Fail::Other(502).sentence();
+    assert!(Fail::Method.sentence(Lang::De).contains("neueste Version"));
+    let other = Fail::Other(502).sentence(Lang::De);
     assert!(
         other.contains("HTTP 502") && other.contains("später"),
         "{other}"
     );
-    assert!(Fail::Network.sentence().contains("nicht erreichbar"));
+    assert!(
+        Fail::Network
+            .sentence(Lang::De)
+            .contains("nicht erreichbar")
+    );
 }
 
 #[test]
@@ -878,7 +883,12 @@ fn logout_without_a_sign_in_is_not_an_error() {
 
 #[test]
 fn the_command_line_words() {
-    let p = |a: &[&str]| parse(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    let p = |a: &[&str]| {
+        parse(
+            &a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            Lang::En,
+        )
+    };
     assert_eq!(p(&["login"]).unwrap().cmd, Cmd::Login);
     assert_eq!(p(&["logout"]).unwrap().cmd, Cmd::Logout);
     assert!(p(&["whoami", "--json"]).unwrap().json);
@@ -1000,7 +1010,7 @@ fn every_account_refusal_while_signing_in_is_one_german_sentence() {
         ),
         (ConnectError::Network("x".into()), "nicht erreichbar"),
     ] {
-        let s = account_sentence(&e);
+        let s = account_sentence(&e, Lang::De);
         assert!(s.contains(want), "{s}");
         assert!(
             !s.contains("words missing") && !s.contains("server_error"),
@@ -1117,6 +1127,7 @@ fn the_sign_in_and_the_renewal_send_the_same_normalized_device() {
         host: "DESKTOP-ABC1234.corp.example",
         os: "Windows",
         timing: Timing::default(),
+        lang: Lang::De,
     };
     login(&ctx, &mut TestUi::new(&[]), &rig.vault, &rig.opts()).unwrap();
     assert_eq!(rig.world.device.borrow().as_str(), "desktop-abc1234");
@@ -1132,7 +1143,10 @@ fn the_sign_in_and_the_renewal_send_the_same_normalized_device() {
 
 #[test]
 fn a_server_without_a_wave_address_is_one_sentence() {
-    let s = account_sentence(&ConnectError::Server("wave_url_not_configured".into()));
+    let s = account_sentence(
+        &ConnectError::Server("wave_url_not_configured".into()),
+        Lang::De,
+    );
     assert_eq!(
         s,
         "Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet."
@@ -1187,7 +1201,7 @@ fn an_unusable_renewal_token_is_a_sentence_at_sign_in_and_at_renewal() {
         r#"{{"access_token":"{TOKEN}","refresh_token":"bad token with spaces!!"}}"#
     ))
     .expect_err("refused");
-    assert!(account_sentence(&e).contains("neueste Version"));
+    assert!(account_sentence(&e, Lang::De).contains("neueste Version"));
     // too long to keep: said at sign-in
     let mut w = World::new();
     w.long_refresh = Some(crate::connect::MAX_CLI_TOKEN + 10);
@@ -1284,7 +1298,7 @@ fn fleet_shows_agents_presence_as_wave_delivered_and_the_open_approvals() {
         j["approvals"]["items"][0]["url"],
         "https://wave.test/approvals/p-1"
     );
-    let t = fleet_text(&f);
+    let t = fleet_text(&f, Lang::De);
     for want in [
         "Test-Agent A (von Wave) · arbeitet · arbeitet gerade an „Angebot für Acme“ in Vertrieb",
         "Test-Agent B (eigener) · ruht",
@@ -1329,7 +1343,7 @@ fn a_server_without_the_fleet_routes_says_so_in_one_sentence_each_way_it_can_ref
         let rig = Rig::signed_in(w);
         let e = rig.fleet().unwrap_err();
         assert_eq!(e, FleetErr::Unavailable, "{what}");
-        let s = e.sentence();
+        let s = e.sentence_in(Lang::De);
         assert_eq!(
             s,
             "Die Flotte ist auf diesem Wave-Server noch nicht verfügbar."
@@ -1392,16 +1406,20 @@ fn an_unknown_presence_or_kind_is_shown_without_a_code_and_a_foreign_link_is_not
 
 #[test]
 fn the_fleet_command_line_words() {
-    assert!(parse(&["fleet".into()]).is_ok());
-    assert!(parse(&["fleet".into(), "--json".into()]).unwrap().json);
-    assert!(parse(&["fleet".into(), "stop".into()]).is_err());
-    assert!(parse(&["login".into(), "--json".into()]).is_err());
+    assert!(parse(&["fleet".into()], Lang::En).is_ok());
+    assert!(
+        parse(&["fleet".into(), "--json".into()], Lang::En)
+            .unwrap()
+            .json
+    );
+    assert!(parse(&["fleet".into(), "stop".into()], Lang::En).is_err());
+    assert!(parse(&["login".into(), "--json".into()], Lang::En).is_err());
 }
 
 #[test]
 fn a_5xx_from_the_fleet_is_one_plain_sentence_without_a_number() {
     for w in [500u16, 502, 503] {
-        let f = super::fleet::refusal(&Fail::Other(w));
+        let f = super::fleet::refusal(&Fail::Other(w), Lang::De);
         assert_eq!(
             f,
             FleetErr::Other("Wave antwortet gerade nicht. Versuche es gleich noch einmal.".into())
@@ -1409,6 +1427,142 @@ fn a_5xx_from_the_fleet_is_one_plain_sentence_without_a_number() {
     }
     // other unexpected answers keep their own sentence
     assert!(
-        matches!(super::fleet::refusal(&Fail::Other(418)), FleetErr::Other(s) if s.contains("418"))
+        matches!(super::fleet::refusal(&Fail::Other(418), Lang::De), FleetErr::Other(s) if s.contains("418"))
     );
+}
+
+// ------------------------------------------------------------------ the same words in English
+
+#[test]
+fn whoami_company_and_fleet_say_the_same_in_english_on_request_and_the_json_has_one_form() {
+    let rig = Rig::signed_in(World::new());
+    let me = rig.whoami().unwrap();
+    assert_eq!(
+        whoami_text(&me, Lang::En),
+        "Signed in as Ada Beispiel (admin) in Acme GmbH, valid until 2099-01-01.\n"
+    );
+    let c = rig.company().unwrap();
+    assert_eq!(
+        company_text(&c, Lang::En),
+        "Company: Acme GmbH\nMembers: 12\nModules: wave, time\nUnits (3):\n  Vertrieb\n    Support\n  Technik\n"
+    );
+    let f = rig.fleet().unwrap();
+    let t = fleet_text(&f, Lang::En);
+    for want in [
+        "Fleet: 3 agents · 1 active · 2 approvals open",
+        "Test-Agent A (from Wave) · working · working on “Angebot für Acme” in Vertrieb right now",
+        "Test-Agent B (own) · idle",
+        "Beispiel-Bot (hosted) · never active",
+        "Open approvals (decided in Wave)",
+        "Server neu starten",
+    ] {
+        assert!(t.contains(want), "{want}: {t}");
+    }
+    for german in ["Flotte", "Agenten:", "arbeitet", "Freigaben", "gehostet"] {
+        assert!(!t.contains(german), "{german}: {t}");
+    }
+    // the JSON has one form: no function of it takes a language
+    assert_no_secret("fleet text", &t);
+}
+
+#[test]
+fn every_refusal_has_an_english_sentence_without_a_german_word() {
+    for f in [
+        Fail::Network,
+        Fail::Unauthorized,
+        Fail::NotAMember,
+        Fail::NotYet,
+        Fail::Method,
+        Fail::Other(418),
+        Fail::Shape,
+    ] {
+        let (de, en) = (f.sentence(Lang::De), f.sentence(Lang::En));
+        assert_ne!(de, en, "{f:?}");
+        for german in [
+            "Wave ist",
+            "Deine",
+            "Du bist",
+            "nicht",
+            "Versuche",
+            "Installiere",
+        ] {
+            assert!(!en.contains(german), "{german} in {en}");
+        }
+        assert!(
+            !en.contains("stonewave login") || en.contains("Sign in again"),
+            "{en}"
+        );
+    }
+    for e in [
+        ConnectError::Network("x".into()),
+        ConnectError::Server("wave_url_not_configured".into()),
+        ConnectError::Server("invalid_request".into()),
+        ConnectError::Server("too many".into()),
+        ConnectError::Server("other".into()),
+        ConnectError::Protocol("x".into()),
+    ] {
+        let (de, en) = (
+            account_sentence(&e, Lang::De),
+            account_sentence(&e, Lang::En),
+        );
+        assert_ne!(de, en, "{e:?}");
+        for german in ["Das Konto", "Anmelden", "Versuche", "Zu viele", "Prüfe"] {
+            assert!(!en.contains(german), "{german} in {en}");
+        }
+    }
+    assert_eq!(
+        FleetErr::Unavailable.sentence_in(Lang::En),
+        "The fleet is not available on this Wave server yet."
+    );
+}
+
+#[test]
+fn the_two_helps_have_the_same_commands_and_options() {
+    let (de, en) = (help(Lang::De), help(Lang::En));
+    assert!(de.starts_with("Aufruf: stonewave login") && en.starts_with("Usage: stonewave login"));
+    for w in [
+        "login",
+        "logout",
+        "whoami",
+        "company show",
+        "fleet",
+        "stonewave.whoami/1",
+        "stonewave.company/1",
+        "stonewave.fleet/1",
+        "--account <url>",
+        "--wave <url>",
+        "--no-browser",
+        "--json",
+        "--lang <de|en>",
+    ] {
+        assert!(de.contains(w) && en.contains(w), "{w}");
+    }
+}
+
+#[test]
+fn the_mistakes_of_the_command_line_are_german_unless_english_is_asked() {
+    let words = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    for (args, de, en) in [
+        (
+            &["whoami", "--bogus"][..],
+            "unbekannte Option",
+            "unknown option",
+        ),
+        (&["company"][..], "braucht `show`", "needs `show`"),
+        (&["login", "--json"][..], "geht nur mit", "only works with"),
+        (
+            &["whoami", "--account"][..],
+            "braucht einen Wert",
+            "needs a value",
+        ),
+    ] {
+        assert!(
+            parse(&words(args), Lang::De).unwrap_err().contains(de),
+            "{args:?}"
+        );
+        assert!(
+            parse(&words(args), Lang::En).unwrap_err().contains(en),
+            "{args:?}"
+        );
+    }
 }

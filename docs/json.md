@@ -27,8 +27,9 @@ release. This page is the rule for **every new** `--json` output, and says hones
    no escape codes, and checks the exit code.
 9. **The language does not matter.** The text for people is German by default and English with the global `--lang en`; the JSON is the same
    in both: no key and no value changes with `--lang`. German sentences that are already in a JSON object (`*_de` fields, the `message` of
-   `"applicable": false`, the `reason` of a log source) stay German. `tests/lang.rs` checks this for `doctor`, `status`, `server updates` and
-   `server logs`.
+   `"applicable": false`, the `reason` of a log source, the `error` of `update --check --json`) stay German; the English sentences that are
+   already in a JSON object (`warnings` and `remote.error` of `agent status --json`, its `reason`) stay English. `tests/lang.rs` checks this for
+   `doctor`, `status`, `server updates`, `server logs` and `agent status`; `src/agent/flow_tests.rs` for a connected agent.
 
 ## The pattern: `stonewave.health/1`
 

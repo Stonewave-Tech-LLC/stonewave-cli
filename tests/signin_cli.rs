@@ -220,8 +220,52 @@ fn logout_without_a_keychain_says_so_and_the_command_line_is_checked() {
         "stonewave.company/1",
         "fleet",
         "stonewave.fleet/1",
-        "keychain",
+        "Schlüsselbund",
     ] {
         assert!(t.contains(w), "{w}: {t}");
+    }
+    // English on request, before or after the command
+    let en = home
+        .command()
+        .args(["--lang", "en", "whoami", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(en.status.code(), Some(0));
+    let en = text(&en);
+    assert!(
+        en.contains("keychain") && !en.contains("Schlüsselbund"),
+        "{en}"
+    );
+}
+
+#[test]
+fn reading_without_a_sign_in_speaks_english_when_asked_and_the_exit_code_is_the_same() {
+    let home = Home::new();
+    for args in [
+        &["whoami"][..],
+        &["company", "show"],
+        &["fleet"],
+        &["whoami", "--json"],
+    ] {
+        let de = home.command().args(args).output().unwrap();
+        let mut front = vec!["--lang", "en"];
+        front.extend(args);
+        let en = home.command().args(&front).output().unwrap();
+        assert_eq!(de.status.code(), Some(1), "{args:?}");
+        assert_eq!(en.status.code(), Some(1), "{front:?}");
+        assert!(en.stdout.is_empty() && de.stdout.is_empty());
+        let (de, en) = (
+            String::from_utf8_lossy(&de.stderr).into_owned(),
+            String::from_utf8_lossy(&en.stderr).into_owned(),
+        );
+        assert!(
+            de.contains("Schlüsselbund") && !de.contains("keychain"),
+            "{de}"
+        );
+        assert!(
+            en.contains("keychain") && !en.contains("Schlüsselbund"),
+            "{en}"
+        );
+        assert_eq!(en.trim().lines().count(), 1, "one sentence: {en}");
     }
 }

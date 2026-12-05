@@ -5,8 +5,8 @@
 //! ([`super::vault`]): never in a file, an environment variable, a log or any output. Where there is no keychain nothing is stored and
 //! the command says so; it then signs in per run.
 //!
-//! What Wave says goes through `GET /v1/cli/me` and `GET /v1/cli/company` (read only). Every refusal becomes one German sentence,
-//! never a code.
+//! What Wave says goes through `GET /v1/cli/me` and `GET /v1/cli/company` (read only). Every refusal becomes one sentence (German unless
+//! `--lang en`, see [`Ctx::lang`]), never a code. The JSON never depends on the language.
 
 use std::process::ExitCode;
 
@@ -30,6 +30,7 @@ use crate::connect::{
     self, Account, ConnectError, MAX_CLI_TOKEN, Purpose, Token, Wait, error_code, tame,
 };
 use crate::flow::{Host, Outcome};
+use crate::lang::Lang;
 use crate::term;
 
 // ------------------------------------------------------------------ what is kept
@@ -163,15 +164,18 @@ enum Fail {
 }
 
 impl Fail {
-    fn sentence(&self) -> String {
+    fn sentence(&self, lang: Lang) -> String {
         match self {
-            Fail::Network => "Wave ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
-            Fail::Unauthorized => "Deine Anmeldung gilt nicht mehr. Melde dich mit `stonewave login` neu an.".into(),
-            Fail::NotAMember => "Du bist in dieser Firma kein Mitglied, deshalb zeigt Wave dir nichts. Frag einen Admin der Firma.".into(),
-            Fail::NotYet => "Das ist auf diesem Wave-Server noch nicht verfügbar: Er kennt die Anmeldung der CLI noch nicht. Es kommt mit dem nächsten Server-Update.".into(),
-            Fail::Method => "Wave hat diese Anfrage dieser Version der CLI abgelehnt. Installiere die neueste Version und versuche es noch einmal.".into(),
-            Fail::Other(s) => format!("Wave hat unerwartet geantwortet (HTTP {s}). Versuche es später noch einmal."),
-            Fail::Shape => "Wave hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
+            Fail::Network => lang.pick("Wave ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.", "Wave cannot be reached right now. Check your connection and try again.").into(),
+            Fail::Unauthorized => lang.pick("Deine Anmeldung gilt nicht mehr. Melde dich mit `stonewave login` neu an.", "Your sign-in is no longer valid. Sign in again with `stonewave login`.").into(),
+            Fail::NotAMember => lang.pick("Du bist in dieser Firma kein Mitglied, deshalb zeigt Wave dir nichts. Frag einen Admin der Firma.", "You are not a member of this company, so Wave shows you nothing. Ask an admin of the company.").into(),
+            Fail::NotYet => lang.pick("Das ist auf diesem Wave-Server noch nicht verfügbar: Er kennt die Anmeldung der CLI noch nicht. Es kommt mit dem nächsten Server-Update.", "This is not available on this Wave server yet: it does not know the CLI's sign-in. It comes with the next server update.").into(),
+            Fail::Method => lang.pick("Wave hat diese Anfrage dieser Version der CLI abgelehnt. Installiere die neueste Version und versuche es noch einmal.", "Wave refused this request from this version of the CLI. Install the newest version and try again.").into(),
+            Fail::Other(s) => lang.pick(
+                format!("Wave hat unerwartet geantwortet (HTTP {s}). Versuche es später noch einmal."),
+                format!("Wave answered unexpectedly (HTTP {s}). Try again later."),
+            ),
+            Fail::Shape => lang.pick("Wave hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.", "Wave answered differently than this version of the CLI expects. Install the newest version and try again.").into(),
         }
     }
 }
@@ -301,25 +305,25 @@ pub struct Opts {
 }
 
 /// Where Wave is: `--wave` or `STONEWAVE_WAVE_URL`, else what the account says. There is no built-in address: a guess could send the token to the wrong place.
-fn wave_address(o: &Opts, grant: Option<&str>) -> Result<Account, String> {
+fn wave_address(o: &Opts, grant: Option<&str>, lang: Lang) -> Result<Account, String> {
     if let Some(w) = &o.wave {
         return Ok(w.clone());
     }
     let Some(from) = grant else {
-        return Err("Das Konto hat nicht gesagt, wo Wave ist. Gib die Adresse mit --wave an (oder setze STONEWAVE_WAVE_URL).".into());
+        return Err(lang.pick("Das Konto hat nicht gesagt, wo Wave ist. Gib die Adresse mit --wave an (oder setze STONEWAVE_WAVE_URL).", "The account did not say where Wave is. Give the address with --wave (or set STONEWAVE_WAVE_URL).").into());
     };
-    Account::parse_as("Wave", from).map_err(|_| "Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar. Gib sie mit --wave an.".to_owned())
+    Account::parse_as("Wave", from).map_err(|_| lang.pick("Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar. Gib sie mit --wave an.", "The address of Wave that the account sent is not usable. Give it with --wave.").to_owned())
 }
 
-/// One plain German sentence for whatever the account refused or did wrong while signing in; never a raw code.
-fn account_sentence(e: &ConnectError) -> String {
+/// One plain sentence (German unless `--lang en`) for whatever the account refused or did wrong while signing in; never a raw code.
+fn account_sentence(e: &ConnectError, lang: Lang) -> String {
     match e {
-        ConnectError::Network(_) => "Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.".into(),
-        ConnectError::Server(c) if c == "wave_url_not_configured" => "Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet.".into(),
-        ConnectError::Server(c) if c == "invalid_request" => "Anmelden geht noch nicht: Das Konto bietet die Anmeldung für die CLI noch nicht an.".into(),
-        ConnectError::Server(m) if m.contains("too many") => "Zu viele Versuche von dieser Adresse. Warte ein paar Minuten und versuche es noch einmal.".into(),
-        ConnectError::Server(_) => "Das Konto hat das Anmelden abgelehnt. Versuche es später noch einmal.".into(),
-        ConnectError::Protocol(_) | ConnectError::BadAddress(_) => "Das Konto hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.".into(),
+        ConnectError::Network(_) => lang.pick("Das Konto ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.", "The account cannot be reached right now. Check your connection and try again.").into(),
+        ConnectError::Server(c) if c == "wave_url_not_configured" => lang.pick("Anmelden geht gerade nicht: Der Server ist noch nicht fertig eingerichtet.", "Signing in does not work right now: the server is not fully set up yet.").into(),
+        ConnectError::Server(c) if c == "invalid_request" => lang.pick("Anmelden geht noch nicht: Das Konto bietet die Anmeldung für die CLI noch nicht an.", "Signing in does not work yet: the account does not offer the sign-in for the CLI yet.").into(),
+        ConnectError::Server(m) if m.contains("too many") => lang.pick("Zu viele Versuche von dieser Adresse. Warte ein paar Minuten und versuche es noch einmal.", "Too many tries from this address. Wait a few minutes and try again.").into(),
+        ConnectError::Server(_) => lang.pick("Das Konto hat das Anmelden abgelehnt. Versuche es später noch einmal.", "The account refused the sign-in. Try again later.").into(),
+        ConnectError::Protocol(_) | ConnectError::BadAddress(_) => lang.pick("Das Konto hat anders geantwortet, als diese Version der CLI es erwartet. Installiere die neueste Version und versuche es noch einmal.", "The account answered differently than this version of the CLI expects. Install the newest version and try again.").into(),
     }
 }
 
@@ -356,26 +360,42 @@ fn stop(ui: &mut dyn Ui, what: &str, detail: &str) -> term::Result<Outcome> {
 
 /// The device code sign-in, up to a session that Wave has confirmed. Nothing is stored here.
 fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Session, Outcome>> {
+    let lang = ctx.lang;
     let http = (ctx.http_for)(&o.account);
     let started = match connect::start_cli(&*http, &o.account, &device_name(ctx.host), ctx.os) {
         Ok(s) => s,
         Err(e) => {
-            return Ok(Err(stop(ui, &account_sentence(&e), "")?));
+            return Ok(Err(stop(ui, &account_sentence(&e, lang), "")?));
         }
     };
     let mark = ui.mark();
     let (link, prefilled) = started.link(&o.account);
-    ui.heading("Im Browser anmelden");
-    ui.kv("Seite", link.trim_start_matches("https://"));
+    ui.heading(lang.pick("Im Browser anmelden", "Sign in in the browser"));
+    ui.kv(
+        lang.pick("Seite", "Page"),
+        link.trim_start_matches("https://"),
+    );
     ui.kv("Code", &started.user_code);
-    ui.kv("Wörter", &started.words.join(" · "));
+    ui.kv(lang.pick("Wörter", "Words"), &started.words.join(" · "));
     let opened = open_link(ctx, o.no_browser, o.env, &link);
     ui.note(match (opened, prefilled) {
-        (true, true) => "Dein Browser ist offen, der Code ist schon eingetragen. Bestätige dort.",
-        (true, false) => "Dein Browser ist offen. Gib dort den Code ein.",
-        (false, _) => "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
+        (true, true) => lang.pick(
+            "Dein Browser ist offen, der Code ist schon eingetragen. Bestätige dort.",
+            "Your browser is open, the code is already filled in. Confirm there.",
+        ),
+        (true, false) => lang.pick(
+            "Dein Browser ist offen. Gib dort den Code ein.",
+            "Your browser is open. Enter the code there.",
+        ),
+        (false, _) => lang.pick(
+            "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
+            "Open the link on any device with a browser and enter the code.",
+        ),
     });
-    ui.note("Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.");
+    ui.note(lang.pick(
+        "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
+        "The page shows the same four words. Only confirm if they match and you started this yourself.",
+    ));
     ui.blank();
     ui.flush()?;
     let waited = {
@@ -386,20 +406,26 @@ fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Sess
     let waited = match waited? {
         Ok(w) => w,
         Err(e) => {
-            return Ok(Err(stop(ui, &account_sentence(&e), "")?));
+            return Ok(Err(stop(ui, &account_sentence(&e, lang), "")?));
         }
     };
     match waited.end {
         Wait::Denied => {
-            ui.fail("Nicht angemeldet: du hast abgelehnt");
+            ui.fail(lang.pick(
+                "Nicht angemeldet: du hast abgelehnt",
+                "Not signed in: you declined",
+            ));
             ui.flush()?;
             return Ok(Err(Outcome::Declined));
         }
         Wait::Expired => {
             return Ok(Err(stop(
                 ui,
-                "Der Code ist abgelaufen",
-                "Starte das Anmelden noch einmal, dann gibt es einen neuen Code.",
+                lang.pick("Der Code ist abgelaufen", "The code has expired"),
+                lang.pick(
+                    "Starte das Anmelden noch einmal, dann gibt es einen neuen Code.",
+                    "Start signing in again to get a new code.",
+                ),
             )?));
         }
         Wait::Approved => {}
@@ -414,14 +440,27 @@ fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Sess
     {
         return Ok(Err(stop(
             ui,
-            "Die Anmeldung ist zu lang für den Schlüsselbund dieses Computers.",
-            "Das Konto hat ein Token geschickt, das hier nicht gespeichert werden kann. Es wurde nichts gespeichert.",
+            lang.pick(
+                "Die Anmeldung ist zu lang für den Schlüsselbund dieses Computers.",
+                "The sign-in is too long for this computer's keychain.",
+            ),
+            lang.pick(
+                "Das Konto hat ein Token geschickt, das hier nicht gespeichert werden kann. Es wurde nichts gespeichert.",
+                "The account sent a token that cannot be stored here. Nothing was stored.",
+            ),
         )?));
     }
-    let wave = match wave_address(o, grant.wave_url.as_deref()) {
+    let wave = match wave_address(o, grant.wave_url.as_deref(), lang) {
         Ok(w) => w,
         Err(e) => {
-            return Ok(Err(stop(ui, "Die Anmeldung kann nicht weitergehen", &e)?));
+            return Ok(Err(stop(
+                ui,
+                lang.pick(
+                    "Die Anmeldung kann nicht weitergehen",
+                    "Signing in cannot go on",
+                ),
+                &e,
+            )?));
         }
     };
     let mut session = Session {
@@ -448,8 +487,11 @@ fn sign_in(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &Opts) -> term::Result<Result<Sess
         Err(f) => {
             return Ok(Err(stop(
                 ui,
-                "Wave nimmt die Anmeldung nicht an",
-                &f.sentence(),
+                lang.pick(
+                    "Wave nimmt die Anmeldung nicht an",
+                    "Wave does not accept the sign-in",
+                ),
+                &f.sentence(lang),
             )?));
         }
     }
@@ -466,30 +508,43 @@ fn apply_me(info: &mut Info, me: &Me) {
 
 /// `stonewave login`.
 pub fn login(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault, o: &Opts) -> term::Result<Outcome> {
+    let lang = ctx.lang;
     ui.banner()?;
-    ui.kv("an", &o.account.host_text());
+    ui.kv(lang.pick("an", "to"), &o.account.host_text());
     ui.blank();
     let session = match sign_in(ctx, ui, o)? {
         Ok(s) => s,
         Err(outcome) => return Ok(outcome),
     };
     ui.ok(
-        "Angemeldet",
+        lang.pick("Angemeldet", "Signed in"),
         &format!("{} · {}", session.info.person, session.info.company),
     );
     match save(vault, &session) {
         Ok(()) => {
-            ui.note("Gemerkt im Schlüsselbund dieses Computers; beim nächsten Mal musst du dich nicht wieder anmelden.");
-            ui.note("Abmelden: `stonewave logout`.");
+            ui.note(lang.pick(
+                "Gemerkt im Schlüsselbund dieses Computers; beim nächsten Mal musst du dich nicht wieder anmelden.",
+                "Kept in this computer's keychain; next time you do not have to sign in again.",
+            ));
+            ui.note(lang.pick(
+                "Abmelden: `stonewave logout`.",
+                "Sign out: `stonewave logout`.",
+            ));
             ui.flush()?;
             Ok(Outcome::Done)
         }
         Err(e) => {
             // a half-written entry must not look like a sign-in
             let _ = forget(vault);
-            ui.warn(&format!(
-                "Aber nicht gemerkt: {}. Auf diesem Computer meldest du dich bei jedem Aufruf neu an.",
-                e.0
+            ui.warn(&lang.pick(
+                format!(
+                    "Aber nicht gemerkt: {}. Auf diesem Computer meldest du dich bei jedem Aufruf neu an.",
+                    e.text(lang)
+                ),
+                format!(
+                    "But not kept: {}. On this computer you sign in again with every call.",
+                    e.text(lang)
+                ),
             ));
             ui.flush()?;
             Ok(Outcome::Failed)
@@ -499,22 +554,33 @@ pub fn login(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault, o: &Opts) -> ter
 
 /// `stonewave logout`: the local entries are deleted and the account is asked to end the sign-in.
 pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result<Outcome> {
+    let lang = ctx.lang;
+    let signed_out = lang.pick("Abgemeldet", "Signed out");
     let session = match load(vault) {
         Ok(Some(s)) => s,
         Ok(None) => {
             // nothing complete is there; leftovers of a broken state are removed all the same
             let _ = forget(vault);
-            ui.ok("Abgemeldet", "Du warst nicht angemeldet.");
+            ui.ok(
+                signed_out,
+                lang.pick("Du warst nicht angemeldet.", "You were not signed in."),
+            );
             ui.flush()?;
             return Ok(Outcome::Done);
         }
         Err(e) => {
             return stop(
                 ui,
-                "Abmelden nicht möglich",
-                &format!(
-                    "{}. Es ist auch nichts gespeichert, das jemand lesen könnte.",
-                    e.0
+                lang.pick("Abmelden nicht möglich", "Cannot sign out"),
+                &lang.pick(
+                    format!(
+                        "{}. Es ist auch nichts gespeichert, das jemand lesen könnte.",
+                        e.text(lang)
+                    ),
+                    format!(
+                        "{}. Also nothing is stored that anyone could read.",
+                        e.text(lang)
+                    ),
                 ),
             );
         }
@@ -522,8 +588,17 @@ pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result
     if let Err(e) = forget(vault) {
         return stop(
             ui,
-            "Das Abmelden ging nicht durch",
-            &format!("Der Schlüsselbund sagt: {}. Versuche es noch einmal.", e.0),
+            lang.pick(
+                "Das Abmelden ging nicht durch",
+                "Signing out did not go through",
+            ),
+            &lang.pick(
+                format!(
+                    "Der Schlüsselbund sagt: {}. Versuche es noch einmal.",
+                    e.text(lang)
+                ),
+                format!("The keychain says: {}. Try again.", e.text(lang)),
+            ),
         );
     }
     // the account ends the session only for the renewal token (the access token alone ends nothing but itself), and an access token
@@ -563,12 +638,21 @@ pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result
         Err(_) => false,
     };
     if ended {
-        ui.ok("Abgemeldet", "Hier gelöscht und im Konto beendet.");
+        ui.ok(
+            signed_out,
+            lang.pick(
+                "Hier gelöscht und im Konto beendet.",
+                "Deleted here and ended in the account.",
+            ),
+        );
         ui.flush()?;
         Ok(Outcome::Done)
     } else {
-        ui.ok("Abgemeldet", "Hier gelöscht.");
-        ui.warn("Im Konto ließ sich die Anmeldung nicht beenden; sie läuft von selbst ab (das Zugriffs-Token nach Minuten, die Erneuerung nach 30 Tagen ohne Nutzung, Standard des Kontos).");
+        ui.ok(signed_out, lang.pick("Hier gelöscht.", "Deleted here."));
+        ui.warn(lang.pick(
+            "Im Konto ließ sich die Anmeldung nicht beenden; sie läuft von selbst ab (das Zugriffs-Token nach Minuten, die Erneuerung nach 30 Tagen ohne Nutzung, Standard des Kontos).",
+            "The sign-in could not be ended in the account; it runs out by itself (the access token after minutes, the renewal after 30 days without use, the account's default).",
+        ));
         ui.flush()?;
         Ok(Outcome::Failed)
     }
@@ -640,6 +724,7 @@ pub struct Reader<'a> {
 impl Reader<'_> {
     /// The session to read with, and whether it is kept (`Some(vault)`) or lasts for this run only.
     fn session(&self, ui: Option<&mut dyn Ui>) -> Result<(Session, Option<&dyn Vault>), String> {
+        let lang = self.ctx.lang;
         match load(self.vault) {
             Ok(Some(mut s)) => {
                 // a flag or STONEWAVE_WAVE_URL beats the kept address, for this run
@@ -647,28 +732,54 @@ impl Reader<'_> {
                     s.info.wave = w.base().to_owned();
                 }
                 if s.info.expired(timefmt::now_secs()) {
-                    return Err(
-                        "Deine Anmeldung ist abgelaufen. Melde dich mit `stonewave login` neu an."
-                            .into(),
-                    );
+                    return Err(lang
+                        .pick(
+                            "Deine Anmeldung ist abgelaufen. Melde dich mit `stonewave login` neu an.",
+                            "Your sign-in has expired. Sign in again with `stonewave login`.",
+                        )
+                        .into());
                 }
                 Ok((s, Some(self.vault)))
             }
-            Ok(None) => Err("Du bist nicht angemeldet. `stonewave login` meldet dich an.".into()),
+            Ok(None) => Err(lang
+                .pick(
+                    "Du bist nicht angemeldet. `stonewave login` meldet dich an.",
+                    "You are not signed in. `stonewave login` signs you in.",
+                )
+                .into()),
             Err(e) => match ui {
-                None => Err(format!(
-                    "Dieser Computer hat keinen Schlüsselbund ({}), deshalb merkt sich die CLI keine Anmeldung. Starte den Befehl in einem Terminal, dann meldest du dich für diesen Aufruf an.",
-                    e.0
+                None => Err(lang.pick(
+                    format!(
+                        "Dieser Computer hat keinen Schlüsselbund ({}), deshalb merkt sich die CLI keine Anmeldung. Starte den Befehl in einem Terminal, dann meldest du dich für diesen Aufruf an.",
+                        e.text(lang)
+                    ),
+                    format!(
+                        "This computer has no keychain ({}), so the CLI keeps no sign-in. Run the command in a terminal and you sign in for this call.",
+                        e.text(lang)
+                    ),
                 )),
                 Some(ui) => {
-                    ui.note(&format!(
-                        "Dieser Computer hat keinen Schlüsselbund ({}). Du meldest dich nur für diesen Aufruf an; gemerkt wird nichts.",
-                        e.0
+                    ui.note(&lang.pick(
+                        format!(
+                            "Dieser Computer hat keinen Schlüsselbund ({}). Du meldest dich nur für diesen Aufruf an; gemerkt wird nichts.",
+                            e.text(lang)
+                        ),
+                        format!(
+                            "This computer has no keychain ({}). You sign in for this call only; nothing is kept.",
+                            e.text(lang)
+                        ),
                     ));
                     match sign_in(self.ctx, ui, self.opts) {
                         Ok(Ok(s)) => Ok((s, None)),
-                        Ok(Err(_)) => Err("Du bist nicht angemeldet.".into()),
-                        Err(_) => Err("Das Anmelden wurde abgebrochen.".into()),
+                        Ok(Err(_)) => Err(lang
+                            .pick("Du bist nicht angemeldet.", "You are not signed in.")
+                            .into()),
+                        Err(_) => Err(lang
+                            .pick(
+                                "Das Anmelden wurde abgebrochen.",
+                                "Signing in was cancelled.",
+                            )
+                            .into()),
                     }
                 }
             },
@@ -677,8 +788,9 @@ impl Reader<'_> {
 
     pub fn whoami(&self, ui: Option<&mut dyn Ui>) -> Result<Me, String> {
         let (mut s, kept) = self.session(ui)?;
-        let v = get(self.ctx, &mut s, kept, "/v1/cli/me").map_err(|f| f.sentence())?;
-        let me = parse_me(&v).map_err(|f| f.sentence())?;
+        let lang = self.ctx.lang;
+        let v = get(self.ctx, &mut s, kept, "/v1/cli/me").map_err(|f| f.sentence(lang))?;
+        let me = parse_me(&v).map_err(|f| f.sentence(lang))?;
         if let Some(vault) = kept {
             // the facts on the start page follow what Wave says now
             apply_me(&mut s.info, &me);
@@ -689,8 +801,9 @@ impl Reader<'_> {
 
     pub fn company(&self, ui: Option<&mut dyn Ui>) -> Result<CompanyView, String> {
         let (mut s, kept) = self.session(ui)?;
-        let v = get(self.ctx, &mut s, kept, "/v1/cli/company").map_err(|f| f.sentence())?;
-        parse_company(&v).map_err(|f| f.sentence())
+        let lang = self.ctx.lang;
+        let v = get(self.ctx, &mut s, kept, "/v1/cli/company").map_err(|f| f.sentence(lang))?;
+        parse_company(&v).map_err(|f| f.sentence(lang))
     }
 }
 
@@ -706,15 +819,24 @@ pub fn whoami_json(me: &Me) -> String {
     .to_string()
 }
 
-pub fn whoami_text(me: &Me) -> String {
+pub fn whoami_text(me: &Me, lang: Lang) -> String {
     let until = if me.expires_at.is_empty() {
         String::new()
     } else {
-        format!(", gültig bis {}", timefmt::date_of(&me.expires_at))
+        lang.pick(
+            format!(", gültig bis {}", timefmt::date_of(&me.expires_at)),
+            format!(", valid until {}", timefmt::date_of(&me.expires_at)),
+        )
     };
-    format!(
-        "Angemeldet als {} ({}) in {}{until}.\n",
-        me.person, me.role, me.company
+    lang.pick(
+        format!(
+            "Angemeldet als {} ({}) in {}{until}.\n",
+            me.person, me.role, me.company
+        ),
+        format!(
+            "Signed in as {} ({}) in {}{until}.\n",
+            me.person, me.role, me.company
+        ),
     )
 }
 
@@ -728,18 +850,30 @@ pub fn company_json(c: &CompanyView) -> String {
     .to_string()
 }
 
-pub fn company_text(c: &CompanyView) -> String {
-    let mut o = format!("Firma: {}\n", c.name);
-    o.push_str(&format!("Mitglieder: {}\n", c.member_count));
+pub fn company_text(c: &CompanyView, lang: Lang) -> String {
+    let mut o = format!("{}: {}\n", lang.pick("Firma", "Company"), c.name);
+    o.push_str(&format!(
+        "{}: {}\n",
+        lang.pick("Mitglieder", "Members"),
+        c.member_count
+    ));
     if c.modules.is_empty() {
-        o.push_str("Module: keine\n");
+        o.push_str(lang.pick("Module: keine\n", "Modules: none\n"));
     } else {
-        o.push_str(&format!("Module: {}\n", c.modules.join(", ")));
+        o.push_str(&format!(
+            "{}: {}\n",
+            lang.pick("Module", "Modules"),
+            c.modules.join(", ")
+        ));
     }
     if c.units.is_empty() {
-        o.push_str("Einheiten: keine\n");
+        o.push_str(lang.pick("Einheiten: keine\n", "Units: none\n"));
     } else {
-        o.push_str(&format!("Einheiten ({}):\n", c.units.len()));
+        o.push_str(&format!(
+            "{} ({}):\n",
+            lang.pick("Einheiten", "Units"),
+            c.units.len()
+        ));
         // children under their parent; a unit whose parent is not in the list stands at the top, and a loop cannot go on for ever
         let known = |id: &str| c.units.iter().any(|u| u.id == id);
         let mut seen: Vec<&str> = Vec::new();
@@ -772,7 +906,22 @@ pub fn company_text(c: &CompanyView) -> String {
 
 // ------------------------------------------------------------------ the typed commands
 
-pub const HELP: &str = "\
+/// The help in German, the language of the program unless `--lang en` is given. Same commands, options and exit codes as [`HELP_EN`].
+const HELP_DE: &str = "\
+Aufruf: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
+
+  login             Einmal mit deinem Stonewave-Konto anmelden (der Browser öffnet sich, die vier Wörter bleiben auf dem Bildschirm)
+  logout            Die Anmeldung von diesem Computer löschen und im Konto beenden
+  whoami            Wer du bist und in welcher Firma: `--json` gibt {schema: \"stonewave.whoami/1\", person, company, expires_at} aus
+  company show      Name, Mitglieder, Module und Einheiten deiner Firma: `--json` gibt `stonewave.company/1` aus
+  fleet             Die Agenten, die du sehen darfst (Art, wie es ihnen geht, woran sie arbeiten), und die offenen Freigaben, nur lesen: `--json` gibt `stonewave.fleet/1` aus. Freigaben werden in Wave entschieden, nie hier
+
+Die Anmeldung liegt nur im Schlüsselbund dieses Computers (nie in einer Datei oder der Umgebung). Ohne Schlüsselbund wird nichts gemerkt,
+und du meldest dich bei jedem Aufruf neu an. Optionen: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet), --lang <de|en>.
+Exit-Codes: 0 erledigt, 1 nicht angemeldet oder Wave hat nein gesagt (ein Satz auf stderr), 2 falscher Aufruf.
+";
+
+const HELP_EN: &str = "\
 Usage: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
 
   login             Sign in once with your Stonewave account (the browser opens, the four words stay on the screen)
@@ -782,10 +931,16 @@ Usage: stonewave login | logout | whoami [--json] | company show [--json] | flee
   fleet             The agents you may see (kind, how they are, what they work on) and the open approvals, read only: `--json` prints `stonewave.fleet/1`. Approvals are decided in Wave, never here
 
 The sign-in lives only in the keychain of this computer (never in a file or the environment). Without a keychain nothing is kept and
-you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet).
+you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet), --lang <de|en>.
 Exit codes: 0 done, 1 not signed in or Wave said no (one sentence on stderr), 2 wrong command line.
 ";
 
+/// The help of `login`, `logout`, `whoami`, `company` and `fleet`, in the language of the text for people (German unless `--lang en`).
+pub fn help(lang: Lang) -> &'static str {
+    lang.pick(HELP_DE, HELP_EN)
+}
+
+#[derive(Debug)]
 struct Args {
     cmd: Cmd,
     json: bool,
@@ -804,7 +959,7 @@ enum Cmd {
     Help,
 }
 
-fn parse(raw: &[String]) -> Result<Args, String> {
+fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args {
         cmd: Cmd::Help,
         json: false,
@@ -823,7 +978,12 @@ fn parse(raw: &[String]) -> Result<Args, String> {
             inline
                 .clone()
                 .or_else(|| it.next().cloned())
-                .ok_or_else(|| format!("{name} needs a value"))
+                .ok_or_else(|| {
+                    lang.pick(
+                        format!("{name} braucht einen Wert"),
+                        format!("{name} needs a value"),
+                    )
+                })
         };
         match flag {
             "-h" | "--help" | "help" => return Ok(a),
@@ -831,7 +991,12 @@ fn parse(raw: &[String]) -> Result<Args, String> {
             "--no-browser" => a.no_browser = true,
             "--account" => a.account = Some(value("--account")?),
             "--wave" => a.wave = Some(value("--wave")?),
-            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
+            f if f.starts_with('-') => {
+                return Err(lang.pick(
+                    format!("unbekannte Option {f}"),
+                    format!("unknown option {f}"),
+                ));
+            }
             w => words.push(w),
         }
     }
@@ -841,12 +1006,30 @@ fn parse(raw: &[String]) -> Result<Args, String> {
         ["whoami"] => Cmd::Whoami,
         ["fleet"] => Cmd::Fleet,
         ["company", "show"] => Cmd::CompanyShow,
-        ["company"] => return Err("company needs `show`".into()),
-        ["company", other, ..] => return Err(format!("unknown command company {other}")),
-        _ => return Err("unexpected arguments".into()),
+        ["company"] => {
+            return Err(lang
+                .pick("company braucht `show`", "company needs `show`")
+                .into());
+        }
+        ["company", other, ..] => {
+            return Err(lang.pick(
+                format!("unbekannter Befehl company {other}"),
+                format!("unknown command company {other}"),
+            ));
+        }
+        _ => {
+            return Err(lang
+                .pick("unerwartete Argumente", "unexpected arguments")
+                .into());
+        }
     };
     if a.json && !matches!(a.cmd, Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet) {
-        return Err("--json only works with whoami, company show and fleet".into());
+        return Err(lang
+            .pick(
+                "--json geht nur mit whoami, company show und fleet",
+                "--json only works with whoami, company show and fleet",
+            )
+            .into());
     }
     Ok(a)
 }
@@ -861,21 +1044,31 @@ fn person_present() -> bool {
     std::io::stdin().is_tty() && std::io::stdout().is_tty()
 }
 
-pub fn main(raw: &[String]) -> ExitCode {
-    let args = match parse(raw) {
+pub fn main(raw: &[String], lang: Lang) -> ExitCode {
+    let args = match parse(raw, lang) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("stonewave: {e}\nTry `stonewave login --help`.");
+            eprintln!(
+                "stonewave: {e}\n{}",
+                lang.pick(
+                    "Hilfe: `stonewave login --help`.",
+                    "Try `stonewave login --help`."
+                )
+            );
             return ExitCode::from(2);
         }
     };
     if args.cmd == Cmd::Help {
-        print!("{HELP}");
+        print!("{}", help(lang));
         return ExitCode::SUCCESS;
     }
     if super::running_as_root() {
         eprintln!(
-            "stonewave: run this as your normal user, not as root (the sign-in belongs to a person)."
+            "stonewave: {}",
+            lang.pick(
+                "Starte das als dein normaler Benutzer, nicht als root (die Anmeldung gehört einem Menschen).",
+                "run this as your normal user, not as root (the sign-in belongs to a person)."
+            )
         );
         return ExitCode::from(2);
     }
@@ -919,6 +1112,7 @@ pub fn main(raw: &[String]) -> ExitCode {
         host: &host.name,
         os: &host.os,
         timing: Timing::default(),
+        lang,
     };
     let vault = Keychain::system();
     let opts = Opts {
@@ -928,7 +1122,7 @@ pub fn main(raw: &[String]) -> ExitCode {
         env: super::connect_flow::real_env,
     };
     match args.cmd {
-        Cmd::Login | Cmd::Logout => with_screen(&args, |ui| match args.cmd {
+        Cmd::Login | Cmd::Logout => with_screen(lang, |ui| match args.cmd {
             Cmd::Login => login(&ctx, ui, &vault, &opts),
             _ => logout(&ctx, ui, &vault),
         }),
@@ -956,7 +1150,7 @@ pub fn main(raw: &[String]) -> ExitCode {
                         if args.json {
                             format!("{}\n", whoami_json(&me))
                         } else {
-                            whoami_text(&me)
+                            whoami_text(&me, lang)
                         }
                     }),
                     Cmd::Fleet => reader
@@ -965,15 +1159,15 @@ pub fn main(raw: &[String]) -> ExitCode {
                             if args.json {
                                 format!("{}\n", fleet_json(&f))
                             } else {
-                                fleet_text(&f)
+                                fleet_text(&f, lang)
                             }
                         })
-                        .map_err(|e| e.sentence()),
+                        .map_err(|e| e.sentence_in(lang)),
                     _ => reader.company(ui).map(|c| {
                         if args.json {
                             format!("{}\n", company_json(&c))
                         } else {
-                            company_text(&c)
+                            company_text(&c, lang)
                         }
                     }),
                 }
@@ -983,11 +1177,14 @@ pub fn main(raw: &[String]) -> ExitCode {
                 let mut term = match term::Term::open(&term::Options::default()) {
                     Ok(t) => t,
                     Err(e) => {
-                        eprintln!("stonewave: cannot start: {e}");
+                        eprintln!(
+                            "stonewave: {}: {e}",
+                            lang.pick("kann nicht starten", "cannot start")
+                        );
                         return ExitCode::FAILURE;
                     }
                 };
-                crate::ui::set_german(true);
+                crate::ui::set_german(lang.is_de());
                 let mut ui = super::ui::TermUi::new(&mut term);
                 let out = run(Some(&mut ui));
                 drop(term);
@@ -1000,14 +1197,16 @@ pub fn main(raw: &[String]) -> ExitCode {
     }
 }
 
-/// The screens of `login` and `logout`: the terminal, German, and the exit code from what happened.
-fn with_screen(args: &Args, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>) -> ExitCode {
-    let _ = args;
-    crate::ui::set_german(true);
+/// The screens of `login` and `logout`: the terminal, in the language of the text for people, and the exit code from what happened.
+fn with_screen(lang: Lang, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>) -> ExitCode {
+    crate::ui::set_german(lang.is_de());
     let mut term = match term::Term::open(&term::Options::default()) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("stonewave: cannot start: {e}");
+            eprintln!(
+                "stonewave: {}: {e}",
+                lang.pick("kann nicht starten", "cannot start")
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -1020,7 +1219,13 @@ fn with_screen(args: &Args, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::Declined | Outcome::Failed) => ExitCode::from(1),
         Err(term::Error::Interrupted) => {
-            eprintln!("\n  abgebrochen. Es wurde nichts gespeichert.");
+            eprintln!(
+                "\n  {}",
+                lang.pick(
+                    "abgebrochen. Es wurde nichts gespeichert.",
+                    "cancelled. Nothing was stored."
+                )
+            );
             ExitCode::from(130)
         }
         Err(term::Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,

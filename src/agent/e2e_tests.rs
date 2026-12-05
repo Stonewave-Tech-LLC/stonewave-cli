@@ -21,6 +21,7 @@ use super::ui::Kind;
 use super::{Ctx, Timing};
 use crate::connect::{Account, Curl, Http};
 use crate::flow::Outcome;
+use crate::lang::Lang;
 
 const KEY1: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_firstFirstFirst1";
 const KEY2: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_secondSecond22";
@@ -241,6 +242,7 @@ fn connect_status_rotate_disconnect_with_the_real_curl_against_a_stub() {
         host: "mac-1",
         os: "macOS",
         timing: Timing::default(),
+        lang: Lang::En,
     };
     let account = Account::parse(&stub.addr).unwrap();
 
@@ -397,6 +399,7 @@ fn nothing_listens_is_a_network_error_not_a_hang() {
         host: "h",
         os: "o",
         timing: Timing::default(),
+        lang: Lang::En,
     };
     let mut ui = TestUi::new(&[]);
     let out = connect(

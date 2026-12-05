@@ -13,9 +13,11 @@ use super::{
 use crate::agent::timefmt;
 use crate::agent::ui::Ui;
 use crate::connect::tame;
+use crate::lang::Lang;
 
 /// What the person reads where Wave does not (yet) have the fleet routes.
 pub const UNAVAILABLE: &str = "Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.";
+const UNAVAILABLE_EN: &str = "The fleet is not available on this Wave server yet.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetAgent {
@@ -37,23 +39,33 @@ impl FleetAgent {
         matches!(self.state.as_str(), "working" | "active")
     }
 
-    pub fn kind_de(&self) -> &'static str {
-        match self.kind.as_str() {
-            "wave" => "von Wave",
-            "own" => "eigener",
-            "hosted" => "gehostet",
-            _ => "andere Art",
+    pub fn kind_in(&self, lang: Lang) -> &'static str {
+        match (self.kind.as_str(), lang) {
+            ("wave", Lang::De) => "von Wave",
+            ("own", Lang::De) => "eigener",
+            ("hosted", Lang::De) => "gehostet",
+            (_, Lang::De) => "andere Art",
+            ("wave", Lang::En) => "from Wave",
+            ("own", Lang::En) => "own",
+            ("hosted", Lang::En) => "hosted",
+            (_, Lang::En) => "other kind",
         }
     }
 
-    pub fn state_de(&self) -> &'static str {
-        match self.state.as_str() {
-            "working" => "arbeitet",
-            "active" => "aktiv",
-            "idle" => "ruht",
-            "never" => "noch nie aktiv",
-            "stopped" => "angehalten",
-            _ => "unbekannt",
+    pub fn state_in(&self, lang: Lang) -> &'static str {
+        match (self.state.as_str(), lang) {
+            ("working", Lang::De) => "arbeitet",
+            ("active", Lang::De) => "aktiv",
+            ("idle", Lang::De) => "ruht",
+            ("never", Lang::De) => "noch nie aktiv",
+            ("stopped", Lang::De) => "angehalten",
+            (_, Lang::De) => "unbekannt",
+            ("working", Lang::En) => "working",
+            ("active", Lang::En) => "active",
+            ("idle", Lang::En) => "idle",
+            ("never", Lang::En) => "never active",
+            ("stopped", Lang::En) => "stopped",
+            (_, Lang::En) => "unknown",
         }
     }
 }
@@ -138,9 +150,10 @@ pub enum FleetErr {
 }
 
 impl FleetErr {
-    pub fn sentence(&self) -> String {
+    /// The sentence in the language of the text for people. `Other` holds a sentence that is already in the language it was made in.
+    pub fn sentence_in(&self, lang: Lang) -> String {
         match self {
-            FleetErr::Unavailable => UNAVAILABLE.to_owned(),
+            FleetErr::Unavailable => lang.pick(UNAVAILABLE, UNAVAILABLE_EN).to_owned(),
             FleetErr::Other(s) => s.clone(),
         }
     }
@@ -148,13 +161,16 @@ impl FleetErr {
 
 /// A 5xx from Wave: no number on the main line.
 const UNAVAILABLE_NOW: &str = "Wave antwortet gerade nicht. Versuche es gleich noch einmal.";
+const UNAVAILABLE_NOW_EN: &str = "Wave is not answering right now. Try again in a moment.";
 
 /// Turns what Wave refused into the fleet's words: a server without the routes (or without the read access they need) is "not yet".
-pub(super) fn refusal(f: &Fail) -> FleetErr {
+pub(super) fn refusal(f: &Fail, lang: Lang) -> FleetErr {
     match f {
         Fail::NotYet | Fail::Method => FleetErr::Unavailable,
-        Fail::Other(s) if (500..600).contains(s) => FleetErr::Other(UNAVAILABLE_NOW.to_owned()),
-        other => FleetErr::Other(other.sentence()),
+        Fail::Other(s) if (500..600).contains(s) => {
+            FleetErr::Other(lang.pick(UNAVAILABLE_NOW, UNAVAILABLE_NOW_EN).to_owned())
+        }
+        other => FleetErr::Other(other.sentence(lang)),
     }
 }
 
@@ -214,13 +230,14 @@ fn parse_approvals(v: &Value) -> Result<(u64, Vec<Approval>), Fail> {
 
 impl Reader<'_> {
     pub fn fleet(&self, ui: Option<&mut dyn Ui>) -> Result<FleetView, FleetErr> {
+        let lang = self.ctx.lang;
         let (mut s, kept) = self.session(ui).map_err(FleetErr::Other)?;
         let agents = get(self.ctx, &mut s, kept, "/v1/cli/agents")
             .and_then(|v| parse_agents(&v))
-            .map_err(|f| refusal(&f))?;
+            .map_err(|f| refusal(&f, lang))?;
         let (open, approvals) = get(self.ctx, &mut s, kept, "/v1/cli/approvals")
             .and_then(|v| parse_approvals(&v))
-            .map_err(|f| refusal(&f))?;
+            .map_err(|f| refusal(&f, lang))?;
         Ok(FleetView {
             agents,
             open,
@@ -247,32 +264,56 @@ pub fn fleet_json(f: &FleetView) -> String {
     .to_string()
 }
 
-/// One agent as a line (or two): name, kind, how it is, what it works on, the last session.
+/// One agent as a line (or two): name, kind, how it is, what it works on, the last session. German, for the menu.
 pub fn agent_line(a: &FleetAgent) -> String {
-    let mut o = format!("{} ({}) · {}", a.name, a.kind_de(), a.state_de());
+    agent_line_in(a, Lang::De)
+}
+
+/// [`agent_line`] in the language of the text for people.
+pub fn agent_line_in(a: &FleetAgent, lang: Lang) -> String {
+    let mut o = format!("{} ({}) · {}", a.name, a.kind_in(lang), a.state_in(lang));
     if let Some((room, label)) = &a.working_on {
-        match (label.is_empty(), room.is_empty()) {
-            (false, false) => o.push_str(&format!(" · arbeitet gerade an „{label}“ in {room}")),
-            (false, true) => o.push_str(&format!(" · arbeitet gerade an „{label}“")),
+        match (label.is_empty(), room.is_empty(), lang) {
+            (false, false, Lang::De) => {
+                o.push_str(&format!(" · arbeitet gerade an „{label}“ in {room}"));
+            }
+            (false, true, Lang::De) => o.push_str(&format!(" · arbeitet gerade an „{label}“")),
+            (false, false, Lang::En) => {
+                o.push_str(&format!(" · working on “{label}” in {room} right now"));
+            }
+            (false, true, Lang::En) => {
+                o.push_str(&format!(" · working on “{label}” right now"));
+            }
             _ => {}
         }
     }
     if let Some(t) = &a.last_session_at {
-        o.push_str(&format!(" · letzte Sitzung {}", timefmt::date_of(t)));
+        o.push_str(&format!(
+            " · {} {}",
+            lang.pick("letzte Sitzung", "last session"),
+            timefmt::date_of(t)
+        ));
     }
     o
 }
 
-pub fn fleet_text(f: &FleetView) -> String {
-    let mut o = format!("Flotte: {}\n", f.summary(true));
+pub fn fleet_text(f: &FleetView, lang: Lang) -> String {
+    let mut o = format!(
+        "{}: {}\n",
+        lang.pick("Flotte", "Fleet"),
+        f.summary(lang.is_de())
+    );
     if !f.agents.is_empty() {
-        o.push_str("\nAgenten:\n");
+        o.push_str(lang.pick("\nAgenten:\n", "\nAgents:\n"));
         for a in &f.agents {
-            o.push_str(&format!("  {}\n", agent_line(a)));
+            o.push_str(&format!("  {}\n", agent_line_in(a, lang)));
         }
     }
     if f.open > 0 || !f.approvals.is_empty() {
-        o.push_str("\nOffene Freigaben (entschieden wird in Wave):\n");
+        o.push_str(lang.pick(
+            "\nOffene Freigaben (entschieden wird in Wave):\n",
+            "\nOpen approvals (decided in Wave):\n",
+        ));
         for a in &f.approvals {
             o.push_str(&format!("  {}\n    {}\n", a.title, a.url));
         }
@@ -293,6 +334,8 @@ fn on_this_machine<R>(dirs: &crate::agent::dirs::Dirs, f: impl FnOnce(&Ctx<'_>) 
         host: &host.name,
         os: &host.os,
         timing: Timing::default(),
+        // the menu speaks German
+        lang: Lang::De,
     };
     f(&ctx)
 }

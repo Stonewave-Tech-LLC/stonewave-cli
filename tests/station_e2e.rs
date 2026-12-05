@@ -142,7 +142,10 @@ fn station(home: &Home, wave: &Wave, claude: &Path, work: &Path, extra: &[&str])
         .env("DEMO_KEY", KEY)
         .env("INFISICAL_TOKEN", "must-not-reach-the-run")
         .env("AWS_SECRET_ACCESS_KEY", "must-not-reach-the-run")
+        // these tests read the English sentences of the station
         .args([
+            "--lang",
+            "en",
             "agent",
             "station",
             "run",
@@ -360,7 +363,8 @@ fn without_rooms_the_station_does_not_start() {
     let o = c.output().unwrap();
     let t = text(&o);
     assert_eq!(o.status.code(), Some(2), "{t}");
-    assert!(t.contains("name the rooms to serve"), "{t}");
+    // German by default
+    assert!(t.contains("nenne die Räume"), "{t}");
     assert!(wave.seen.lock().unwrap().is_empty());
 }
 

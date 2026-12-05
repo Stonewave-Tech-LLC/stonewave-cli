@@ -189,11 +189,37 @@ fn run_without_a_key_or_with_a_missing_program_says_so_and_never_prints_a_key() 
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    // German unless English is asked for
+    assert!(
+        text(&out).contains("kein Agent verbunden"),
+        "{}",
+        text(&out)
+    );
+    let out = h
+        .command()
+        .args(["--lang", "en", "agent", "run", "--", "whatever"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
     assert!(text(&out).contains("no agent is connected"));
     h.put_key("agent-demo");
     let out = h
         .command()
         .args(["agent", "run", "--", "definitely-not-a-program-xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out).contains("nicht gefunden"), "{}", text(&out));
+    let out = h
+        .command()
+        .args([
+            "agent",
+            "--lang",
+            "en",
+            "run",
+            "--",
+            "definitely-not-a-program-xyz",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
