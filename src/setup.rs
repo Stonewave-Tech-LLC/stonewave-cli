@@ -694,7 +694,8 @@ pub fn precheck(checks: &[Check], lang: Lang) -> Outcome {
                 "lässt sich einrichten · {n} Punkte sollten angesehen werden (stonewave doctor)"
             )
         }
-        (n, Lang::En) => format!("can be set up · {n} thing(s) worth a look (stonewave doctor)"),
+        (1, Lang::En) => "can be set up · 1 thing worth a look (stonewave doctor)".to_owned(),
+        (n, Lang::En) => format!("can be set up · {n} things worth a look (stonewave doctor)"),
     })
 }
 

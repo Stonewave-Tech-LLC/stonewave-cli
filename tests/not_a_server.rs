@@ -39,7 +39,9 @@ fn os_name() -> &'static str {
     }
 }
 
-const COMMANDS: [&[&str]; 13] = [
+const COMMANDS: [&[&str]; 15] = [
+    &["connect"],
+    &["connect", "--sign-in-only"],
     &["doctor"],
     &["status"],
     &["doctor", "--health"],
@@ -129,6 +131,8 @@ fn a_wrong_command_line_is_still_exit_2_not_exit_4() {
         &["server", "bogus"],
         &["status", "--health"],
         &["setup", "--json"],
+        &["connect", "--dry-run"],
+        &["connect", "--bogus"],
     ] {
         assert_eq!(run(args).status.code(), Some(2), "{args:?}");
     }
@@ -173,14 +177,17 @@ fn the_help_and_the_exit_code_four_are_documented() {
     assert!(t.contains("4 nicht für diese Maschine"), "{t}");
     assert!(t.contains("not_linux"), "{t}");
     assert!(
-        t.contains("`status --demo` ist davon nicht betroffen"),
+        t.contains("`connect --demo` und `status --demo` sind davon nicht betroffen"),
         "{t}"
     );
     for args in [["--lang", "en", "--help"], ["--help", "--lang", "en"]] {
         let t = String::from_utf8(run(&args).stdout).unwrap();
         assert!(t.contains("4 not for this machine"), "{t}");
         assert!(t.contains("not_linux"), "{t}");
-        assert!(t.contains("`status --demo` is not affected"), "{t}");
+        assert!(
+            t.contains("`connect --demo` and `status --demo` are not affected"),
+            "{t}"
+        );
     }
     let readme =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();

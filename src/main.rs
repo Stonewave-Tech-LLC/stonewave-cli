@@ -148,9 +148,9 @@ Optionen:
   -h, --help     Diese Hilfe
   -V, --version  Version
 
-Exit-Codes von doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
+Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
-  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `status --demo` ist davon nicht betroffen: Es zeigt nur erfundene Bilder und läuft überall.
+  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und läuft überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
 Aufnahme (Screenshots und GIFs):
@@ -208,9 +208,9 @@ Options:
   -h, --help     This help
   -V, --version  Version
 
-Exit codes of doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
+Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
-  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `status --demo` is not affected: it only shows made-up screens and runs anywhere.
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` and `status --demo` are not affected: they only show made-up screens and runs anywhere.
   `stonewave update` uses 3 for \"refused\".
 
 Recording (screenshots and GIFs):
@@ -497,7 +497,10 @@ fn server_gate(args: &Args, lang: Lang) -> Option<ExitCode> {
     let schema = match args.command {
         Command::Doctor if args.health => Some(health_checks::SCHEMA),
         // `doctor` and `status` have no schema name yet
-        Command::Doctor | Command::Status | Command::Setup | Command::Revoke => None,
+        // `connect` (also `--sign-in-only`, which only proves the sign-in of a server) is for a Linux server; `connect --demo` is for any machine
+        Command::Doctor | Command::Status | Command::Setup | Command::Revoke | Command::Connect => {
+            None
+        }
         Command::ServerUpdates => Some(updates::SCHEMA),
         _ => return None,
     };

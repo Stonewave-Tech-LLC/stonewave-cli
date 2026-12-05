@@ -54,8 +54,8 @@ fn the_help_is_german_by_default_and_english_with_the_flag_anywhere() {
         assert_eq!(out(&run(args)), de, "{args:?}");
     }
     // the same commands in both languages, and the demo rule is said in both
-    assert!(de.contains("`status --demo` ist davon nicht betroffen"));
-    assert!(en.contains("`status --demo` is not affected"));
+    assert!(de.contains("`connect --demo` und `status --demo` sind davon nicht betroffen"));
+    assert!(en.contains("`connect --demo` and `status --demo` are not affected"));
 }
 
 #[test]
