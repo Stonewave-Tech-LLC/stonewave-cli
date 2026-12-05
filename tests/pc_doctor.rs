@@ -131,7 +131,6 @@ fn the_other_server_commands_still_say_exit_4() {
     for args in [
         &["doctor", "--health"][..],
         &["doctor", "--health", "--json"],
-        &["status"],
         &["setup", "--dry-run"],
         &["revoke", "--dry-run"],
         &["server", "updates"],

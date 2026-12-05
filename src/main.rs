@@ -15,6 +15,7 @@ mod logs;
 mod pc_doctor;
 mod pc_health;
 mod pc_service;
+mod pc_status;
 mod platform;
 mod realsys;
 mod redact;
@@ -117,7 +118,7 @@ Befehle:
   connect        Mit deinem Stonewave-Konto anmelden, diesen Server bei Wave eintragen und einrichten (braucht sudo). Auf einem Windows-PC trägt es den PC bei Wave ein, legt den Schlüssel nur für dein Konto ab und startet eine Hintergrundaufgabe deines Benutzers (ohne Administratorrechte): Der PC ist online, solange du in Windows angemeldet bist, meldet jede Minute seinen Zustand und nimmt nichts von Wave an
   setup          Diesen Server einrichten: Agenten-Benutzer, Agenten-SSH, Daemon, Audit-Log (braucht sudo; --dry-run schaut nur)
   revoke         Allen Agenten den Zugang zu diesem Server nehmen, auch ohne Internet (braucht sudo)
-  status         Die Leitung zu Wave, der Agenten-SSH und der letzte Gesundheitsbericht (--demo: erfundene Bilder)
+  status         Die Leitung zu Wave, der Agenten-SSH und der letzte Gesundheitsbericht; auf einem Windows-PC der Zustand dieses PCs (--demo: erfundene Bilder)
   daemon         Der Daemon auf einem verbundenen Server (der Dienst startet ihn; du tippst ihn selten). Auf einem Windows-PC ist es der Hintergrundteil: nur Gesundheitsbericht nach außen, jedes `open` von Wave wird abgelehnt
   banner         Spielt das Banner ab (eine Demo: niemand wird kontaktiert, nichts ändert sich)
   agent          Einen Coding-Agenten auf diesem Computer mit Wave verbinden: `stonewave agent --help` (connect, status, rotate, disconnect, run, station)
@@ -154,7 +155,7 @@ Optionen:
 Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
   (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). Ausnahme: Auf einem Windows-PC läuft `doctor` (auch `server check`, auch mit --json) mit eigenen Prüfungen und den Exit-Codes 0 und 1;
-  Auch `connect` (und `connect --sign-in-only`) und `daemon` laufen auf einem Windows-PC, als Anmeldung, Eintrag und Hintergrundteil des PCs. `doctor --health`, `status`, `setup`, `revoke`, `server updates`, `server logs` und `agent-shell` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle.
+  Auch `connect` (und `connect --sign-in-only`), `status` und `daemon` laufen auf einem Windows-PC, als Anmeldung, Zustand und Hintergrundteil des PCs (`status` zeigt dort Verbindung, Hintergrundaufgabe und letzten Bericht dieses PCs). `doctor --health`, `setup`, `revoke`, `server updates`, `server logs` und `agent-shell` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle.
   `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
@@ -179,7 +180,7 @@ Commands:
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo). On a Windows PC it enrols the PC with Wave, keeps the key for your account only and starts a background task of your user (no administrator rights): the PC is online while you are signed in to Windows, reports its state every minute and accepts nothing from Wave
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo)
-  status         The line to Wave, the agent SSH and the last health report (--demo: made-up screens)
+  status         The line to Wave, the agent SSH and the last health report; on a Windows PC the state of this PC (--demo: made-up screens)
   daemon         The daemon on a connected server (the service starts it; you rarely type it). On a Windows PC it is the background part: it only sends the health report out and refuses every `open` from Wave
   banner         Play the banner (a demo: nothing is contacted, nothing changes)
   agent          Connect a coding agent on this machine to Wave: `stonewave agent --help` (connect, status, rotate, disconnect, run, station)
@@ -216,7 +217,7 @@ Options:
 Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
   (with --json: \"applicable\": false, \"reason\": \"not_linux\"). Exception: on a Windows PC `doctor` (also `server check`, also with --json) runs with checks of its own and exit codes 0 and 1;
-  `connect` (and `connect --sign-in-only`) and `daemon` run on a Windows PC too, as the sign-in, enrolment and background part of the PC. `doctor --health`, `status`, `setup`, `revoke`, `server updates`, `server logs` and `agent-shell` still say exit code 4 there, and a Mac says it for all of them.
+  `connect` (and `connect --sign-in-only`), `status` and `daemon` run on a Windows PC too, as the sign-in, state and background part of the PC (`status` shows the line, the background task and the last report of this PC there). `doctor --health`, `setup`, `revoke`, `server updates`, `server logs` and `agent-shell` still say exit code 4 there, and a Mac says it for all of them.
   `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
   `stonewave update` uses 3 for \"refused\".
 
@@ -530,6 +531,8 @@ fn server_gate_in(
         // `daemon` is the background part of a Windows PC there (`daemon.rs`, PC mode); `agent-shell` is the forced command of the agent sshd
         // of a Linux server and means nothing on a PC
         Command::Daemon if platform::has_pc_daemon(os) => return None,
+        // `status` shows the state of the PC there (`pc_status.rs`); `status --demo` is let through below like everywhere
+        Command::Status if platform::has_pc_status(os) => return None,
         Command::Doctor
         | Command::Status
         | Command::Setup
@@ -766,6 +769,9 @@ fn main() -> ExitCode {
             return ExitCode::from(updates::exit_code(&areas));
         }
         Command::ServerLogs => return server_logs(&args, lang),
+        Command::Status if args.json && platform::has_pc_status(&platform::Os::current()) => {
+            return pc_status::print_json();
+        }
         Command::Status if args.json => return status::print_json(),
         Command::Daemon => return daemon::run_daemon(),
         Command::AgentShell => return daemon::run_agent_shell(),
@@ -850,6 +856,9 @@ fn main() -> ExitCode {
             )
         }
         Command::Status if args.demo => flow::status(&mut term, &host),
+        Command::Status if platform::has_pc_status(&platform::Os::current()) => {
+            pc_status::show(&mut term, &host, lang)
+        }
         Command::Status => status::show(&mut term, &host, lang),
         Command::Revoke => setup_flow::revoke(
             &mut term,
@@ -1120,19 +1129,48 @@ mod tests {
     }
 
     #[test]
+    fn status_is_not_gated_on_a_windows_pc_only() {
+        for args in [
+            &["status"][..],
+            &["status", "--json"],
+            &["server", "status"],
+            &["server", "status", "--json"],
+        ] {
+            assert_eq!(
+                gate_of(&platform::Os::Windows, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+            assert_eq!(
+                gate_of(&platform::Os::Linux, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+            let (code, out) = gate_of(&platform::Os::Mac, args);
+            assert_eq!(code, Some(4), "{args:?}");
+            assert!(out.contains("Das ist ein Mac."), "{args:?}: {out}");
+            let (code, _) = gate_of(&platform::Os::from_name("freebsd"), args);
+            assert_eq!(code, Some(4), "{args:?}");
+        }
+        // the JSON of a Mac says it is not applicable, as before
+        let (_, json) = gate_of(&platform::Os::Mac, &["status", "--json"]);
+        assert!(
+            json.contains(r#""applicable":false"#) && json.contains(r#""os":"macos""#),
+            "{json}"
+        );
+    }
+
+    #[test]
     fn everything_else_still_says_exit_4_on_a_windows_pc() {
         let win = platform::Os::Windows;
         for args in [
             &["doctor", "--health"][..],
             &["doctor", "--health", "--json"],
             &["server", "health"],
-            &["status"],
-            &["status", "--json"],
             &["setup", "--dry-run"],
             &["revoke", "--dry-run"],
             &["server", "updates"],
             &["server", "updates", "--json"],
-            &["server", "status"],
             &["server", "setup", "--dry-run"],
             &["server", "revoke", "--dry-run"],
             // the forced command of the agent sshd of a Linux server: no meaning on a PC

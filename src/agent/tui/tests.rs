@@ -44,6 +44,7 @@ fn snap() -> Snapshot {
         path_env: Some("/usr/bin".into()),
         host: "box".into(),
         server: super::start::ServerState::NotSetUp,
+        pc: None,
         sign_in: crate::agent::signin::State::NoKeychain,
         fleet: crate::agent::signin::FleetState::Unknown,
     }
@@ -3727,12 +3728,9 @@ fn not_here_sentence(os: crate::platform::Os) -> &'static str {
 }
 
 #[test]
-fn the_server_area_on_windows_and_mac_is_one_calm_page_that_starts_nothing() {
+fn the_server_area_on_a_mac_is_one_calm_page_that_starts_nothing() {
     use super::start::ServerState::{NotSetUp, SetUp};
-    for (os, platform_os) in [
-        (Os::Windows, crate::platform::Os::Windows),
-        (Os::Mac, crate::platform::Os::Mac),
-    ] {
+    for (os, platform_os) in [(Os::Mac, crate::platform::Os::Mac)] {
         // also a machine that has a set-up state keeps the calm page: the platform decides, not the folder
         for state in [NotSetUp, SetUp] {
             let mut r = Rig::start(snap_on(os, state));
@@ -3758,6 +3756,263 @@ fn the_server_area_on_windows_and_mac_is_one_calm_page_that_starts_nothing() {
             assert!(r.calls().is_empty(), "{:?}", r.calls());
         }
     }
+}
+
+// ------------------------------------------------------------------ the server area of a Windows PC (M-cli-008, part 3)
+
+use crate::pc_status::Brief;
+
+fn pc_snap(pc: Option<Brief>) -> Snapshot {
+    Snapshot {
+        os: Os::Windows,
+        pc,
+        ..snap()
+    }
+}
+
+#[test]
+fn the_server_row_of_a_pc_says_whether_it_is_online_in_both_screens_and_languages() {
+    use crate::agent::menu::{self, Lang};
+    for (brief, de, en) in [
+        (
+            Some(Brief::Online),
+            "dieser Rechner · Windows-PC · online",
+            "this computer · Windows PC · online",
+        ),
+        (
+            Some(Brief::NotConnected),
+            "dieser Rechner · Windows-PC · nicht verbunden",
+            "this computer · Windows PC · not connected",
+        ),
+        (
+            Some(Brief::Connecting),
+            "dieser Rechner · Windows-PC · verbindet",
+            "this computer · Windows PC · connecting",
+        ),
+        (
+            Some(Brief::Stopped),
+            "dieser Rechner · Windows-PC · angehalten",
+            "this computer · Windows PC · stopped",
+        ),
+        (
+            Some(Brief::CutOff),
+            "dieser Rechner · Windows-PC · von Wave getrennt",
+            "this computer · Windows PC · cut off by Wave",
+        ),
+        (
+            Some(Brief::Offline),
+            "dieser Rechner · Windows-PC · offline",
+            "this computer · Windows PC · offline",
+        ),
+        // the profile folder is not known: the old words, nothing invented
+        (
+            None,
+            "dieser Rechner · Windows-PC",
+            "this computer · Windows PC",
+        ),
+    ] {
+        let s = pc_snap(brief);
+        // the full screen
+        let screen = page(&Rig::start(s.clone()));
+        let row = screen
+            .lines()
+            .find(|l| l.contains("Server"))
+            .unwrap_or_else(|| panic!("{screen}"))
+            .trim()
+            .to_owned();
+        assert!(row.contains(de), "{row}");
+        assert!(!row.contains("nicht eingerichtet"), "{row}");
+        assert!(!screen.contains("Server-Befehle sind für Linux-Server"));
+        // the plain page, German and English
+        let plain = menu::render_start(&s, None, Lang::De);
+        assert!(plain.contains(de), "{plain}");
+        let plain_en = menu::render_start(&s, None, Lang::En);
+        assert!(plain_en.contains(en), "{plain_en}");
+        assert!(!plain_en.contains("dieser Rechner"), "{plain_en}");
+    }
+    // after a check, its note comes last, as on Linux
+    let s = pc_snap(Some(Brief::Online));
+    assert_eq!(
+        super::start::summary(
+            super::start::Area::Server,
+            &s,
+            Some("1 Warnung"),
+            crate::agent::menu::Lang::De
+        ),
+        "dieser Rechner · Windows-PC · online · 1 Warnung"
+    );
+}
+
+#[test]
+fn the_server_area_of_a_pc_offers_connect_check_and_state_and_nothing_of_linux() {
+    let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+    open_area(&mut r, 1);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    let screen = page(&r);
+    for text in [
+        "Dieser Rechner · Windows-PC · online",
+        "Verbinden …",
+        "Prüfen",
+        "Zustand",
+        "Als Befehl: stonewave connect",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    for not in [
+        "Gesundheit",
+        "Updates",
+        "Logs",
+        "Einrichten",
+        "Zugang sperren",
+        "root",
+        "sudo",
+        "Server-Befehle sind für Linux-Server",
+    ] {
+        assert!(!screen.contains(not), "{not}: {screen}");
+    }
+    assert_eq!(
+        last_line(&r),
+        "↑↓ wählen · Enter öffnen · Esc oder q zurück"
+    );
+    // the typed names of the other two
+    r.press(Key::Down);
+    assert!(page(&r).contains("Als Befehl: stonewave server check"));
+    r.press(Key::Down);
+    assert!(page(&r).contains("Als Befehl: stonewave server status"));
+    // only three rows: down again does not reach a fourth
+    r.press(Key::Down);
+    assert!(!page(&r).contains("Einrichten"));
+    assert!(r.calls().is_empty(), "nothing started: {:?}", r.calls());
+    r.keys(&[Key::Esc]);
+    assert!(is_start(&r));
+}
+
+fn pc_doctor_json() -> Vec<String> {
+    vec![r#"{"host":"office-pc","passed":true,"applicable":true,"os":"windows","checks":[{"id":"os","level":"ok","detail":"Windows 11 · build 26300"},{"id":"curl","level":"ok","detail":"curl.exe found"},{"id":"disk","level":"warn","detail":"only 900 MB free on C:"},{"id":"connected","level":"info","detail":"not connected yet"},{"id":"task","level":"info","detail":"not needed yet · this PC is not connected"}]}"#.into()]
+}
+
+#[test]
+fn check_on_a_pc_runs_doctor_and_says_it_in_german() {
+    let mut r = Rig::start(pc_snap(Some(Brief::NotConnected)));
+    r.world.capture_map = vec![("doctor --json".into(), 0, pc_doctor_json())];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, E]);
+    assert_eq!(r.calls(), ["capture doctor --json"]);
+    let screen = r.screen();
+    for text in [
+        "Prüfen: Lässt sich dieser PC verbinden?",
+        "Windows 11 · Build 26300",
+        "curl.exe ist da",
+        "nur 900 MB frei auf C:",
+        "noch nicht verbunden",
+        "noch nicht nötig · dieser PC ist nicht verbunden",
+        "Dieser PC lässt sich mit Wave verbinden.",
+        "Hintergrundaufgabe",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    for not in ["build 26300", "curl.exe found", "free on"] {
+        assert!(!screen.contains(not), "{not}: {screen}");
+    }
+    assert!(!screen.contains("lässt sich einrichten"), "{screen}");
+}
+
+fn pc_status_json(connected: bool, task: &str) -> Vec<String> {
+    vec![format!(
+        r#"{{"applicable":true,"os":"windows","readable":true,"set_up":true,"connected":{connected},"access_revoked":false,"server":{{"name":"office-pc","company":"acme"}},"line":{{"state":"connecting","detail":"timed out","ts":1,"age_s":5}},"daemon":"x","task":{{"name":"Stonewave-PC","state":"{task}"}},"agent_ssh":{{"collected":false,"reason":"r"}},"health":{{"ts":2,"age_s":20,"version":"0.5.0","metrics":{{}},"units":{{}},"checks":[{{"id":"reboot_required","level":"warn","detail":"a restart is needed to finish updates"}}]}}}}"#
+    )]
+}
+
+#[test]
+fn state_on_a_pc_runs_status_and_says_it_in_german() {
+    for (connected, task, want, verdict) in [
+        (true, "running", "läuft", "Dieser PC ist online in Wave."),
+        (
+            false,
+            "missing",
+            "fehlt · `stonewave connect` richtet sie neu ein",
+            "Dieser PC ist gerade nicht online in Wave.",
+        ),
+        (
+            false,
+            "not_running",
+            "da, läuft aber nicht",
+            "Dieser PC ist gerade nicht online in Wave.",
+        ),
+    ] {
+        let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+        r.world.capture_map = vec![("status --json".into(), 0, pc_status_json(connected, task))];
+        open_area(&mut r, 1);
+        r.keys(&[Key::Down, Key::Down, E]);
+        assert_eq!(r.calls(), ["capture status --json"]);
+        let screen = r.screen();
+        for text in [
+            "Zustand dieses PCs",
+            "office-pc · acme",
+            "Hintergrundaufgabe",
+            want,
+            "Letzter Bericht",
+            "vor 20 s",
+            "Neustart",
+            "ein Neustart ist nötig, um Updates abzuschließen",
+            verdict,
+        ] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
+        for not in ["Agent-SSH", "vertraute", "{", "restart"] {
+            assert!(!screen.contains(not), "{not}: {screen}");
+        }
+        if !connected {
+            assert!(
+                screen.contains("keine Verbindung zu Wave: keine Antwort in der Zeit"),
+                "{screen}"
+            );
+        }
+    }
+    // not connected at all: how to connect, no list of nothing
+    let mut r = Rig::start(pc_snap(Some(Brief::NotConnected)));
+    r.world.capture_map = vec![(
+        "status --json".into(),
+        0,
+        vec![r#"{"applicable":true,"os":"windows","readable":true,"set_up":false,"connected":false,"server":null,"line":null,"daemon":null,"task":null,"health":null}"#.into()],
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, E]);
+    let screen = r.screen();
+    assert!(screen.contains("noch nicht verbunden"), "{screen}");
+    assert!(screen.contains("„Verbinden“"), "{screen}");
+}
+
+#[test]
+fn connect_on_a_pc_says_what_it_does_first_and_starts_only_after_a_yes() {
+    let mut r = Rig::start(pc_snap(Some(Brief::NotConnected)));
+    open_area(&mut r, 1);
+    r.press(E);
+    let screen = r.screen();
+    for text in [
+        "Diesen PC verbinden?",
+        "keine Administrator-Rechte",
+        "nimmt nichts von Wave an",
+        "Stonewave-PC",
+        "Nein",
+        "Ja",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // Nein is the default: Enter and Esc start nothing
+    r.press(E);
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    r.keys(&[E, Key::Esc]);
+    assert!(r.world.interactive_args.is_empty());
+    // a yes starts the command itself (it asks for itself again)
+    r.keys(&[E, Key::Char('j')]);
+    assert_eq!(r.world.interactive_args, vec![vec!["connect".to_owned()]]);
+    assert!(
+        r.screen().contains("Das Verbinden ist beendet"),
+        "{}",
+        r.screen()
+    );
 }
 
 #[test]

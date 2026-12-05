@@ -7,8 +7,15 @@ mod common;
 use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    common::stonewave()
-        .args(args)
+    let mut c = common::stonewave();
+    // on a Windows PC `status` reads the files of the PC: here a profile folder with nothing in it, whatever PC the test runs on
+    if cfg!(windows) && args.contains(&"status") {
+        c.env(
+            "LOCALAPPDATA",
+            std::env::temp_dir().join("stonewave-test-no-pc-here"),
+        );
+    }
+    c.args(args)
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
         // a German or English locale changes nothing: the language is `--lang`
@@ -402,6 +409,39 @@ fn the_pc_doctor_follows_lang_on_windows() {
     assert_eq!(
         shape(&run(&["doctor", "--json"])),
         shape(&run(&["doctor", "--json", "--lang", "en"]))
+    );
+}
+
+/// On a Windows PC `status` is German by default and English with `--lang en` before or after the command, and its JSON is the same in
+/// both. (The files of a connected PC are in `tests/pc_status.rs`; here the PC has nothing, so every runner gets the same answer.)
+#[test]
+fn the_pc_status_follows_lang_on_windows() {
+    if !cfg!(windows) {
+        return;
+    }
+    let de = out(&run(&["status"]));
+    assert!(de.contains("noch nicht verbunden"), "{de}");
+    assert!(!de.contains("not connected yet"), "{de}");
+    for args in [
+        &["status", "--lang", "en"][..],
+        &["--lang", "en", "status"],
+        &["server", "status", "--lang=en"],
+    ] {
+        let en = out(&run(args));
+        assert!(
+            en.contains("not connected yet"),
+            "{args:?}
+{en}"
+        );
+        assert!(
+            !en.contains("noch nicht verbunden"),
+            "{args:?}
+{en}"
+        );
+    }
+    assert_eq!(
+        shape(&run(&["status", "--json"])),
+        shape(&run(&["status", "--json", "--lang", "en"]))
     );
 }
 

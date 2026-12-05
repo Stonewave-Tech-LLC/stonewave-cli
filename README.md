@@ -8,7 +8,7 @@ For servers it connects a company's Linux servers to [Wave](https://stonewavetec
 agent gets **safe, scoped hands** on them: short-lived SSH certificates, only the rights an admin gave, every action logged with
 the person it was done for.
 
-> **Early build.** `stonewave doctor` is read only (on a Windows PC it checks that PC; everything else of the server commands is for Linux servers). `stonewave connect` signs in with a device code, registers the
+> **Early build.** `stonewave doctor` is read only (on a Windows PC it checks that PC, and `stonewave status` shows its state; everything else of the server commands is for Linux servers). `stonewave connect` signs in with a device code, registers the
 > server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). On a Windows PC `connect` signs in, enrols the PC with Wave,
 > keeps its key for your account only and starts a background task of your user (no administrator rights): the PC is then online in Wave while you are signed in to Windows, sends a health
 > report every minute and **accepts nothing from Wave**. That whole path is tested with made-up servers and with the real Windows functions, but **not yet against the live Wave** (see below). `setup`, `revoke` and the daemon
@@ -45,7 +45,7 @@ Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.con
 `timedatectl show` and `df`, and opens one TCP connection to `account.stonewavetech.com:443` without sending
 anything. Exit code 0 means no check failed.
 
-**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `doctor`, `status` and every `server ...` command check the platform first (on a Windows PC plain `doctor`, `connect` and `daemon` are the exceptions, see below). On
+**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `doctor`, `status` and every `server ...` command check the platform first (on a Windows PC plain `doctor`, `connect`, `status` and `daemon` are the exceptions, see below). On
 anything but Linux they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
 für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
 Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
@@ -72,6 +72,15 @@ There is no root, systemd, OpenSSH, clock or firewall check on a PC. The exit co
 
 After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of your user** (from a task definition, `RunLevel LeastPrivilege`, no elevation, no administrator rights) that starts at your logon and runs a small hidden PowerShell wrapper. The wrapper starts the installed `stonewave.exe daemon` (the absolute path of the program that ran `connect`), waits 20 seconds after it ended and starts it again, and records its own process id and the daemon's (with start times, no secrets) so that `revoke` (a later step) can end exactly those two. It stops for good when the daemon exits with 78 (Wave cut the PC off), when the file `revoked` is there, and when the daemon exits with 0 after writing it. Then `connect` waits up to about 15 seconds for the line to Wave and says what is true: "Der PC ist online in Wave." (online as long as you are signed in to Windows), or that the PC is still connecting and that `stonewave doctor` shows whether the task runs. If the task cannot be made, the PC stays enrolled, the key stays, and `connect` says so calmly; run `connect` again, which then only sets up the task. A PC that is connected already is not enrolled twice: `connect` reuses the key (no sign-in) and only makes the task again (a PC that Wave cut off, marker `revoked`, is enrolled anew). If Wave has not switched server connections on for the company (error `relay_not_enabled`), `connect` says so in one sentence at enrolment, and the daemon says it (once, in its log) and in `doctor`'s `task` check when the line is refused later.
 
+**On a Windows PC, `status` runs.** `stonewave status` (also `stonewave server status`) shows the real state of this PC, in calm German (`--lang en` for English), read only: it reads the files of the PC and asks Windows whether the task `Stonewave-PC` exists, and talks to nobody. It shows, in this order:
+
+- **PC**: the name and the company from `server.json`. A PC that is not connected says "noch nicht verbunden" and that `stonewave connect` connects it.
+- **Leitung zu Wave** (the line): "verbunden seit 3 Std." (connected since), "verbindet" with the calm reason (no answer, name not found, ...), "noch nicht freigeschaltet" when Wave has not switched server connections on for the company, "angehalten" (the saved address of Wave is not usable; `connect` sets it up again), "von Wave getrennt" (cut off by Wave: the marker `revoked`; `connect` connects the PC again), "keine Meldung" when the background part has said nothing for a while (the PC was shut down or you signed out of Windows), or "der Hintergrundteil hat sich noch nicht gemeldet". The daemon writes the state of the line only when it changes, so "connected" is believed only while its report keeps coming (written at most 150 seconds ago).
+- **Hintergrundaufgabe** (the background task): running (the task is there and the daemon reported lately, or the processes recorded in the ledger are still the same processes: same id and start time), "da, läuft aber nicht" (there, not running; it starts when you sign in to Windows), or missing (`connect` makes it again). If Windows does not answer it says "unbekannt".
+- **Letzter Bericht** (the last report): how long ago, free disk, free memory, uptime, and every check of the report that is not ok (for example `Neustart: ein Neustart ist nötig, um Updates abzuschließen`). The sentences the daemon wrote in English are said in German here; one that is not known comes after "Meldung des Dienstes:".
+
+`stonewave status --json` on a Windows PC is one object with the fields of the Linux `status` where they mean the same (`stonewave`, `ts`, `readable`, `set_up`, `connected`, `access_revoked`, `server`, `line`, `daemon`, `health`), plus `"applicable": true`, `"os": "windows"` and `task` (`{"name": "Stonewave-PC", "state": "running|not_running|missing|unknown"}`). `daemon` is the task in the words of `systemctl is-active` (`active`, `inactive`, `missing`, `unknown`; `null` when the PC is not connected). A PC has no agent sshd and no admin devices, so `agent_ssh` and `trusted_devices` say `{"collected": false, "reason": ...}` instead of a state: never a made-up `active` or a count of zero. `health.metrics.load1` and `updates` are `null` (a PC has neither). No key, no token, no path of the profile; the same JSON in both languages. The exit code is 0 whenever a report could be made. `status` has no `schema` field yet, on any system.
+
 **The daemon on a Windows PC** (`stonewave daemon`, started by the task; PC mode) keeps one outbound line to Wave and does two things with it: it sends the health report once a minute, and it **refuses every `open`** with `open_failed` at once. Structurally: the PC settings have no address to connect to and room for 0 channels, so the daemon never connects locally, whatever Wave sends (on a PC another program may listen on a local port: WSL, Docker, a development server). There is no OpenSSH of ours, no agent user and no port opened on a PC. What the PC has instead of the Linux files, all in `%LOCALAPPDATA%\stonewave\`:
 
 | file | what |
@@ -84,7 +93,7 @@ After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of yo
 
 The health report of a PC has the shape of the one of a server (`docs/relay-protocol.md`), with what exists on a PC: the metrics `disk_free_mb`, `disk_total_mb`, `mem_available_mb` (`GlobalMemoryStatusEx`), `mem_total_mb`, `uptime_s` (`GetTickCount64`); no `load1` and no `updates` (nothing is faked, an unreadable value is left out); `units` is empty; the checks are the ones of `doctor` on a PC plus `reboot_required` (the two registry keys of a pending restart, opened read only) and `task`. A test builds a real frame and checks it against the rules Wave applies when it rebuilds a frame.
 
-Still exit code 4 on a Windows PC: `doctor --health`, `status`, `setup`, `revoke`, `server updates`, `server logs` (they come in the next steps) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect` and `daemon` included.
+Still exit code 4 on a Windows PC: `doctor --health`, `setup`, `revoke`, `server updates`, `server logs` (they come in the next steps) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect` and `daemon` included.
 
 **Not proven yet.** The PC path has been tested with made-up servers, the real Windows functions, a real PowerShell running the wrapper against a stand-in program, and the XML and `schtasks` arguments as text. It has **not** been run against the live Wave and **not** as a real scheduled task started by a real logon and a reboot; that waits for the Wave server (the relay must be switched on for the company) and a release check with a person at the PC. Windows 11 on x86_64 is the only system looked at.
 
@@ -97,7 +106,7 @@ Still exit code 4 on a Windows PC: `doctor --health`, `status`, `setup`, `revoke
 Still English, on purpose:
 - **What is written for later and for other programs, not for the person at the screen:** the logs (`stonewaved`, the wake log `<agent>.wake.log`), the audit log `audit.jsonl` and its event names, the generated files (service units, the wake script, the state files, the lines in `sshd_config`), and the notes a station writes for the agent (the handover note, "Station note: ..." in the room). A log that changes language with a flag could not be searched, compared or handed to someone else.
 - **Sentences that are not ours:** the error text of the system (a keychain, a file, a program that was started, the reason a process was left alone), and what Wave writes in a `message` of its own. They are shown as they came, after a German or English sentence of ours, never inside one.
-- **The daemon's own words in its state files** (`tunnel.json`, the health report): `stonewave status` says the known ones in German and shows the rest after "Meldung des Dienstes:". The same for every JSON output: one set of English keys and values, in both languages.
+- **The daemon's own words in its state files** (`tunnel.json`, the health report): `stonewave status` says the known ones in German and shows the rest after "Meldung des Dienstes:" (on a PC too: a test builds every sentence a check of a PC can make and checks that it has its German). The same for every JSON output: one set of English keys and values, in both languages.
 - **The demos** (`--demo`, `stonewave banner`), which are made for recordings.
 - **The last sentence of every refusal of `update`:** "Nichts wurde installiert." It is one fixed closing sentence, the same in both languages, so that a person or a script can rely on it (the tests pin it).
 
@@ -296,7 +305,7 @@ stonewave                      # on a terminal: the full-screen menu, starting o
 stonewave agents               # the same menu, opened on the page of the coding agents
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
-stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check` on a Windows PC, which runs)
+stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check` and `server status` on a Windows PC, which run)
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
@@ -500,7 +509,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`) |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |
 | `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon`; the line to Wave; the server key, signing and frames; the health report |
-| `src/status.rs` | `stonewave status` |
+| `src/status.rs`, `src/pc_status.rs` | `stonewave status`; on a Windows PC the state of the PC (line, task, last report) |
 | `src/b64.rs` | base64 without a dependency |
 | `src/term.rs` | terminal abilities, buffered output, raw mode, keys, recording |
 | `src/style.rs`, `src/ui.rs`, `src/banner.rs` | colours, building blocks, banner and wave animation |

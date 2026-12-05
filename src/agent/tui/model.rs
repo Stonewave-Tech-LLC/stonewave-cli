@@ -167,6 +167,8 @@ pub struct Snapshot {
     pub host: String,
     /// Whether this computer is set up as a server (read without root where possible).
     pub server: ServerState,
+    /// On a Windows PC: what its files say about its line to Wave (no program is started to find out); `None` elsewhere.
+    pub pc: Option<crate::pc_status::Brief>,
     /// Whether somebody is signed in (the plain facts from the keychain; no secret, no network).
     pub sign_in: State,
     /// What the last read of the fleet found (the menu reads it again every few seconds while the start page or the Flotte page shows).
@@ -1305,12 +1307,13 @@ impl App {
         if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
             return vec![];
         }
-        let cursor = App::move_cursor(cursor, SERVER_ENTRIES.len(), key);
+        let entries = server_entries(self.snap.os);
+        let cursor = App::move_cursor(cursor, entries.len(), key);
         self.stack.push(Screen::Server { cursor });
         if key != Key::Enter {
             return vec![];
         }
-        let entry = SERVER_ENTRIES[cursor];
+        let entry = entries[cursor];
         // what changes something, or reads what only root may read, never starts without root: the menu does not call sudo, it says the
         // exact typed command
         if entry.needs_root && !self.snap.root {
@@ -1323,11 +1326,35 @@ impl App {
         }
         let words = |a: &[&str]| -> Vec<String> { a.iter().map(|s| (*s).to_owned()).collect() };
         match entry.what {
+            // the PC is connected by the command itself, in the terminal; the menu says first what it does, and the command asks again
+            ServerWhat::Connect => {
+                self.confirm(
+                    "Diesen PC verbinden?".into(),
+                    vec![
+                        "Dieser PC wird mit Wave verbunden.".into(),
+                        String::new(),
+                        "Du meldest dich im Browser an. Dafür brauchst du keine Administrator-Rechte.".into(),
+                        "Der Schlüssel dieses PCs bleibt in deinem Profil und ist nur für dein Konto lesbar.".into(),
+                        "Danach läuft im Hintergrund eine Aufgabe deines Benutzers (`Stonewave-PC`). Sie schickt jede Minute einen Bericht nach außen und nimmt nichts von Wave an.".into(),
+                        String::new(),
+                        "Soll das Menü `stonewave connect` jetzt starten? Der Befehl fragt danach selbst noch einmal.".into(),
+                    ],
+                    Effect::Interactive {
+                        args: vec!["connect".into()],
+                    },
+                    Await::ServerRan("Das Verbinden ist beendet."),
+                );
+                vec![]
+            }
             ServerWhat::Check => self.capture(
                 entry.title,
                 words(&["doctor", "--json"]),
                 Await::Report(ReportKind::Doctor),
-                "Der Server wird geprüft …",
+                if self.snap.os == Os::Windows {
+                    "Der PC wird geprüft …"
+                } else {
+                    "Der Server wird geprüft …"
+                },
             ),
             ServerWhat::Health => self.capture(
                 entry.title,
@@ -1351,7 +1378,11 @@ impl App {
                 entry.title,
                 words(&["status", "--json"]),
                 Await::Report(ReportKind::Status),
-                "Die Leitung wird angesehen …",
+                if self.snap.os == Os::Windows {
+                    "Der Zustand wird gelesen …"
+                } else {
+                    "Die Leitung wird angesehen …"
+                },
             ),
             // the preview first: what the command itself says it would do (`--dry-run`), nothing is changed
             ServerWhat::Setup => self.capture(
@@ -2726,6 +2757,8 @@ pub fn engine_rows() -> Vec<Engine> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerWhat {
+    /// On a Windows PC only: `stonewave connect`.
+    Connect,
     Check,
     Health,
     Updates,
@@ -2806,6 +2839,43 @@ pub const SERVER_ENTRIES: [ServerEntry; 7] = [
         about: "Nimmt allen Agenten den Zugang zu diesem Server. Zuerst siehst du, was geändert würde.",
     },
 ];
+
+/// The entries of the server area of a Windows PC: only what works there. No Linux setup, no revoke (that comes with its own step).
+pub const PC_ENTRIES: [ServerEntry; 3] = [
+    ServerEntry {
+        what: ServerWhat::Connect,
+        label: crate::agent::words::SRV_CONNECT,
+        title: "Verbinden",
+        typed: "connect",
+        needs_root: false,
+        about: "Verbindet diesen PC mit Wave: Du meldest dich im Browser an, ohne Administrator-Rechte. Zuerst siehst du, was passiert.",
+    },
+    ServerEntry {
+        what: ServerWhat::Check,
+        label: crate::agent::words::SRV_CHECK,
+        title: "Prüfen",
+        typed: "check",
+        needs_root: false,
+        about: "Kann dieser PC mit Wave verbunden werden? Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Status,
+        label: crate::agent::words::SRV_STATE_PC,
+        title: "Zustand",
+        typed: "status",
+        needs_root: false,
+        about: "Ist dieser PC in Wave online, und läuft die Hintergrundaufgabe? Es wird nur gelesen.",
+    },
+];
+
+/// The entries of the server area on this system: those of a Windows PC, or the seven of a Linux server.
+pub fn server_entries(os: Os) -> &'static [ServerEntry] {
+    if os == Os::Windows {
+        &PC_ENTRIES
+    } else {
+        &SERVER_ENTRIES
+    }
+}
 
 /// How many entries the tool page offers.
 pub const TOOL_ENTRIES: usize = 2;
