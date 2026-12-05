@@ -150,7 +150,7 @@ Optionen:
 
 Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
-  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und läuft überall.
+  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
 Aufnahme (Screenshots und GIFs):
@@ -210,7 +210,7 @@ Options:
 
 Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
-  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` and `status --demo` are not affected: they only show made-up screens and runs anywhere.
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
   `stonewave update` uses 3 for \"refused\".
 
 Recording (screenshots and GIFs):
@@ -660,6 +660,11 @@ fn main() -> ExitCode {
         }
         if req.agents {
             return agent::menu::main(false, lang);
+        }
+        // a bare `stonewave` with nobody at a terminal used to fall through to `connect`. On a PC that is no server command: the plain start
+        // page is what a person who pipes it wants (exit 0), like `--plain`
+        if platform::Os::current() != platform::Os::Linux {
+            return agent::menu::start_main(lang);
         }
     }
     let args = match parse(raw, lang) {

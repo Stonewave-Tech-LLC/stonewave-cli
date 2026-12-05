@@ -146,9 +146,26 @@ pub fn frame(mode: ColorMode, crest: Option<f32>) -> Vec<String> {
     lines
 }
 
+/// Set by the agent screens: the banner then talks about connecting an agent, not about a server.
+static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`show`] for the agent screens (`agent connect`, `login`).
+pub fn show_agent(term: &mut Term) -> Result<()> {
+    AGENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = show(term);
+    AGENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
 /// What the banner says under the name: German when the run is German (`crate::ui::german`, set by the commands that speak one language).
 fn tagline() -> &'static str {
-    if crate::ui::german() {
+    if AGENT.load(std::sync::atomic::Ordering::Relaxed) {
+        if crate::ui::german() {
+            "Agent mit Wave verbinden"
+        } else {
+            "Connect an agent to Wave"
+        }
+    } else if crate::ui::german() {
         "Server einrichten für deinen Dev-Agenten"
     } else {
         "server setup for your dev agent"

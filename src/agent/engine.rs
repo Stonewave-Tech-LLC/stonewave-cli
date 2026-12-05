@@ -71,6 +71,14 @@ impl Engine {
         }
     }
 
+    /// [`Engine::label_in`] as the object of a German sentence ("ich richte einen anderen Agenten ein").
+    pub fn label_acc(self, lang: Lang) -> &'static str {
+        match self {
+            Engine::Other => lang.pick("einen anderen Agenten", "another agent"),
+            e => e.label(),
+        }
+    }
+
     /// The program on the PATH; none for `other`.
     pub fn program(self) -> Option<&'static str> {
         match self {
@@ -354,6 +362,13 @@ mod tests {
     use super::*;
 
     const URL: &str = "https://wave.test/mcp";
+
+    #[test]
+    fn the_object_form_is_grammatical_german() {
+        assert_eq!(Engine::Other.label_acc(Lang::De), "einen anderen Agenten");
+        assert_eq!(Engine::Other.label_acc(Lang::En), "another agent");
+        assert_eq!(Engine::Codex.label_acc(Lang::De), Engine::Codex.label());
+    }
 
     #[test]
     fn engine_names_round_trip() {

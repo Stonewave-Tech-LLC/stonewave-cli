@@ -9,8 +9,8 @@
 //! * macOS: `codesign --verify --strict -R=<our requirement>` and `codesign -dv`, with the Team ID pinned;
 //! * Linux: SHA-256 over HTTPS only (there is no signature on Linux builds);
 //! * the downloaded program runs once with `--version` and must say what the manifest says; only then it takes the place of this one;
-//! * never to an older version; every refusal ends with "Nichts wurde installiert.", the installers' own sentence, in both languages: the
-//!   installers say it in German, and what the installers say must stay what this says.
+//! * never to an older version; every refusal of `stonewave update` ends with "Nichts wurde installiert.": one fixed closing sentence, German in both
+//!   languages.
 //!
 //! The text for people is German unless `--lang en` is given; the JSON (`--check --json`) is the same in both: its `error` is the German
 //! sentence, so a check with `--json` always reads its errors in German.
@@ -53,9 +53,8 @@ const WINDOWS_INSTALLER: &str = include_str!("../install/cli/install.ps1.in");
 
 const EXIT_NEWER: u8 = 1;
 const EXIT_REFUSED: u8 = 3;
-/// The last sentence of every refusal. It stays German in both languages on purpose: it is one fixed closing sentence that a person or a
-/// script can rely on, and it is the sentence the installers are meant to end their refusals with too, so a refusal reads the same whichever
-/// of them says it. The tests of `update` and the help pin it.
+/// The last sentence of every refusal of `stonewave update`: one fixed closing sentence that a person or a script can rely on. It stays
+/// German in both languages on purpose. The tests of `update` and the help pin it.
 const REFUSED_END: &str = "Nichts wurde installiert.";
 
 /// The help in German, the language of the program unless `--lang en` is given. Same options and exit codes as [`HELP_EN`].
@@ -84,7 +83,7 @@ Usage: stonewave update [--check] [--json]
 Brings this program to the newest release, with the same checks as the installers
 (size and SHA-256 from the manifest; Windows: the Authenticode signature of the company;
 macOS: the Developer ID of the company's team; Linux: SHA-256 over HTTPS only).
-It never installs an older version, and every refusal ends with \"Nichts wurde installiert.\" (the installers' own sentence, German in both languages).
+It never installs an older version, and every refusal ends with \"Nichts wurde installiert.\" (one fixed closing sentence, German in both languages).
 On a server install (root, /usr/local/bin) only --check works: install.sh replaces there.
 
 Options:

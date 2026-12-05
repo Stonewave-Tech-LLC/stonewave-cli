@@ -353,10 +353,10 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     {
         ui.note(&lang.pick(
             format!(
-                "Wave hat für diesen Agenten {} eingetragen (auf der Kommandozeile stand {}): ich richte {} ein.",
-                confirmed.label_in(lang),
+                "Wave hat für diesen Agenten {} eingetragen (auf der Kommandozeile hieß es: {}): ich richte {} ein.",
+                confirmed.label_acc(lang),
                 engine.label_in(lang),
-                confirmed.label_in(lang)
+                confirmed.label_acc(lang)
             ),
             format!(
                 "Wave has {} for this agent (the command line said {}): setting up {}.",
@@ -636,9 +636,13 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     // ---- from here on the key exists: keep it before anything else
     let agent = minted.agent.key.clone();
     let key_path = ctx.dirs.key_file(&agent);
+    let mut key_warned = false;
     match write_private_file(&key_path, minted.key.expose().as_bytes(), &acl) {
         Ok(None) => {}
-        Ok(Some(w)) => ui.warn(&w),
+        Ok(Some(w)) => {
+            ui.warn(&w);
+            key_warned = true;
+        }
         Err(e) => {
             ui.fail(lang.pick(
                 "Wave hat einen Schlüssel gemacht, aber er ließ sich nicht speichern",
@@ -656,8 +660,17 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     ui.ok(
         lang.pick("Schlüssel gespeichert", "Key saved"),
         &lang.pick(
-            format!("{} · nur du kannst die Datei lesen", key_path.display()),
-            format!("{} · only you can read it", key_path.display()),
+            if key_warned {
+                // the protection could not be set (see the warning above): the row does not claim it
+                key_path.display().to_string()
+            } else {
+                format!("{} · nur du kannst die Datei lesen", key_path.display())
+            },
+            if key_warned {
+                key_path.display().to_string()
+            } else {
+                format!("{} · only you can read it", key_path.display())
+            },
         ),
     );
 

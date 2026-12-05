@@ -139,6 +139,21 @@ fn a_wrong_command_line_is_still_exit_2_not_exit_4() {
 }
 
 #[test]
+fn a_bare_stonewave_without_a_terminal_is_the_start_page_on_a_pc() {
+    // it used to fall through to `connect` (a server command); on a PC the person who pipes it wants the plain start page, exit 0
+    if cfg!(target_os = "linux") {
+        return;
+    }
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Was möchtest du tun?"),
+        "the start page: {text}"
+    );
+}
+
+#[test]
 fn the_demos_and_the_agent_area_are_for_every_machine() {
     // `status --demo` plays made-up screens; `agents --plain` is the area this program is for on a PC
     assert_eq!(
