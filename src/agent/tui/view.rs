@@ -626,8 +626,10 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
     let mut o = vec![p.heading(words::AREA_SERVER)];
     // a PC says what it is and whether it is online ("Dieser Rechner · Windows-PC · online"); a Linux server only says "Dieser Rechner"
     o.push(p.grey(&if app.snap.os == Os::Windows {
+        // the summary starts with "dieser Rechner"; the line says it with a capital
         let s = super::start::summary(Area::Server, &app.snap, None, Lang::De);
-        format!("D{}", &s[1..])
+        s.strip_prefix("dieser")
+            .map_or(s.clone(), |rest| format!("Dieser{rest}"))
     } else {
         "Dieser Rechner".to_owned()
     }));

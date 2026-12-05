@@ -48,7 +48,9 @@ impl TaskState {
         }
     }
 
-    /// The word a Linux unit has in the JSON (`systemctl is-active`), for the field `daemon` that both have.
+    /// The word a Linux unit has in the JSON (`systemctl is-active`), for the field `daemon` that both have. It is derived from the task, so
+    /// `connected: true` with `daemon: "missing"` is possible (the task was deleted while the background part still runs): `task.state` is
+    /// the exact truth on a PC (`docs/json.md`).
     fn unit_word(self) -> &'static str {
         match self {
             TaskState::Running => "active",
@@ -299,6 +301,20 @@ fn span(secs: u64, lang: Lang) -> String {
         (5400..=172_799, Lang::En) => format!("{} h", secs / 3600),
         (_, Lang::De) => format!("{} Tage", secs / 86_400),
         (_, Lang::En) => format!("{} days", secs / 86_400),
+    }
+}
+
+/// The word for a state of the line as the daemon writes it (`connected`, `connecting`, ...), in the reader's language: never the raw word.
+pub fn state_word(state: &str, lang: Lang) -> &'static str {
+    match state {
+        "connected" => lang.pick("verbunden", "connected"),
+        "connecting" => lang.pick("verbindet", "connecting"),
+        "reconnecting" => lang.pick("verbindet neu", "reconnecting"),
+        "checking" => lang.pick("prüft noch einmal", "checking again"),
+        "revoked" => lang.pick("von Wave getrennt", "cut off by Wave"),
+        "stopped" => lang.pick("angehalten", "stopped"),
+        "local" => lang.pick("nicht verbunden", "not connected"),
+        _ => lang.pick("unbekannter Zustand", "unknown state"),
     }
 }
 

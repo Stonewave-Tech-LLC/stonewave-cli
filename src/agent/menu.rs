@@ -246,13 +246,21 @@ pub fn render_start(
     o
 }
 
-/// The last line of the plain start page. On a Linux server it names the server commands; on a Windows PC or a Mac those commands only answer
-/// "not here", so the page says the calm sentence of `platform` instead (the same one `stonewave doctor` prints there).
+/// The last line of the plain start page. On a Linux server it names the server commands; on a Windows PC it names the commands of a PC; on a
+/// Mac those commands only answer "not here", so the page says the calm sentence of `platform` instead (the one `stonewave doctor` prints there).
 fn server_hint(os: crate::agent::dirs::Os, lang: Lang) -> String {
     use crate::agent::dirs::Os;
+    // a Windows PC has its own commands (`status`, `connect`, `doctor`): a true line, not "not here"
+    if os == Os::Windows {
+        return match lang {
+            Lang::De => "  Dieser PC: `stonewave status` zeigt den Zustand, `stonewave connect` verbindet ihn mit Wave, `stonewave doctor` prüft ihn.
+".to_owned(),
+            Lang::En => "  This PC: `stonewave status` shows its state, `stonewave connect` connects it to Wave, `stonewave doctor` checks it.
+".to_owned(),
+        };
+    }
     let calm = match os {
-        Os::Linux => None,
-        Os::Windows => crate::platform::Os::Windows.message_in(lang),
+        Os::Linux | Os::Windows => None,
         Os::Mac => crate::platform::Os::Mac.message_in(lang),
     };
     match calm {

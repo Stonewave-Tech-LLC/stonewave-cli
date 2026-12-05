@@ -563,7 +563,13 @@ fn pc_status(v: &Value) -> Report {
     } else {
         let why = line["detail"].as_str().unwrap_or("");
         let why = if why.is_empty() {
-            text(&line["state"])
+            // no reason written: the state in German words, never the raw English one
+            let state = line["state"].as_str().unwrap_or("");
+            if state == "connected" {
+                "seit einer Weile keine Meldung".to_owned()
+            } else {
+                crate::pc_status::state_word(state, Lang::De).to_owned()
+            }
         } else {
             text(&Value::from(crate::pc_status::reason(why, Lang::De)))
         };
@@ -592,7 +598,17 @@ fn pc_status(v: &Value) -> Report {
         rows.push(row(Mark::Open, "Letzter Bericht", "noch keiner"));
     } else {
         let age = crate::status::age_of(health["age_s"].as_u64().unwrap_or(0), 0, Lang::De);
-        rows.push(row(Mark::Ok, "Letzter Bericht", &age));
+        // an old report is no good news: the same freshness rule as the screen of `status`
+        let old = health["age_s"].as_u64().unwrap_or(0) > crate::pc_doctor::FRESH_S;
+        rows.push(if old {
+            row(
+                Mark::Warn,
+                "Letzter Bericht",
+                &format!("{age} · schon länger her, der PC meldet sich nur, solange du in Windows angemeldet bist"),
+            )
+        } else {
+            row(Mark::Ok, "Letzter Bericht", &age)
+        });
         for c in health["checks"].as_array().map_or(&[][..], Vec::as_slice) {
             let mark = match c["level"].as_str() {
                 Some("warn") => Mark::Warn,
@@ -625,6 +641,53 @@ fn pc_status(v: &Value) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pc_json(line: &str, age: u64, connected: bool) -> Vec<String> {
+        vec![format!(
+            r#"{{"os":"windows","readable":true,"set_up":true,"connected":{connected},"access_revoked":false,"server":{{"name":"p","company":"c"}},"line":{line},"task":{{"state":"running"}},"health":{{"age_s":{age},"checks":[]}}}}"#
+        )]
+    }
+
+    fn detail(r: &Report, label: &str) -> (Mark, String) {
+        let row = r.rows.iter().find(|r| r.label == label).unwrap();
+        (row.mark, row.detail.clone())
+    }
+
+    #[test]
+    fn a_pc_line_without_a_reason_is_said_in_german_never_with_a_raw_state() {
+        for (state, want) in [
+            ("connecting", "verbindet"),
+            ("reconnecting", "verbindet neu"),
+            ("checking", "prüft noch einmal"),
+            ("local", "nicht verbunden"),
+            ("stopped", "angehalten"),
+            ("connected", "seit einer Weile keine Meldung"),
+            ("whatever", "unbekannter Zustand"),
+        ] {
+            let line = format!(r#"{{"state":"{state}","detail":"","ts":1,"age_s":5}}"#);
+            let r = status(&pc_json(&line, 20, false)).unwrap();
+            let (mark, d) = detail(&r, "Leitung zu Wave");
+            assert_eq!(mark, Mark::Warn);
+            assert_eq!(d, format!("nicht verbunden ({want})"), "{state}");
+            for raw in ["connecting", "reconnecting", "checking", "whatever"] {
+                assert!(!d.contains(raw) || raw == want, "{d}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_report_of_a_pc_is_a_warning_and_a_fresh_one_is_ok() {
+        let line = r#"{"state":"connected","detail":"","ts":1,"age_s":5}"#;
+        let fresh = status(&pc_json(line, 150, true)).unwrap();
+        assert_eq!(detail(&fresh, "Letzter Bericht").0, Mark::Ok);
+        let old = status(&pc_json(line, 151, true)).unwrap();
+        let (mark, d) = detail(&old, "Letzter Bericht");
+        assert_eq!(mark, Mark::Warn);
+        assert!(
+            d.starts_with("vor 2 Min.") && d.contains("schon länger her"),
+            "{d}"
+        );
+    }
 
     fn l(s: &str) -> Vec<String> {
         vec![s.to_owned()]

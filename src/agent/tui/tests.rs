@@ -2748,15 +2748,8 @@ fn the_plain_start_page_names_the_server_commands_only_on_a_linux_server() {
         assert!(page.contains(commands), "{page}");
         assert!(page.trim_end().lines().last().unwrap().contains(commands));
     }
-    // a Windows PC or a Mac: those commands only answer "not here", so the page says the calm sentence of `platform` instead
-    for (os, de, en) in [
-        (
-            Os::Windows,
-            "Das ist ein Windows-PC.",
-            "This is a Windows PC.",
-        ),
-        (Os::Mac, "Das ist ein Mac.", "This is a Mac."),
-    ] {
+    // a Mac: those commands only answer "not here", so the page says the calm sentence of `platform` instead (a Windows PC has its own line, tested below)
+    for (os, de, en) in [(Os::Mac, "Das ist ein Mac.", "This is a Mac.")] {
         s.os = os;
         let page = render_start(&s, None, Lang::De);
         assert!(!page.contains(commands), "{page}");
@@ -3840,6 +3833,40 @@ fn the_server_row_of_a_pc_says_whether_it_is_online_in_both_screens_and_language
             crate::agent::menu::Lang::De
         ),
         "dieser Rechner · Windows-PC · online · 1 Warnung"
+    );
+}
+
+#[test]
+fn the_plain_page_on_a_pc_ends_with_true_commands_and_a_mac_keeps_the_calm_sentence() {
+    use crate::agent::menu::{self, Lang};
+    let pc = menu::render_start(&pc_snap(Some(Brief::Online)), None, Lang::De);
+    assert!(pc.contains("Dieser PC: `stonewave status`"), "{pc}");
+    assert!(pc.contains("`stonewave connect`"), "{pc}");
+    assert!(!pc.contains("Server-Befehle sind für Linux-Server"), "{pc}");
+    assert!(!pc.contains("Das ist ein Windows-PC"), "{pc}");
+    let en = menu::render_start(&pc_snap(Some(Brief::Online)), None, Lang::En);
+    assert!(
+        en.contains("This PC: `stonewave status` shows its state"),
+        "{en}"
+    );
+    assert!(!en.contains("Dieser PC"), "{en}");
+    let mac = menu::render_start(
+        &snap_on(Os::Mac, super::start::ServerState::NotSetUp),
+        None,
+        Lang::De,
+    );
+    assert!(
+        mac.contains("Das ist ein Mac. Server-Befehle sind für Linux-Server"),
+        "{mac}"
+    );
+    let linux = menu::render_start(
+        &snap_on(Os::Linux, super::start::ServerState::NotSetUp),
+        None,
+        Lang::De,
+    );
+    assert!(
+        linux.contains("Server: `stonewave server check`"),
+        "{linux}"
     );
 }
 
