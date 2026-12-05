@@ -171,8 +171,8 @@ mod tests {
 
     // ---- the rules of Wave, written down as a test.
     //
-    // Wave rebuilds a health frame field by field (wave-corporate, wave-api `relay/protocol.ts`, relayed by Captain Wave on 05.12.2026;
-    // the CLI team has not read that code):
+    // The relay's health parser rebuilds a frame field by field (rules relayed to this project on 05.12.2026; the CLI team has not
+    // read that code):
     //   * the frame is `{"t":"health","v":{...}}`; a wrong type is `400 bad_frame`
     //   * metrics survive only under the names `disk_free_mb, disk_total_mb, mem_available_mb, mem_total_mb, load1, uptime_s, updates`
     //     (this PC sends no `load1` and no `updates`)

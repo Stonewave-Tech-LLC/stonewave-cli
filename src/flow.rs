@@ -496,7 +496,7 @@ fn connect_pc_again(
     crate::ui::set_german(lang.is_de());
     let m = term.mode();
     let w = lang.pick(9, 7);
-    banner::show_pc(term)?;
+    banner::show_pc(term, lang.is_de())?;
     term.line(&kv(
         m,
         INDENT,
@@ -555,9 +555,9 @@ pub(crate) fn connect_on(
     let pc = machine.pc.is_some();
     let nothing = nothing_changed(lang, pc);
     if pc {
-        banner::show_pc(term)?;
+        banner::show_pc(term, lang.is_de())?;
     } else {
-        banner::show(term)?;
+        banner::show(term, lang.is_de())?;
     }
     term.line(&kv(
         m,
@@ -1218,7 +1218,7 @@ impl Pace for TermPace<'_> {
 
 pub fn connect(term: &mut Term, host: &Host, rng: &mut Rng) -> Result<Outcome> {
     let m = term.mode();
-    banner::show(term)?;
+    banner::show(term, crate::ui::german())?;
     term.line(&dim_note(
         m,
         "demo · this prototype changes nothing on this machine",
@@ -1643,7 +1643,7 @@ pub fn doctor(
 // ---------------------------------------------------------------- banner
 
 pub fn banner_only(term: &mut Term) -> Result<Outcome> {
-    banner::show(term)?;
+    banner::show(term, crate::ui::german())?;
     term.blank();
     term.flush()?;
     Ok(Outcome::Done)

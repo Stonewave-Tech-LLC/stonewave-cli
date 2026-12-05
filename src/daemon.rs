@@ -69,8 +69,26 @@ pub fn health_text() -> String {
 /// What `stonewave status` reads: the state of the line, written whenever it changes.
 fn write_tunnel_state_to(file: &Path, state: &str, detail: &str) {
     let v = serde_json::json!({ "state": state, "detail": detail, "ts": now_secs() });
-    if let Err(e) = write_atomic(file, &(v.to_string() + "\n")) {
-        say!("stonewaved: cannot write {}: {e}", file.display());
+    write_state_file(file, &(v.to_string() + "\n"));
+}
+
+/// Files whose last write failed and was said so: a file that cannot be written (a folder that is not there) is said once, not every
+/// minute, and again only after a write worked in between.
+static WRITE_FAILED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Writes a state file; a failure is logged the first time only.
+fn write_state_file(file: &Path, text: &str) {
+    let mut said = WRITE_FAILED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match write_atomic(file, text) {
+        Ok(()) => said.retain(|f| f != file),
+        Err(e) => {
+            if !said.iter().any(|f| f == file) {
+                said.push(file.to_owned());
+                say!("stonewaved: cannot write {}: {e}", file.display());
+            }
+        }
     }
 }
 
@@ -141,9 +159,7 @@ fn serve<T: Transport>(
     let report: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(move || {
         let text = report_text(pc);
         let wrapped = format!(r#"{{"ts":{},"health":{text}}}"#, now_secs());
-        if let Err(e) = write_atomic(&health_file, &(wrapped + "\n")) {
-            say!("stonewaved: cannot write {}: {e}", health_file.display());
-        }
+        write_state_file(&health_file, &(wrapped + "\n"));
         text
     });
 
@@ -180,6 +196,13 @@ fn serve<T: Transport>(
         Ok(a) => a,
         Err(e) => {
             say!("stonewaved: the relay address in server.json is not usable: {e}");
+            // Exit 78 makes the wrapper stop, but no marker is written (Wave did not cut this PC off): say why in the state file, so
+            // that `doctor` can tell the user how to get going again.
+            write_tunnel_state_to(
+                &m.tunnel_file,
+                pc_service::STATE_STOPPED,
+                "the relay address in server.json is not usable",
+            );
             return EXIT_REVOKED;
         }
     };
@@ -228,6 +251,8 @@ fn serve<T: Transport>(
             }
             EXIT_REVOKED
         }
+        // Exit 1 on purpose, also for `relay_not_enabled` after a successful enrol: the user's goal (this PC online) was not reached,
+        // so the wrapper starts the daemon again after 20 s and the PC goes online as soon as Wave switches the company on.
         End::Retry(_) => 1,
     }
 }
@@ -386,6 +411,59 @@ mod tests {
             &stop,
         );
         assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn an_unusable_relay_address_stops_the_line_and_says_why_without_a_marker() {
+        let dir = TempDir::new("daemon-pc-badrelay");
+        let layout = enrolled(&dir);
+        let id = Identity {
+            server_ref: REF.into(),
+            relay: "this is not an address".into(),
+            company: "Acme".into(),
+            name: "office-pc".into(),
+        };
+        std::fs::write(layout.paths().identity(), id.to_json()).unwrap();
+        let code = serve(
+            &fast(Mode::pc(layout.clone())),
+            &|_, _, _| -> Arc<Revoking> { panic!("no usable address, no connection") },
+            &AtomicBool::new(false),
+        );
+        assert_eq!(code, 78, "the wrapper stops");
+        assert!(
+            !pc_service::is_revoked(&layout),
+            "but Wave did not cut this PC off: no marker"
+        );
+        let note =
+            pc_service::TunnelNote::parse(&std::fs::read_to_string(layout.tunnel()).unwrap())
+                .unwrap();
+        assert!(note.is_stopped(), "{note:?}");
+        assert!(note.detail.contains("not usable"), "{note:?}");
+    }
+
+    #[test]
+    fn a_state_file_that_cannot_be_written_is_said_once_until_a_write_works() {
+        let dir = TempDir::new("daemon-write-once");
+        let file = dir.path().join("missing-folder").join("health.json");
+        let said = |f: &Path| {
+            WRITE_FAILED
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|x| x.as_path() == f)
+                .count()
+        };
+        write_state_file(&file, "a");
+        write_state_file(&file, "b");
+        write_state_file(&file, "c");
+        assert_eq!(said(&file), 1, "one entry, so one line in the log");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        write_state_file(&file, "d");
+        assert_eq!(
+            said(&file),
+            0,
+            "a write that works lets the next failure speak"
+        );
     }
 
     #[test]

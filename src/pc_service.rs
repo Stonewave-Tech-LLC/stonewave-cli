@@ -207,6 +207,9 @@ pub fn relay_not_enabled_line(lang: Lang) -> &'static str {
     )
 }
 
+/// The state the daemon writes when it stopped for a reason of this PC (not because Wave cut it off): no marker, but the wrapper ends.
+pub const STATE_STOPPED: &str = "stopped";
+
 /// The state of the line as the daemon wrote it into `tunnel.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelNote {
@@ -227,6 +230,11 @@ impl TunnelNote {
                 .to_owned(),
             ts: v.get("ts").and_then(Value::as_u64).unwrap_or(0),
         })
+    }
+
+    /// The daemon ended for good because of the settings of this PC (an unusable relay address); `connect` sets it up again.
+    pub fn is_stopped(&self) -> bool {
+        self.state == STATE_STOPPED
     }
 
     /// Wave refused the stream because the company has no relay switched on.
@@ -276,12 +284,15 @@ pub fn wrapper_script(u: &Unit<'_>) -> String {
         format!("$pidFile = {}", ps_quote(u.pid_file)),
         String::new(),
         "# who is running: this wrapper, and the daemon it started (ids and start times, no secrets)".to_owned(),
+        "# (a failing write of the ledger never ends the wrapper: the daemon matters more than its bookkeeping)".to_owned(),
         "function Save-State($child) {".to_owned(),
-        "  $me = Get-Process -Id $PID".to_owned(),
-        "  $o = [ordered]@{ version = 1; wrapper = [ordered]@{ pid = $PID; start = $me.StartTime.ToFileTimeUtc(); image = $me.ProcessName }; child = $child }".to_owned(),
-        "  $tmp = $pidFile + '.tmp'".to_owned(),
-        "  [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Compress -Depth 4))".to_owned(),
-        "  Move-Item -Force -LiteralPath $tmp -Destination $pidFile".to_owned(),
+        "  try {".to_owned(),
+        "    $me = Get-Process -Id $PID".to_owned(),
+        "    $o = [ordered]@{ version = 1; wrapper = [ordered]@{ pid = $PID; start = $me.StartTime.ToFileTimeUtc(); image = $me.ProcessName }; child = $child }".to_owned(),
+        "    $tmp = $pidFile + '.tmp'".to_owned(),
+        "    [IO.File]::WriteAllText($tmp, ($o | ConvertTo-Json -Compress -Depth 4))".to_owned(),
+        "    Move-Item -Force -LiteralPath $tmp -Destination $pidFile".to_owned(),
+        "  } catch { }".to_owned(),
         "}".to_owned(),
         String::new(),
         "Save-State $null".to_owned(),
@@ -957,6 +968,19 @@ exit /b {first}
             let rec = winproc::parse_pid_file(&fs::read_to_string(l.pids()).unwrap()).unwrap();
             assert!(rec.wrapper.pid > 4);
             assert!(rec.child.is_none());
+        }
+
+        #[test]
+        fn a_ledger_that_cannot_be_written_does_not_end_the_wrapper() {
+            let dir = TempDir::new("pc-wrapper-ledger");
+            let (exe, counter) = fake_daemon(&dir, 78, 78);
+            let (l, script) = write_wrapper(&dir, &exe);
+            // a folder where the ledger's temporary file should be: every write of the ledger fails
+            fs::create_dir_all(format!("{}.tmp", l.pids().display())).unwrap();
+            let code = run_wrapper(&script, Duration::from_secs(60));
+            assert_eq!(code, Some(0), "the wrapper ran to its own end");
+            assert_eq!(starts(&counter), 1, "the daemon was started all the same");
+            assert!(!l.pids().exists(), "and no ledger was written");
         }
 
         #[test]

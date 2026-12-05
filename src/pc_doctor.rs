@@ -234,6 +234,11 @@ fn task(p: &dyn Probe) -> Finding {
             crate::pc_service::relay_not_enabled_line(crate::lang::Lang::En),
             crate::pc_service::relay_not_enabled_line(crate::lang::Lang::De),
         ),
+        Some(n) if n.is_stopped() => found(
+            Level::Warn,
+            "the line to Wave has stopped (the address of Wave saved on this PC is not usable) · run `stonewave connect` to set it up again",
+            "die Verbindung zu Wave ist angehalten (die auf diesem PC gespeicherte Adresse von Wave ist nicht nutzbar) · starte `stonewave connect`, um sie neu einzurichten",
+        ),
         Some(n) if matches!(n.state.as_str(), "connecting" | "connected") && fresh(n.ts) => found(
             Level::Info,
             "the background task is there · it is connecting to Wave",
@@ -1031,6 +1036,22 @@ mod tests {
         let (l, en, _) = task_of(&tasked());
         assert_eq!(l, Level::Info);
         assert!(en.contains("no report from it yet"), "{en}");
+
+        // the daemon stopped because of the address saved on this PC: the way out is `connect`
+        let mut p = tasked();
+        p.tunnel = Some(
+            r#"{"state":"stopped","detail":"the relay address in server.json is not usable","ts":9990}"#,
+        );
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Warn);
+        assert!(
+            en.contains("stopped") && en.contains("stonewave connect"),
+            "{en}"
+        );
+        assert!(
+            de.contains("angehalten") && de.contains("stonewave connect"),
+            "{de}"
+        );
 
         // Wave refuses the company: the calm sentence, no code
         let mut p = tasked();
