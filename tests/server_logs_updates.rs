@@ -3,10 +3,12 @@
 //! These run on any machine, also one without `journalctl` or `apt` (a laptop): what cannot be read is said, never an error. The strict
 //! checks of the unit name and the time, and the refusals of the agent shell, are checked here from the outside.
 
-use std::process::{Command, Output};
+mod common;
+
+use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .args(args)
         .env("NO_COLOR", "1")
         .env_remove("SSH_ORIGINAL_COMMAND")
@@ -195,7 +197,7 @@ fn the_help_names_the_new_commands() {
 }
 
 fn agent_shell(asked: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .arg("agent-shell")
         .env("SSH_ORIGINAL_COMMAND", asked)
         .env_remove("SSH_USER_AUTH")
@@ -230,7 +232,6 @@ fn the_agent_shell_refuses_what_it_does_not_know_and_prints_no_log_line() {
 #[cfg(unix)]
 mod auth_file {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
 
     fn b64(data: &[u8]) -> String {
         const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -282,7 +283,7 @@ mod auth_file {
     }
 
     fn call(auth: Option<&str>, roles: &str, dir: &std::path::Path) -> (Option<i32>, String) {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
+        let mut c = super::common::stonewave();
         c.arg("agent-shell")
             .env("SSH_ORIGINAL_COMMAND", "logs")
             .env(

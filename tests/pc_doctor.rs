@@ -3,10 +3,12 @@
 //! and a failed check may make the exit code 1.) The checks themselves are tested with made-up PCs in `src/pc_doctor.rs`.
 #![cfg(windows)]
 
-use std::process::{Command, Output};
+mod common;
+
+use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .args(args)
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
@@ -115,7 +117,6 @@ fn the_other_server_commands_still_say_exit_4() {
         &["status"],
         &["setup", "--dry-run"],
         &["revoke", "--dry-run"],
-        &["connect"],
         &["server", "updates"],
         &["server", "logs"],
     ] {

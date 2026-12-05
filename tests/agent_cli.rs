@@ -1,6 +1,8 @@
 //! `stonewave agent ...` as a person or a script sees it: the real binary, a temporary home folder given to the child process
 //! through its own environment (the test process' environment is never changed, the real home folder is never touched).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -30,7 +32,7 @@ impl Home {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_stonewave"));
+        let mut c = common::stonewave();
         c.env("HOME", &self.0)
             .env("USERPROFILE", &self.0)
             .env("APPDATA", self.0.join("roaming"))
@@ -39,8 +41,6 @@ impl Home {
             .env_remove("XDG_STATE_HOME")
             .env_remove("CODEX_HOME")
             .env_remove("NO_COLOR")
-            .env_remove("STONEWAVE_ACCOUNT_URL")
-            .env_remove("STONEWAVE_WAVE_URL")
             .env_remove("WAVE_AGENT_KEY");
         c
     }
@@ -240,7 +240,7 @@ fn connect_with_a_missing_engine_program_stops_before_any_network_and_writes_not
             "--engine",
             "grok",
             "--account",
-            "http://127.0.0.1:1",
+            &common::loopback("http://127.0.0.1:1"),
         ])
         .output()
         .unwrap();
@@ -266,7 +266,7 @@ fn connect_with_a_missing_engine_program_stops_before_any_network_and_writes_not
             "--engine",
             "grok",
             "--account",
-            "http://127.0.0.1:1",
+            &common::loopback("http://127.0.0.1:1"),
         ])
         .output()
         .unwrap();

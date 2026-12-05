@@ -2,10 +2,12 @@
 //! never changes. The real binary is run. What the server commands print depends on the system (on a Windows PC or a Mac they print the
 //! calm line, see `not_a_server.rs`), so the Linux-only parts return early elsewhere.
 
-use std::process::{Command, Output};
+mod common;
+
+use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stonewave"))
+    common::stonewave()
         .args(args)
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
@@ -215,7 +217,7 @@ fn the_json_of_the_agent_side_commands_does_not_depend_on_the_language() {
     let home = std::env::temp_dir().join(format!("swlang-home-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let run_home = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_stonewave"))
+        common::stonewave()
             .args(args)
             .env("HOME", &home)
             .env("USERPROFILE", &home)

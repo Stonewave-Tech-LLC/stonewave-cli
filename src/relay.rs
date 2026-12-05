@@ -161,6 +161,18 @@ impl Paths {
             dir: PathBuf::from(crate::setup::VAR_LIB),
         }
     }
+    /// The folder of a Windows PC under its `%LOCALAPPDATA%`: `<local>\stonewave\server`. Never `%APPDATA%`, which roams to other machines.
+    pub fn pc_in(local_app_data: &Path) -> Paths {
+        Paths {
+            dir: local_app_data.join("stonewave").join("server"),
+        }
+    }
+
+    /// [`Paths::pc_in`] for the current user; `None` when `LOCALAPPDATA` is not set to an absolute path.
+    pub fn pc() -> Option<Paths> {
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        local.is_absolute().then(|| Paths::pc_in(&local))
+    }
     pub fn seed(&self) -> PathBuf {
         self.dir.join(SEED_FILE)
     }
@@ -239,6 +251,32 @@ pub fn save(paths: &Paths, key: &ServerKey, id: &Identity) -> std::io::Result<()
     }
     write_private(&paths.seed(), &(key.seed_text() + "\n"))?;
     write_private(&paths.identity(), &id.to_json())
+}
+
+/// [`save`] for a PC: the folder and both files are for the current user only. On Windows that is done with `icacls` (SYSTEM and the
+/// Administrators group are taken out too), elsewhere with the mode bits. Unlike the key of an agent, a file that could not be
+/// locked down is an error: this key lets a machine speak for the company.
+pub fn save_private(
+    paths: &Paths,
+    key: &ServerKey,
+    id: &Identity,
+    acl: &crate::agent::key::Acl<'_>,
+) -> std::io::Result<()> {
+    use crate::agent::key::{ensure_private_dir, write_private_file};
+    ensure_private_dir(&paths.dir, acl)?;
+    let files = [
+        (paths.seed(), key.seed_text() + "\n"),
+        (paths.identity(), id.to_json()),
+    ];
+    for (path, text) in &files {
+        if let Some(warning) = write_private_file(path, text.as_bytes(), acl)? {
+            // fail closed: a key file that could not be locked down is not left lying there
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(paths.seed());
+            return Err(std::io::Error::other(warning));
+        }
+    }
+    Ok(())
 }
 
 pub fn load(paths: &Paths) -> Option<(ServerKey, Identity)> {
@@ -522,6 +560,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_pc_keeps_its_key_in_a_folder_of_its_own_under_the_local_app_data() {
+        let local = std::env::temp_dir().join("sw-local");
+        let paths = Paths::pc_in(&local);
+        assert_eq!(paths.dir, local.join("stonewave").join("server"));
+        assert_eq!(paths.seed(), paths.dir.join("server.key"));
+        assert_eq!(paths.identity(), paths.dir.join("server.json"));
+    }
+
+    #[test]
+    fn save_private_writes_both_files_for_the_current_user_and_loads_again() {
+        use crate::agent::exec::fake::Fake;
+        use crate::agent::key::Acl;
+        let local =
+            std::env::temp_dir().join(format!("sw-test-{}", b64::encode_url(&random_bytes::<6>())));
+        let paths = Paths::pc_in(&local);
+        let fake = Fake::new(&[]);
+        let acl = Acl {
+            exec: &fake,
+            user: "TESTPC\\ada",
+        };
+        let key = ServerKey::generate();
+        let id = Identity {
+            server_ref: REF.into(),
+            relay: "https://r.example".into(),
+            company: "acme".into(),
+            name: "office-pc".into(),
+        };
+        save_private(&paths, &key, &id, &acl).unwrap();
+        let (k2, i2) = load(&paths).unwrap();
+        assert_eq!(k2.public_b64u(), key.public_b64u());
+        assert_eq!(i2, id);
+        // a new connect replaces them
+        let key2 = ServerKey::generate();
+        save_private(&paths, &key2, &id, &acl).unwrap();
+        assert_eq!(load(&paths).unwrap().0.public_b64u(), key2.public_b64u());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&paths.seed()), 0o600);
+            assert_eq!(mode(&paths.identity()), 0o600);
+            assert_eq!(mode(&paths.dir), 0o700);
+        }
+        // on Windows the rights are set by icacls for the user, never for anybody else
+        for l in fake.lines() {
+            assert!(l.contains("TESTPC\\ada:"), "{l}");
+            assert!(l.contains("/remove:g *S-1-5-18 *S-1-5-32-544"), "{l}");
+        }
+        let _ = std::fs::remove_dir_all(local);
+    }
+
+    /// A key file that `icacls` could not lock down is not left behind (Windows: the only system where the file step can fail).
+    #[cfg(windows)]
+    #[test]
+    fn a_key_that_could_not_be_locked_down_is_deleted() {
+        use crate::agent::exec::fake::{Fake, failed};
+        use crate::agent::key::Acl;
+        let local =
+            std::env::temp_dir().join(format!("sw-test-{}", b64::encode_url(&random_bytes::<6>())));
+        let paths = Paths::pc_in(&local);
+        // the folder works, the files do not
+        let fake = Fake::new(&[]).with(|_, a| {
+            (!a.iter().any(|x| x.contains("(OI)(CI)"))).then(|| failed("access denied"))
+        });
+        let acl = Acl {
+            exec: &fake,
+            user: "TESTPC\\ada",
+        };
+        let id = Identity {
+            server_ref: REF.into(),
+            relay: "https://r.example".into(),
+            company: "acme".into(),
+            name: "office-pc".into(),
+        };
+        let e = save_private(&paths, &ServerKey::generate(), &id, &acl).unwrap_err();
+        assert!(e.to_string().contains("icacls"), "{e}");
+        assert!(!paths.seed().exists(), "no key file is left");
+        assert!(!paths.identity().exists());
+        let _ = std::fs::remove_dir_all(local);
+    }
     #[test]
     fn frames_from_wave_are_parsed_strictly() {
         assert_eq!(

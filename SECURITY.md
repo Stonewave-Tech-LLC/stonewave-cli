@@ -55,7 +55,7 @@ This tool will give software agents scoped access to servers, so we take reports
 - `agent connect` signs in with a device code (`purpose: "agent"`), then asks Wave once for the agent's key
   (`POST /v1/agent-connect/mint`, with the sign-in token as Bearer). The key comes back in that answer only. It is written to
   `<config>/wave/<agent>.key` (on Windows `%LOCALAPPDATA%\wave`, never the roaming `%APPDATA%`, so nothing secret roams to other machines; folder 0700, file 0600, atomically through a temporary file created exclusively and without
-  following links; on Windows only your account has access, set with `icacls`) and nowhere else: it is not printed, not put into a
+  following links; on Windows only your account is in the access list, set with `icacls`, which also removes SYSTEM and the Administrators group explicitly; the key of a PC enrolled with `connect` is kept the same way in `%LOCALAPPDATA%\stonewave\server`) and nowhere else: it is not printed, not put into a
   command line, an engine's configuration, the state file, a service file or a log, and every text that is shown is filtered for
   anything shaped like a key (`wak_...`). Claude Code and Grok are given the header `Authorization: Bearer ${WAVE_AGENT_KEY}` and Codex
   `bearer_token_env_var = "WAVE_AGENT_KEY"`, so the engine reads the key from its environment; `agent run` sets that variable for one

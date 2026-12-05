@@ -55,7 +55,8 @@ impl Host {
             name: name
                 .or_else(read_hostname)
                 .unwrap_or_else(|| "this-server".into()),
-            os: os.unwrap_or_else(read_os),
+            // Wave cuts the system name at 80 characters; send what fits
+            os: cut(os.unwrap_or_else(read_os), MAX_OS_CHARS),
             user: user
                 .or_else(|| env_nonempty("USER"))
                 .or_else(|| env_nonempty("USERNAME"))
@@ -65,6 +66,17 @@ impl Host {
 
     fn is_root(&self) -> bool {
         self.user == "root"
+    }
+}
+
+/// How long the system name may be that is sent to Wave.
+const MAX_OS_CHARS: usize = 80;
+
+fn cut(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        s
+    } else {
+        s.chars().take(max).collect()
     }
 }
 
@@ -87,6 +99,10 @@ fn read_os() -> String {
         && let Some(os) = parse_os_release(&text)
     {
         return os;
+    }
+    // a Windows PC says which one it is ("Windows 11 (26300)"), read the way the doctor reads it
+    if let Some(v) = crate::pc_doctor::sys::windows_version() {
+        return v.label();
     }
     match std::env::consts::OS {
         "linux" => "Linux",
@@ -323,6 +339,26 @@ fn relay_trouble(e: &ConnectError, lang: Lang) -> String {
     }
 }
 
+/// "Nothing was changed on this server (or PC)."
+fn nothing_changed(lang: Lang, pc: bool) -> &'static str {
+    match (pc, lang.is_de()) {
+        (true, true) => "Auf diesem PC wurde nichts geändert.",
+        (true, false) => "Nothing was changed on this PC.",
+        (false, true) => "Auf diesem Server wurde nichts geändert.",
+        (false, false) => "Nothing was changed on this server.",
+    }
+}
+
+/// What Wave says when the relay is not switched on for the company (HTTP 403, error `relay_not_enabled`): one calm sentence, no code.
+pub(crate) const RELAY_NOT_ENABLED: &str = "relay_not_enabled";
+
+fn relay_not_enabled_text(lang: Lang) -> &'static str {
+    lang.pick(
+        "Deine Firma hat Server-Verbindungen bei Wave noch nicht eingeschaltet. Es wurde nichts geändert; frag bitte bei Stonewave nach.",
+        "Your company does not have server connections switched on at Wave yet. Nothing was changed; please ask Stonewave.",
+    )
+}
+
 /// What `connect` changes on this machine, in one place so a test can put a made-up server there.
 pub(crate) struct Machine<'a> {
     pub sys: &'a dyn setup::Sys,
@@ -330,6 +366,9 @@ pub(crate) struct Machine<'a> {
     pub paths: relay::Paths,
     /// The system checks the first setup step looks at.
     pub checks: &'a dyn Fn() -> Vec<crate::doctor::Check>,
+    /// `Some` on a Windows PC ("PC mode"): there is no root and no setup. The key and the identity go to `paths`, locked to the current
+    /// user with this [`Acl`](crate::agent::key::Acl), and `sys` and `checks` are never used.
+    pub pc: Option<crate::agent::key::Acl<'a>>,
 }
 
 pub fn connect_real(
@@ -341,10 +380,58 @@ pub fn connect_real(
     lang: Lang,
 ) -> Result<Outcome> {
     let sys = crate::realsys::RealSys;
+    if crate::platform::has_pc_connect(&crate::platform::Os::current()) {
+        return connect_pc(term, host, account, http, enrol, lang, &sys);
+    }
     let machine = Machine {
         sys: &sys,
         paths: relay::Paths::system(),
         checks: &|| crate::doctor::run_all(&crate::doctor::SYSTEM),
+        pc: None,
+    };
+    connect_on(term, host, account, http, enrol, lang, &machine)
+}
+
+/// `connect` on a Windows PC: the same sign-in and enrolment, then the key and identity go to `%LOCALAPPDATA%\stonewave\server`, for the
+/// current user only. No root, no users, no sshd, no service (that is the next step).
+fn connect_pc(
+    term: &mut Term,
+    host: &Host,
+    account: &Account,
+    http: &dyn Http,
+    enrol: Option<&Enrol<'_>>,
+    lang: Lang,
+    sys: &dyn setup::Sys,
+) -> Result<Outcome> {
+    let Some(paths) = relay::Paths::pc() else {
+        return fail(
+            term,
+            lang.pick(
+                "Der Ordner für deine Programmdaten ist nicht bekannt",
+                "The folder for your program data is not known",
+            ),
+            lang.pick(
+                "LOCALAPPDATA ist nicht gesetzt.",
+                "LOCALAPPDATA is not set.",
+            ),
+            lang.pick(
+                "Auf diesem PC wurde nichts geändert.",
+                "Nothing was changed on this PC.",
+            ),
+        );
+    };
+    let user = crate::agent::dirs::Dirs::system()
+        .map(|d| d.win_user)
+        .unwrap_or_default();
+    let exec = crate::agent::exec::System;
+    let machine = Machine {
+        sys,
+        paths,
+        checks: &Vec::new,
+        pc: Some(crate::agent::key::Acl {
+            exec: &exec,
+            user: &user,
+        }),
     };
     connect_on(term, host, account, http, enrol, lang, &machine)
 }
@@ -363,11 +450,13 @@ pub(crate) fn connect_on(
     let m = term.mode();
     let w = lang.pick(9, 7);
     let wd = lang.pick(8, 6);
-    let nothing = lang.pick(
-        "Auf diesem Server wurde nichts geändert.",
-        "Nothing was changed on this server.",
-    );
-    banner::show(term)?;
+    let pc = machine.pc.is_some();
+    let nothing = nothing_changed(lang, pc);
+    if pc {
+        banner::show_pc(term)?;
+    } else {
+        banner::show(term)?;
+    }
     term.line(&kv(
         m,
         INDENT,
@@ -404,10 +493,17 @@ pub(crate) fn connect_on(
     term.line(&heading(
         m,
         &m.fg(pal::CYAN, "●"),
-        lang.pick(
-            "Im Browser anmelden, um diesen Server zu verbinden",
-            "Sign in to connect this server",
-        ),
+        if pc {
+            lang.pick(
+                "Im Browser anmelden, um diesen PC zu verbinden",
+                "Sign in to connect this PC",
+            )
+        } else {
+            lang.pick(
+                "Im Browser anmelden, um diesen Server zu verbinden",
+                "Sign in to connect this server",
+            )
+        },
     ));
     term.line(&kv(
         m,
@@ -494,10 +590,17 @@ pub(crate) fn connect_on(
                     "{DETAIL}{}",
                     m.fg(
                         pal::GREY,
-                        lang.pick(
-                            "Nur angemeldet: Auf diesem Server wurde nichts geändert, und die Anmeldung wurde nicht gespeichert.",
-                            "Sign-in only: nothing was changed on this server, and the sign-in was not saved."
-                        )
+                        if pc {
+                            lang.pick(
+                                "Nur angemeldet: Auf diesem PC wurde nichts geändert, und die Anmeldung wurde nicht gespeichert.",
+                                "Sign-in only: nothing was changed on this PC, and the sign-in was not saved.",
+                            )
+                        } else {
+                            lang.pick(
+                                "Nur angemeldet: Auf diesem Server wurde nichts geändert, und die Anmeldung wurde nicht gespeichert.",
+                                "Sign-in only: nothing was changed on this server, and the sign-in was not saved.",
+                            )
+                        }
                     )
                 ));
                 term.flush()?;
@@ -528,10 +631,17 @@ pub(crate) fn connect_on(
                 "{DETAIL}{}",
                 m.fg(
                     pal::GREY,
-                    lang.pick(
-                        "Starte `sudo stonewave connect` noch einmal, dann bekommst du einen neuen Code. Es wurde nichts geändert.",
-                        "Run `sudo stonewave connect` again for a new code. Nothing was changed."
-                    )
+                    if pc {
+                        lang.pick(
+                            "Starte `stonewave connect` noch einmal, dann bekommst du einen neuen Code. Es wurde nichts geändert.",
+                            "Run `stonewave connect` again for a new code. Nothing was changed.",
+                        )
+                    } else {
+                        lang.pick(
+                            "Starte `sudo stonewave connect` noch einmal, dann bekommst du einen neuen Code. Es wurde nichts geändert.",
+                            "Run `sudo stonewave connect` again for a new code. Nothing was changed.",
+                        )
+                    }
                 )
             ));
             term.flush()?;
@@ -560,18 +670,29 @@ fn enrol_and_set_up(
             format!("Connect {} to {company}?", host.name),
         ),
     ));
-    let lines: [&str; 3] = lang.pick(
-        [
+    let pc = machine.pc.is_some();
+    let lines: [&str; 3] = match (pc, lang.is_de()) {
+        (false, true) => [
             "Das macht einen Schlüssel für diesen Server und meldet ihn bei Wave an. Danach richtet es den Agenten-Benutzer,",
             "einen SSH-Zugang, der nur von diesem Server selbst erreichbar ist, den Stonewave-Dienst und das Protokoll ein (siehe `stonewave setup --dry-run`).",
             "Der Dienst baut die Verbindung nur nach außen auf. Neue Server starten mit reinen Leserechten für den Agenten.",
         ],
-        [
+        (false, false) => [
             "Makes a key for this server and registers it with Wave, then sets up the agent user,",
             "a localhost-only SSH, the daemon and the audit log (see `stonewave setup --dry-run`).",
             "The daemon only connects outbound. New servers start with read-only rights for the agent.",
         ],
-    );
+        (true, true) => [
+            "Das macht einen Schlüssel für diesen PC und trägt ihn bei Wave ein. Der Schlüssel liegt nur für dein Konto in deinem Benutzerordner;",
+            "dafür braucht es keine Administratorrechte, und es wird nichts installiert und kein Dienst eingerichtet.",
+            "Online ist der PC damit noch nicht: Der Hintergrunddienst dafür kommt mit dem nächsten Schritt.",
+        ],
+        (true, false) => [
+            "Makes a key for this PC and enrols it with Wave. The key is kept for your account only, in your user folder;",
+            "this needs no administrator rights, and nothing is installed and no service is set up.",
+            "The PC is not online yet: the background service for that comes with the next step.",
+        ],
+    };
     for line in lines {
         term.line(&format!("{DETAIL}{}", m.fg(pal::GREY, line)));
     }
@@ -610,38 +731,72 @@ fn enrol_and_set_up(
         &host.os,
     ) {
         Ok(e) => e,
+        Err(ConnectError::Server(code)) if code == RELAY_NOT_ENABLED => {
+            term.line(&format!(
+                "{INDENT}{} {}",
+                m.fg_bold(pal::RED, "✗"),
+                m.bold(relay_not_enabled_text(lang))
+            ));
+            term.flush()?;
+            return Ok(Outcome::Failed);
+        }
         Err(e) => {
             return fail(
                 term,
-                lang.pick(
-                    "Wave hat diesen Server nicht angenommen",
-                    "Wave did not accept this server",
-                ),
+                if pc {
+                    lang.pick(
+                        "Wave hat diesen PC nicht angenommen",
+                        "Wave did not accept this PC",
+                    )
+                } else {
+                    lang.pick(
+                        "Wave hat diesen Server nicht angenommen",
+                        "Wave did not accept this server",
+                    )
+                },
                 &relay_trouble(&e, lang),
-                lang.pick(
-                    "Auf diesem Server wurde nichts geändert.",
-                    "Nothing was changed on this server.",
-                ),
+                nothing_changed(lang, pc),
             );
         }
     };
-    if let Err(e) = relay::save(&machine.paths, &key, &enrolled.identity) {
+    let saved = match &machine.pc {
+        Some(acl) => relay::save_private(&machine.paths, &key, &enrolled.identity, acl),
+        None => relay::save(&machine.paths, &key, &enrolled.identity),
+    };
+    if let Err(e) = saved {
         term.line(&format!(
             "{INDENT}{} {}",
             m.fg_bold(pal::RED, "✗"),
-            m.bold(lang.pick(
-                "Der Schlüssel des Servers ließ sich nicht speichern",
-                "Could not save the server key"
-            ))
+            m.bold(if pc {
+                lang.pick(
+                    "Der Schlüssel dieses PCs ließ sich nicht speichern",
+                    "Could not save the key of this PC",
+                )
+            } else {
+                lang.pick(
+                    "Der Schlüssel des Servers ließ sich nicht speichern",
+                    "Could not save the server key",
+                )
+            })
         ));
         term.line(&format!(
             "{DETAIL}{}",
             m.fg(
                 pal::GREY,
-                &lang.pick(
-                    format!("{e} · der Server ist bei Wave angemeldet; starte connect noch einmal"),
-                    format!("{e} · the server is registered at Wave; run connect again")
-                )
+                &match (pc, lang.is_de()) {
+                    (true, true) => format!(
+                        "{e} · es wurde kein Schlüssel auf diesem PC abgelegt; der PC ist aber bei Wave eingetragen, starte connect noch einmal"
+                    ),
+                    (true, false) => format!(
+                        "{e} · no key was left on this PC, but the PC is registered at Wave; run connect again"
+                    ),
+                    (false, true) => format!(
+                        "{e} · der Server ist bei Wave angemeldet; starte connect noch einmal"
+                    ),
+                    (false, false) => format!(
+                        "{e} · the server is registered at Wave; run connect again"
+                    ),
+                }
             )
         ));
         term.flush()?;
@@ -655,6 +810,10 @@ fn enrol_and_set_up(
             enrolled.identity.name, enrolled.identity.company, enrolled.status
         ),
     ));
+
+    if pc {
+        return pc_enrolled(term, machine, lang);
+    }
 
     let cfg = setup::Config {
         lang,
@@ -740,6 +899,35 @@ fn enrol_and_set_up(
             Ok(Outcome::Failed)
         }
     }
+}
+
+/// The end of `connect` on a PC: the key is stored, and that is all there is for now (the background service is the next step).
+fn pc_enrolled(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outcome> {
+    let m = term.mode();
+    term.blank();
+    term.line(&format!(
+        "{INDENT}{}",
+        m.fg_bold(
+            pal::GREEN,
+            lang.pick(
+                "Der PC ist in Wave eingetragen. Online geht er mit dem nächsten Schritt.",
+                "This PC is enrolled in Wave. It goes online with the next step."
+            )
+        )
+    ));
+    let dir = machine.paths.dir.display().to_string();
+    term.line(&format!(
+        "{DETAIL}{}",
+        m.fg(
+            pal::GREY,
+            &lang.pick(
+                format!("Der Schlüssel liegt nur für dein Konto in {dir}."),
+                format!("The key is kept for your account only, in {dir}.")
+            )
+        )
+    ));
+    term.flush()?;
+    Ok(Outcome::Done)
 }
 
 fn fail(term: &mut Term, what: &str, detail: &str, nothing: &str) -> Result<Outcome> {
@@ -1366,6 +1554,7 @@ mod tests {
                 dir: dir.path().join("lib"),
             },
             checks: &good_checks,
+            pc: None,
         };
         let account_http = FakeHttp::new(account);
         let relay_http = FakeHttp::new(relay_replies);
@@ -1560,5 +1749,304 @@ mod tests {
             assert!(!de.contains(w), "{w:?} in:\n{de}");
         }
         let _ = REF;
+    }
+
+    // ---------------------------------------------------------------- the connect of a Windows PC
+
+    /// A made-up PC: the folder under `%LOCALAPPDATA%`, the machine that must not be touched, and what `icacls` was asked.
+    struct Pc {
+        dir: TempDir,
+        sys: crate::setup::fake::Fake,
+        exec: crate::agent::exec::fake::Fake,
+    }
+
+    impl Pc {
+        fn new() -> Pc {
+            Pc {
+                dir: TempDir::new("connect-pc"),
+                sys: crate::setup::fake::Fake::new(),
+                exec: crate::agent::exec::fake::Fake::new(&[]),
+            }
+        }
+
+        fn paths(&self) -> relay::Paths {
+            relay::Paths::pc_in(self.dir.path())
+        }
+
+        /// The files of the PC's folder, by name.
+        fn names(&self) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(self.paths().dir)
+                .map(|d| {
+                    d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            v.sort();
+            v
+        }
+    }
+
+    fn host_pc() -> Host {
+        Host {
+            name: "office-pc".into(),
+            os: "Windows 11 (26300)".into(),
+            user: "ada".into(),
+        }
+    }
+
+    /// `connect` as on a Windows PC, against made-up accounts: what was shown, and how it ended.
+    fn run_connect_pc(
+        pc: &Pc,
+        lang: Lang,
+        account: Vec<std::result::Result<crate::connect::Reply, ConnectError>>,
+        relay_replies: Vec<std::result::Result<crate::connect::Reply, ConnectError>>,
+        yes: bool,
+        sign_in_only: bool,
+    ) -> (Outcome, String) {
+        let machine = Machine {
+            sys: &pc.sys,
+            paths: pc.paths(),
+            checks: &|| panic!("a PC runs no checks of a server"),
+            pc: Some(crate::agent::key::Acl {
+                exec: &pc.exec,
+                user: "TESTPC\\ada",
+            }),
+        };
+        let account_http = FakeHttp::new(account);
+        let relay_http = FakeHttp::new(relay_replies);
+        let acct = Account::parse("https://account.test").unwrap();
+        let relay_acct = Account::parse("https://relay.test").unwrap();
+        let enrol = Enrol {
+            relay: &relay_acct,
+            http: &relay_http,
+            yes,
+            trust: Vec::new(),
+        };
+        let mut term = Term::capture();
+        let out = connect_on(
+            &mut term,
+            &host_pc(),
+            &acct,
+            &account_http,
+            (!sign_in_only).then_some(&enrol),
+            lang,
+            &machine,
+        )
+        .unwrap();
+        (out, term.shown())
+    }
+
+    #[test]
+    fn a_pc_signs_in_enrols_and_keeps_the_key_without_any_server_setup() {
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            let (out, shown) = run_connect_pc(
+                &pc,
+                lang,
+                signed_in(),
+                vec![reply(201, ENROLLED)],
+                true,
+                false,
+            );
+            println!("---- stonewave connect on a Windows PC ({lang:?})\n{shown}");
+            assert!(matches!(out, Outcome::Done), "{shown}");
+
+            // the key and the identity are where `doctor` looks for them, and they are the ones Wave answered
+            assert_eq!(pc.names(), ["server.json", "server.key"]);
+            let (key, id) = relay::load(&pc.paths()).expect("what was saved can be read again");
+            assert_eq!(id.server_ref, REF);
+            assert_eq!(id.name, "web-01");
+            assert_eq!(id.relay, "https://relay.test");
+            assert_eq!(key.public_b64u().len(), 43);
+            let local = pc.dir.path().join("stonewave").join("server");
+            assert!(local.join("server.json").is_file());
+
+            // nothing of the Linux setup ran: no command, no file, no user, no service
+            assert!(pc.sys.commands().is_empty(), "{:?}", pc.sys.commands());
+            assert!(pc.sys.users.borrow().is_empty());
+            assert!(pc.sys.enabled.borrow().is_empty() && pc.sys.active.borrow().is_empty());
+            assert_eq!(
+                pc.sys.files.borrow().len(),
+                2,
+                "only the two files it started with"
+            );
+            for linux in [
+                "sudo",
+                "sshd",
+                "SSH",
+                "Vorprüfung",
+                "Precheck",
+                "daemon",
+                "Server einrichten",
+                "server setup",
+                "Daemon",
+                "systemd",
+            ] {
+                assert!(!shown.contains(linux), "{linux:?} in:\n{shown}");
+            }
+
+            // the rights go through icacls for this user and take SYSTEM and the Administrators out (Windows only)
+            let icacls = pc.exec.lines();
+            if cfg!(windows) {
+                assert_eq!(icacls.len(), 3, "folder, key, identity: {icacls:?}");
+                for l in &icacls {
+                    assert!(l.starts_with("icacls "), "{l}");
+                    assert!(l.contains("/inheritance:r /grant:r TESTPC\\ada:"), "{l}");
+                    assert!(l.ends_with("/remove:g *S-1-5-18 *S-1-5-32-544"), "{l}");
+                }
+            } else {
+                assert!(icacls.is_empty(), "{icacls:?}");
+            }
+
+            // the secret is not on the screen
+            let seed = std::fs::read_to_string(pc.paths().seed()).unwrap();
+            assert!(!shown.contains(seed.trim()), "the key is on the screen");
+            if lang == Lang::De {
+                for want in [
+                    "diesen PC zu verbinden",
+                    "Diesen PC mit Wave verbinden",
+                    "office-pc mit Acme GmbH verbinden?",
+                    "keine Administratorrechte",
+                    "Registriert",
+                    "Der PC ist in Wave eingetragen. Online geht er mit dem nächsten Schritt.",
+                    "Der Schlüssel liegt nur für dein Konto in",
+                ] {
+                    assert!(shown.contains(want), "{want} missing in:\n{shown}");
+                }
+                for w in ENGLISH_WORDS {
+                    assert!(!shown.contains(w), "{w:?} in the German screen:\n{shown}");
+                }
+            } else {
+                for want in [
+                    "Sign in to connect this PC",
+                    "Connect office-pc to Acme GmbH?",
+                    "no administrator rights",
+                    "This PC is enrolled in Wave. It goes online with the next step.",
+                    "The key is kept for your account only, in",
+                ] {
+                    assert!(shown.contains(want), "{want} missing in:\n{shown}");
+                }
+                for w in GERMAN_WORDS {
+                    assert!(!shown.contains(w), "{w:?} in the English screen:\n{shown}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pc_that_says_no_or_signs_in_only_writes_nothing() {
+        let pc = Pc::new();
+        let (out, de) = run_connect_pc(&pc, Lang::De, signed_in(), vec![], false, false);
+        assert!(matches!(out, Outcome::Declined), "{de}");
+        assert!(de.contains("Es wurde nichts geändert."), "{de}");
+        assert!(pc.names().is_empty());
+        let (out, de) = run_connect_pc(&pc, Lang::De, signed_in(), vec![], false, true);
+        assert!(matches!(out, Outcome::Done), "{de}");
+        assert!(
+            de.contains("Nur angemeldet: Auf diesem PC wurde nichts geändert"),
+            "{de}"
+        );
+        let denied = vec![
+            reply(200, STARTED),
+            reply(400, r#"{"error":"access_denied"}"#),
+        ];
+        let (out, de) = run_connect_pc(&pc, Lang::De, denied, vec![], true, false);
+        assert!(matches!(out, Outcome::Declined), "{de}");
+        assert!(de.contains("Auf diesem PC wurde nichts geändert."), "{de}");
+        let expired = vec![
+            reply(200, STARTED),
+            reply(400, r#"{"error":"expired_token"}"#),
+        ];
+        let (_, de) = run_connect_pc(&pc, Lang::De, expired, vec![], true, false);
+        assert!(
+            de.contains("Starte `stonewave connect` noch einmal"),
+            "{de}"
+        );
+        assert!(!de.contains("sudo"), "{de}");
+        assert!(pc.names().is_empty());
+        assert!(pc.exec.lines().is_empty());
+    }
+
+    /// Wave only switches the relay on for some companies: one calm sentence, nothing written, no code on the screen.
+    #[test]
+    fn relay_not_enabled_is_one_calm_sentence_and_changes_nothing() {
+        let refused = || {
+            vec![reply(
+                403,
+                r#"{"error":{"code":"relay_not_enabled","message":"not for this company"}}"#,
+            )]
+        };
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            let (out, shown) = run_connect_pc(&pc, lang, signed_in(), refused(), true, false);
+            println!("---- relay_not_enabled on a PC ({lang:?})\n{shown}");
+            assert!(matches!(out, Outcome::Failed), "{shown}");
+            assert!(pc.names().is_empty(), "nothing is stored");
+            assert!(pc.exec.lines().is_empty());
+            let want = if lang == Lang::De {
+                "Deine Firma hat Server-Verbindungen bei Wave noch nicht eingeschaltet. Es wurde nichts geändert; frag bitte bei Stonewave nach."
+            } else {
+                "Your company does not have server connections switched on at Wave yet. Nothing was changed; please ask Stonewave."
+            };
+            assert!(shown.contains(want), "{shown}");
+            for dump in ["relay_not_enabled", "403", "error", "Meldung", "abgelehnt"] {
+                assert!(!shown.contains(dump), "{dump:?} in:\n{shown}");
+            }
+            // the last line of the screen is that sentence: nothing follows it
+            assert!(shown.trim_end().ends_with(want), "{shown}");
+        }
+        // the same on a Linux server: the setup does not start
+        let (out, de) = run_connect(Lang::De, signed_in(), refused(), true, false);
+        assert!(matches!(out, Outcome::Failed), "{de}");
+        assert!(
+            de.contains("Server-Verbindungen bei Wave noch nicht eingeschaltet"),
+            "{de}"
+        );
+        assert!(!de.contains("Vorprüfung"), "{de}");
+        // another refusal is still told with the account's own word
+        let (_, de) = run_connect(
+            Lang::De,
+            signed_in(),
+            vec![reply(403, r#"{"error":{"code":"forbidden"}}"#)],
+            true,
+            false,
+        );
+        assert!(
+            de.contains("Wave hat abgelehnt (Meldung: forbidden)"),
+            "{de}"
+        );
+    }
+
+    #[test]
+    fn the_system_name_sent_to_wave_fits_what_wave_keeps() {
+        assert_eq!(cut("Windows 11 (26300)".into(), 80), "Windows 11 (26300)");
+        let long = "x".repeat(200);
+        assert_eq!(cut(long, 80).chars().count(), 80);
+        let umlauts = "ä".repeat(100);
+        assert_eq!(cut(umlauts, 80).chars().count(), 80);
+        assert!(Host::detect(None, None, None).os.chars().count() <= 80);
+        assert_eq!(
+            Host::detect(None, Some("y".repeat(300)), None)
+                .os
+                .chars()
+                .count(),
+            80
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_pc_names_its_system_like_windows_11_and_a_build_number() {
+        let os = Host::detect(None, None, None).os;
+        assert!(os.starts_with("Windows "), "{os}");
+        let open = os.find('(').expect("the build number is in brackets");
+        assert!(
+            os.ends_with(')')
+                && os[open + 1..os.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit()),
+            "{os}"
+        );
+        assert!(os.chars().count() <= 80);
     }
 }

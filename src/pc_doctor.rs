@@ -33,6 +33,11 @@ impl WinVersion {
         }
     }
 
+    /// "Windows 11 (26300)": how this PC names its system to Wave (the host rows and the enrolment).
+    pub fn label(self) -> String {
+        format!("{} ({})", self.name(), self.build)
+    }
+
     /// Windows 11 and Windows 10 from build 17063 on.
     fn has_curl(self) -> bool {
         self.major > 10 || (self.major == 10 && self.build >= MIN_CURL_BUILD)
@@ -408,6 +413,23 @@ mod tests {
         assert_eq!(get(&ancient, "os").level, Level::Warn);
         assert!(get(&ancient, "os").detail.starts_with("Windows 6.3 ·"));
         assert!(doctor::passed(&ancient), "a warning is not a failure");
+    }
+
+    #[test]
+    fn the_label_for_wave_is_short_and_readable() {
+        assert_eq!(win11().label(), "Windows 11 (26200)");
+        let w10 = WinVersion {
+            major: 10,
+            minor: 0,
+            build: 19045,
+        };
+        assert_eq!(w10.label(), "Windows 10 (19045)");
+        let old = WinVersion {
+            major: 6,
+            minor: 3,
+            build: 9600,
+        };
+        assert_eq!(old.label(), "Windows 6.3 (9600)");
     }
 
     #[test]

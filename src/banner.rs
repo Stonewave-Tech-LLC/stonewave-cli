@@ -149,6 +149,16 @@ pub fn frame(mode: ColorMode, crest: Option<f32>) -> Vec<String> {
 /// Set by the agent screens: the banner then talks about connecting an agent, not about a server.
 static AGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static PC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`show`] for the connect of a Windows PC.
+pub fn show_pc(term: &mut Term) -> Result<()> {
+    PC.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = show(term);
+    PC.store(false, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
 /// [`show`] for the agent screens (`agent connect`, `login`).
 pub fn show_agent(term: &mut Term) -> Result<()> {
     AGENT.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -164,6 +174,12 @@ fn tagline() -> &'static str {
             "Agent mit Wave verbinden"
         } else {
             "Connect an agent to Wave"
+        }
+    } else if PC.load(std::sync::atomic::Ordering::Relaxed) {
+        if crate::ui::german() {
+            "Diesen PC mit Wave verbinden"
+        } else {
+            "Connect this PC to Wave"
         }
     } else if crate::ui::german() {
         "Server einrichten für deinen Dev-Agenten"

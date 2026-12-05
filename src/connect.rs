@@ -232,6 +232,25 @@ fn curl_config(
     c
 }
 
+/// The curl to run. On Windows the one in the system folder (`curl.exe` ships with Windows 10 from version 1803), found the way the updater
+/// and the doctor find it, never one that merely stands first on the PATH. Elsewhere the name `curl`.
+fn curl_program() -> std::ffi::OsString {
+    #[cfg(windows)]
+    if let Some(dir) = crate::update::system_directory() {
+        return dir.join("curl.exe").into_os_string();
+    }
+    "curl".into()
+}
+
+/// What to say when there is no curl.
+fn curl_missing() -> &'static str {
+    if cfg!(windows) {
+        "curl.exe is missing (Windows 10 version 1803 or later has it in the system folder; update Windows and try again)"
+    } else {
+        "curl is not installed (install it with your package manager and try again)"
+    }
+}
+
 impl Http for Curl {
     fn send(
         &self,
@@ -241,7 +260,7 @@ impl Http for Curl {
         body: Option<&str>,
     ) -> Result<Reply, ConnectError> {
         let config = curl_config(method, url, bearer, body, self.allow_plain_http);
-        let mut child = Command::new("curl")
+        let mut child = Command::new(curl_program())
             // `-q` first: curl then ignores ~/.curlrc, which could add a proxy, headers or a trusted certificate.
             .args(["-q", "--config", "-"])
             .stdin(Stdio::piped())
@@ -250,7 +269,7 @@ impl Http for Curl {
             .spawn()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
-                    ConnectError::Network("curl is not installed (install it with your package manager and try again)".into())
+                    ConnectError::Network(curl_missing().into())
                 } else {
                     ConnectError::Network(tame(&e.to_string(), 120))
                 }

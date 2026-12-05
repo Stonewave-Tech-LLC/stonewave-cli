@@ -9,8 +9,9 @@ agent gets **safe, scoped hands** on them: short-lived SSH certificates, only th
 the person it was done for.
 
 > **Early build.** `stonewave doctor` is read only (on a Windows PC it checks that PC; everything else of the server commands is for Linux servers). `stonewave connect` signs in with a device code, registers the
-> server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). `setup`, `revoke` and the daemon
-> are real. The Wave side is not switched on for customers yet: the relay is for Stonewave's own servers first.
+> server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). On a Windows PC `connect` signs in and enrols the PC with Wave
+> and keeps its key for your account only (no administrator rights); the PC is **not online yet**, because the background part of the PC comes with the next step. `setup`, `revoke` and the daemon
+> are real on Linux. The Wave side is not switched on for customers yet: the relay is for Stonewave's own servers first.
 > `connect --demo` and `status --demo` only show how the finished CLI will look.
 > `stonewave agent ...` connects a coding agent on this machine to Wave; see [agent](#agent-connect-a-coding-agent-to-wave).
 
@@ -43,7 +44,7 @@ Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.con
 `timedatectl show` and `df`, and opens one TCP connection to `account.stonewavetech.com:443` without sending
 anything. Exit code 0 means no check failed.
 
-**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`: it only proves the sign-in of a server, which is of no use on a PC), `doctor`, `status` and every `server ...` command check the platform first (plain `doctor` on a Windows PC is the one exception, see below). On
+**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `doctor`, `status` and every `server ...` command check the platform first (on a Windows PC plain `doctor` and `connect` are the two exceptions, see below). On
 anything but Linux they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
 für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
 Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
@@ -61,11 +62,13 @@ commands on Linux gains `"applicable": true`; nothing else in them changed. The 
 | `curl` | `curl.exe` in the Windows system folder (sign-in needs it) | ok, or fail when it is missing |
 | `outbound` | one TCP connection to `account.stonewavetech.com:443`, nothing is sent | ok; fail when blocked (warn when a proxy is set) |
 | `disk` | free space on the drive of `%LOCALAPPDATA%` | ok from 500 MB, else warn |
-| `connected` | whether `%LOCALAPPDATA%\stonewave\server\server.json` exists ("noch nicht verbunden" / "verbunden"; nothing writes that file yet) | info only |
+| `connected` | whether `%LOCALAPPDATA%\stonewave\server\server.json` exists ("noch nicht verbunden" / "verbunden"; `connect` writes that file, see below) | info only |
 
 There is no root, systemd, OpenSSH, clock or firewall check on a PC. The exit code means the same as on Linux: 0 when no check failed, 1 when one did. `--json` is the same object as on Linux (`host`, `passed`, `checks` with `id`, `level` and `detail`, `applicable`) plus `"os": "windows"`, English in both languages.
 
-Still exit code 4 on a Windows PC, as before: `doctor --health`, `status`, `setup`, `revoke`, `connect` (also `--sign-in-only`), `server updates` and `server logs`. A **Mac** is still gated for every one of them, plain `doctor` included.
+**On a Windows PC, `connect` runs** (also `connect --sign-in-only`). It needs no administrator rights and sets up nothing of the Linux server (no users, no SSH, no service). It does what the Linux connect does first: the device-code sign-in in the browser, then, after a question (`--yes` skips it), enrolling the PC with Wave under the name of the PC and "Windows 11 (26300)" (the version and build, at most 80 characters). The PC's own key and its identity are kept in `%LOCALAPPDATA%\stonewave\server\` (`server.key`, `server.json`; never the roaming `%APPDATA%`), and **only your account is in their access list**: the folder and both files get exactly your account through `icacls`, and SYSTEM and the Administrators group are taken out explicitly (by SID, so it works on every language of Windows). `doctor` then says "verbunden". The end of the screen is honest: "Der PC ist in Wave eingetragen. Online geht er mit dem nächsten Schritt." The background part that brings the PC online is **not built yet**, so after `connect` the PC is enrolled but not online. If Wave has not switched server connections on for the company (error `relay_not_enabled`), `connect` says so in one sentence, changes nothing and ends with exit code 1.
+
+Still exit code 4 on a Windows PC, as before: `doctor --health`, `status`, `setup`, `revoke`, `server updates` and `server logs`. A **Mac** is still gated for every one of them, plain `doctor` and `connect` included.
 
 **One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
 `--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
@@ -234,7 +237,8 @@ repository; without it the release is unsigned.
 ## Connect: sign in with a device code
 
 ```bash
-sudo stonewave connect                   # sign in, register this server with Wave, set it up
+stonewave connect                        # on a Windows PC: sign in, enrol the PC with Wave, keep its key for your account (no admin rights)
+sudo stonewave connect                   # on a Linux server: sign in, register this server with Wave, set it up
 sudo stonewave connect --account https://...  # another account address (or STONEWAVE_ACCOUNT_URL); https only, http only for this machine
 ```
 

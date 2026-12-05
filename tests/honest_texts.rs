@@ -4,11 +4,11 @@
 //! The command list is not repeated here: a command exists when the real binary accepts `<command> --help` (the parser is the authority).
 //! `--help` is checked because it never runs anything.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-const EXE: &str = env!("CARGO_BIN_EXE_stonewave");
+use std::process::Output;
 
 /// A scratch folder that serves as HOME (and PATH, so no coding agent of whoever runs the tests is found).
 struct Scratch(PathBuf);
@@ -29,7 +29,7 @@ impl Drop for Scratch {
 }
 
 fn stonewave(home: &Path, args: &[&str]) -> Output {
-    Command::new(EXE)
+    common::stonewave()
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)

@@ -95,7 +95,11 @@ pub struct Acl<'a> {
     pub user: &'a str,
 }
 
-fn icacls(acl: &Acl<'_>, path: &Path, dir: bool) -> io::Result<()> {
+/// SYSTEM and the Administrators group, as `icacls` takes them: by SID, with a `*` in front.
+pub const SID_SYSTEM: &str = "*S-1-5-18";
+pub const SID_ADMINISTRATORS: &str = "*S-1-5-32-544";
+
+pub(crate) fn icacls(acl: &Acl<'_>, path: &Path, dir: bool) -> io::Result<()> {
     if acl.user.is_empty() {
         return Err(io::Error::other("the user name is not known"));
     }
@@ -105,6 +109,9 @@ fn icacls(acl: &Acl<'_>, path: &Path, dir: bool) -> io::Result<()> {
     } else {
         format!("{}:F", acl.user)
     };
+    // `/inheritance:r` drops what the folder above hands down, but it leaves explicit entries alone, and a process that runs with
+    // administrator rights creates files with SYSTEM and Administrators as explicit entries. So both are removed by their SIDs
+    // (the names of the groups depend on the language of Windows): afterwards the current user is the only account in the list (S-CLI-6).
     let out = acl.exec.run(
         "icacls",
         &[
@@ -112,6 +119,9 @@ fn icacls(acl: &Acl<'_>, path: &Path, dir: bool) -> io::Result<()> {
             "/inheritance:r".into(),
             "/grant:r".into(),
             grant,
+            "/remove:g".into(),
+            SID_SYSTEM.into(),
+            SID_ADMINISTRATORS.into(),
         ],
     )?;
     if out.ok {
@@ -571,17 +581,24 @@ mod tests {
             let lines = fake.lines();
             assert_eq!(lines.len(), 2, "{lines:?}");
             assert!(
-                lines[0].ends_with("/inheritance:r /grant:r PC\\ada:(OI)(CI)F"),
+                lines[0].ends_with(
+                    "/inheritance:r /grant:r PC\\ada:(OI)(CI)F /remove:g *S-1-5-18 *S-1-5-32-544"
+                ),
                 "{lines:?}"
             );
             assert!(
-                lines[1].ends_with("/inheritance:r /grant:r PC\\ada:F"),
+                lines[1].ends_with(
+                    "/inheritance:r /grant:r PC\\ada:F /remove:g *S-1-5-18 *S-1-5-32-544"
+                ),
                 "{lines:?}"
             );
         }
     }
 
-    /// The real icacls of this Windows machine, on a folder in the temp folder: afterwards only this account is in the list.
+    /// The real icacls of this Windows machine, on a folder and a file in the temp folder: afterwards only this account is in the list, not
+    /// SYSTEM and not the Administrators either (S-CLI-6). A process with administrator rights creates files with those two as explicit
+    /// entries, which `/inheritance:r` alone leaves in place; the test puts them there first, so it also proves it on an account that
+    /// is not elevated.
     #[cfg(windows)]
     #[test]
     fn windows_real_icacls_leaves_only_the_current_user() {
@@ -597,30 +614,51 @@ mod tests {
         };
         let t = TempDir::new("icacls");
         let dir = t.path().join("wave");
-        ensure_private_dir(&dir, &acl).unwrap();
         let file = dir.join("agent-x.key");
-        assert_eq!(
-            write_private_file(&file, KEY.as_bytes(), &acl).unwrap(),
-            None
-        );
-        assert_eq!(fs::read_to_string(&file).unwrap(), KEY);
-        for p in [&dir, &file] {
+        let grant_both = |p: &Path| {
+            let out = System
+                .run(
+                    "icacls",
+                    &[
+                        p.to_string_lossy().into_owned(),
+                        "/grant".into(),
+                        format!("{SID_SYSTEM}:F"),
+                        format!("{SID_ADMINISTRATORS}:F"),
+                    ],
+                )
+                .unwrap();
+            assert!(out.ok, "{}", out.problem());
+        };
+        let list = |p: &Path| {
             let out = System
                 .run("icacls", &[p.to_string_lossy().into_owned()])
                 .unwrap();
             assert!(out.ok, "{}", out.problem());
-            let entries: Vec<&str> = out
-                .stdout
+            out.stdout
+        };
+        // what a process with administrator rights leaves behind: SYSTEM and Administrators as explicit entries on the folder
+        fs::create_dir(&dir).unwrap();
+        grant_both(&dir);
+        let before = list(&dir);
+        assert!(before.matches(":(").count() >= 3, "the set-up: {before}");
+        ensure_private_dir(&dir, &acl).unwrap();
+        assert_eq!(
+            write_private_file(&file, KEY.as_bytes(), &acl).unwrap(),
+            None
+        );
+        // and on the file itself
+        grant_both(&file);
+        assert!(list(&file).matches(":(").count() >= 3);
+        icacls(&acl, &file, false).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), KEY);
+        for p in [&dir, &file] {
+            let text = list(p);
+            let entries: Vec<&str> = text
                 .lines()
                 .map(str::trim)
                 .filter(|l| l.contains(":(") && l.contains(')'))
-                // SYSTEM and the Administrators group can always get in on Windows, and an elevated process (such as a CI
-                // runner) gets them as explicit default entries that `/inheritance:r` leaves alone; this test is about no other account.
-                .filter(|l| {
-                    !l.contains("NT AUTHORITY\\SYSTEM:") && !l.contains("BUILTIN\\Administrators:")
-                })
                 .collect();
-            assert_eq!(entries.len(), 1, "only one account: {:?}", out.stdout);
+            assert_eq!(entries.len(), 1, "only one account: {text}");
             assert!(
                 entries[0]
                     .to_lowercase()
