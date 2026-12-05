@@ -12,6 +12,7 @@ mod health;
 mod health_checks;
 mod lang;
 mod logs;
+mod pc_doctor;
 mod platform;
 mod realsys;
 mod redact;
@@ -105,7 +106,7 @@ const HELP_DE: &str = "\
 Aufruf: stonewave [Befehl] [Optionen]
 
 Befehle:
-  doctor         Prüft, ob sich dieser Server verbinden lässt (echt, nur lesen)
+  doctor         Prüft, ob sich dieser Server verbinden lässt (echt, nur lesen). Auf einem Windows-PC zeigt es die Prüfungen dieses Rechners (Windows-Version, CPU, curl, Verbindung zu Stonewave, Festplatte, verbunden ja/nein)
                  doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Festplatte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
   agents         Die Coding-Agenten auf diesem Computer (das Menü öffnet sich auf dieser Seite); `stonewave` allein im Terminal öffnet die Startseite mit allen Bereichen
   server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
@@ -150,7 +151,9 @@ Optionen:
 
 Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
-  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
+  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). Ausnahme: Auf einem Windows-PC läuft `doctor` (auch `server check`, auch mit --json) mit eigenen Prüfungen und den Exit-Codes 0 und 1;
+  `doctor --health`, `status`, `setup`, `revoke`, `connect`, `server updates` und `server logs` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle.
+  `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
 Aufnahme (Screenshots und GIFs):
@@ -165,7 +168,7 @@ const HELP_EN: &str = "\
 Usage: stonewave [command] [options]
 
 Commands:
-  doctor         Check whether this server can be connected (real, read only)
+  doctor         Check whether this server can be connected (real, read only). On a Windows PC it shows the checks of this computer (Windows version, CPU, curl, connection to Stonewave, disk, connected or not)
                  doctor --health: is this server healthy? (failed units, updates, disk, RAID, SMART, ports; read only, no model)
   agents         The coding agents on this computer (the menu opens on that page); `stonewave` alone on a terminal opens the start page with all areas
   server         Other names for the server commands: check (doctor), health (doctor --health), status, setup, revoke; same options, same exit codes
@@ -210,7 +213,9 @@ Options:
 
 Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
-  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). Exception: on a Windows PC `doctor` (also `server check`, also with --json) runs with checks of its own and exit codes 0 and 1;
+  `doctor --health`, `status`, `setup`, `revoke`, `connect`, `server updates` and `server logs` still say exit code 4 there, and a Mac says it for all of them.
+  `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
   `stonewave update` uses 3 for \"refused\".
 
 Recording (screenshots and GIFs):
@@ -493,10 +498,29 @@ fn expand_server(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
 
 /// The platform check of the commands that look at a Linux server: `doctor`, `status`, `setup`, `revoke`, `server updates` (and
 /// `server logs`, which asks after its own checks of the command line). `None` on Linux and for the commands that are for any machine.
+/// Plain `doctor` is also let through on a Windows PC: it has checks of its own there (`pc_doctor.rs`).
 fn server_gate(args: &Args, lang: Lang) -> Option<ExitCode> {
+    server_gate_in(
+        &platform::Os::current(),
+        args,
+        lang,
+        &mut std::io::stdout().lock(),
+    )
+    .map(ExitCode::from)
+}
+
+/// [`server_gate`] for any system, printing to `out`: the system is a parameter so the tests cover every case on every runner.
+fn server_gate_in(
+    os: &platform::Os,
+    args: &Args,
+    lang: Lang,
+    out: &mut impl std::io::Write,
+) -> Option<u8> {
     let schema = match args.command {
         Command::Doctor if args.health => Some(health_checks::SCHEMA),
         // `doctor` and `status` have no schema name yet
+        // plain `doctor` (and `server check`, which is the same command) has its own checks on a Windows PC
+        Command::Doctor if platform::has_pc_doctor(os) => return None,
         // `connect` (also `--sign-in-only`, which only proves the sign-in of a server) is for a Linux server; `connect --demo` is for any machine
         Command::Doctor | Command::Status | Command::Setup | Command::Revoke | Command::Connect => {
             None
@@ -508,7 +532,7 @@ fn server_gate(args: &Args, lang: Lang) -> Option<ExitCode> {
     if args.demo {
         return None;
     }
-    platform::gate_here(args.json, schema, lang)
+    platform::gate(os, args.json, schema, lang, out)
 }
 
 /// `stonewave server logs [<service>] [--since 1h] [--errors] [--json]`. Exit code 0 also when the journal may not be read: that is one
@@ -709,8 +733,9 @@ fn main() -> ExitCode {
         }
         Command::Doctor if args.json => {
             let host = flow::Host::detect(args.host, args.os, args.user);
-            let checks = doctor::run_all(&doctor::SYSTEM);
-            println!("{}", doctor::to_json(&host.name, &checks));
+            let kind = doctor::Kind::of(&platform::Os::current());
+            let checks = doctor::run_defs(&doctor::SYSTEM, kind.defs());
+            println!("{}", kind.json(&host.name, &checks));
             return if doctor::passed(&checks) {
                 ExitCode::SUCCESS
             } else {
@@ -830,7 +855,12 @@ fn main() -> ExitCode {
             lang,
         ),
         Command::Banner => flow::banner_only(&mut term),
-        Command::Doctor => flow::doctor(&mut term, &host, lang),
+        Command::Doctor => flow::doctor(
+            &mut term,
+            &host,
+            lang,
+            doctor::Kind::of(&platform::Os::current()),
+        ),
         Command::Help
         | Command::Version
         | Command::Daemon
@@ -1023,5 +1053,94 @@ mod tests {
     #[test]
     fn help_wins() {
         assert_eq!(p(&["revoke", "--help"]).unwrap().command, Command::Help);
+    }
+
+    /// The gate for a command line on a made-up system: the exit code and what was printed.
+    fn gate_of(os: &platform::Os, args: &[&str]) -> (Option<u8>, String) {
+        let raw: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let raw = expand_server(raw, Lang::En).unwrap();
+        let a = parse(raw, Lang::En).unwrap();
+        let mut out = Vec::new();
+        let code = server_gate_in(os, &a, Lang::De, &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn plain_doctor_is_not_gated_on_a_windows_pc() {
+        let win = platform::Os::Windows;
+        for args in [
+            &["doctor"][..],
+            &["doctor", "--json"],
+            &["server", "check"],
+            &["server", "check", "--json"],
+        ] {
+            assert_eq!(gate_of(&win, args), (None, String::new()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn everything_else_still_says_exit_4_on_a_windows_pc() {
+        let win = platform::Os::Windows;
+        for args in [
+            &["doctor", "--health"][..],
+            &["doctor", "--health", "--json"],
+            &["server", "health"],
+            &["status"],
+            &["status", "--json"],
+            &["setup", "--dry-run"],
+            &["revoke", "--dry-run"],
+            &["connect"],
+            &["connect", "--sign-in-only"],
+            &["server", "updates"],
+            &["server", "updates", "--json"],
+            &["server", "status"],
+            &["server", "setup", "--dry-run"],
+            &["server", "revoke", "--dry-run"],
+        ] {
+            let (code, out) = gate_of(&win, args);
+            assert_eq!(code, Some(4), "{args:?}");
+            assert!(out.contains("Das ist ein Windows-PC."), "{args:?}: {out}");
+        }
+        // `server logs` asks the gate itself, after its own checks of the command line
+        assert_eq!(
+            platform::gate(&win, false, Some(logs::SCHEMA), Lang::De, &mut Vec::new()),
+            Some(4)
+        );
+        // the schema stays in the JSON of what is still gated
+        let (_, json) = gate_of(&win, &["doctor", "--health", "--json"]);
+        assert!(json.contains(r#""schema":"stonewave.health/1""#), "{json}");
+    }
+
+    #[test]
+    fn a_mac_stays_gated_for_every_server_command_and_linux_for_none() {
+        for args in [
+            &["doctor"][..],
+            &["doctor", "--json"],
+            &["server", "check"],
+            &["doctor", "--health"],
+            &["status"],
+            &["connect"],
+            &["server", "updates"],
+        ] {
+            let (code, out) = gate_of(&platform::Os::Mac, args);
+            assert_eq!(code, Some(4), "{args:?}");
+            assert!(out.contains("Das ist ein Mac."), "{args:?}: {out}");
+            assert_eq!(
+                gate_of(&platform::Os::Linux, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+        }
+        // any other system is gated, too
+        let (code, _) = gate_of(&platform::Os::from_name("freebsd"), &["doctor"]);
+        assert_eq!(code, Some(4));
+    }
+
+    #[test]
+    fn the_demos_are_never_gated() {
+        for os in [platform::Os::Windows, platform::Os::Mac] {
+            assert_eq!(gate_of(&os, &["status", "--demo"]).0, None);
+            assert_eq!(gate_of(&os, &["connect", "--demo"]).0, None);
+        }
     }
 }

@@ -1,6 +1,7 @@
-//! A Windows PC or a Mac is not a Linux server: `doctor`, `status` and every `server …` command say so in one calm line (exit code 4) and check
-//! nothing. The real binary is run; what it should say depends on the system the test runs on, so every runner checks its own case (the three
-//! cases themselves are covered by the unit tests of `platform.rs`, whatever the runner is).
+//! A Windows PC or a Mac is not a Linux server: `status`, `doctor --health` and every other `server …` command say so in one calm line (exit
+//! code 4) and check nothing. The one exception is plain `doctor` (and `server check`) on a Windows PC, which has checks of its own (see
+//! `pc_doctor.rs`). The real binary is run; what it should say depends on the system the test runs on, so every runner checks its own case
+//! (the three cases themselves are covered by the unit tests of `platform.rs` and `main.rs`, whatever the runner is).
 
 use std::process::{Command, Output};
 
@@ -39,15 +40,14 @@ fn os_name() -> &'static str {
     }
 }
 
-const COMMANDS: [&[&str]; 15] = [
+/// Every command that is gated on a PC or a Mac, except the two that are not gated on Windows (see [`commands`]).
+const GATED: [&[&str]; 13] = [
     &["connect"],
     &["connect", "--sign-in-only"],
-    &["doctor"],
     &["status"],
     &["doctor", "--health"],
     &["setup", "--dry-run"],
     &["revoke", "--dry-run"],
-    &["server", "check"],
     &["server", "health"],
     &["server", "status"],
     &["server", "setup", "--dry-run"],
@@ -57,10 +57,20 @@ const COMMANDS: [&[&str]; 15] = [
     &["server", "logs", "nginx", "--since", "2h", "--errors"],
 ];
 
+/// The commands that say exit 4 on this system: all of [`GATED`], and plain `doctor` and `server check` too, except on Windows, where they
+/// run with the checks of a PC.
+fn commands() -> Vec<&'static [&'static str]> {
+    let mut v: Vec<&[&str]> = GATED.to_vec();
+    if !cfg!(windows) {
+        v.extend([&["doctor"][..], &["server", "check"]]);
+    }
+    v
+}
+
 #[test]
 fn every_server_command_says_not_here_with_exit_4() {
     let Some(want) = sentence() else { return };
-    for args in COMMANDS {
+    for args in commands() {
         let o = run(args);
         assert_eq!(o.status.code(), Some(4), "{args:?}");
         assert_eq!(
@@ -75,7 +85,7 @@ fn every_server_command_says_not_here_with_exit_4() {
 #[test]
 fn the_line_is_calm_no_red_no_list_no_sudo() {
     let Some(_) = sentence() else { return };
-    for args in [&["doctor"][..], &["server", "check"], &["status"]] {
+    for args in commands() {
         let o = run(args);
         let t = String::from_utf8(o.stdout).unwrap();
         assert_eq!(t.lines().count(), 1, "{t}");
@@ -88,11 +98,9 @@ fn the_line_is_calm_no_red_no_list_no_sudo() {
 #[test]
 fn json_says_not_applicable_and_keeps_the_usual_schema() {
     let Some(want) = sentence() else { return };
-    for (args, schema) in [
-        (&["doctor", "--json"][..], None),
+    let mut cases: Vec<(&[&str], Option<&str>)> = vec![
         (&["status", "--json"][..], None),
         (&["server", "status", "--json"][..], None),
-        (&["server", "check", "--json"][..], None),
         (
             &["doctor", "--health", "--json"][..],
             Some("stonewave.health/1"),
@@ -106,7 +114,12 @@ fn json_says_not_applicable_and_keeps_the_usual_schema() {
             Some("stonewave.updates/1"),
         ),
         (&["server", "logs", "--json"][..], Some("stonewave.logs/1")),
-    ] {
+    ];
+    if !cfg!(windows) {
+        cases.push((&["doctor", "--json"][..], None));
+        cases.push((&["server", "check", "--json"][..], None));
+    }
+    for (args, schema) in cases {
         let o = run(args);
         assert_eq!(o.status.code(), Some(4), "{args:?}");
         let out = String::from_utf8(o.stdout).unwrap();
@@ -229,7 +242,7 @@ fn the_calm_line_follows_lang_and_the_json_does_not() {
     } else {
         "This is not a Linux server. Server commands are for Linux servers; here you connect agents (`stonewave agents`)."
     };
-    for args in COMMANDS {
+    for args in commands() {
         let cmd = |extra: &[&str], front: bool| -> Output {
             let mut a: Vec<&str> = Vec::new();
             if front {
@@ -261,7 +274,7 @@ fn the_calm_line_follows_lang_and_the_json_does_not() {
     }
     // the JSON says the same in both languages
     for args in [
-        &["doctor", "--json"][..],
+        &["doctor", "--health", "--json"][..],
         &["server", "updates", "--json"][..],
     ] {
         let plain = run(args);
@@ -269,5 +282,45 @@ fn the_calm_line_follows_lang_and_the_json_does_not() {
         with.extend(["--lang", "en"]);
         let en_json = run(&with);
         assert_eq!(plain.stdout, en_json.stdout, "{args:?}");
+    }
+}
+
+/// Windows is the one system where plain `doctor` is not gated: it runs its own checks. Everything else of the server commands still says
+/// exit 4 there.
+#[test]
+fn on_windows_plain_doctor_runs_and_the_rest_is_still_gated() {
+    if !cfg!(windows) {
+        return;
+    }
+    for args in [&["doctor", "--json"][..], &["server", "check", "--json"]] {
+        let o = run(args);
+        assert_ne!(o.status.code(), Some(4), "{args:?}");
+        let v: serde_json::Value =
+            serde_json::from_str(String::from_utf8(o.stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["applicable"], true, "{args:?}");
+        assert_eq!(v["os"], "windows", "{args:?}");
+        assert!(v.get("reason").is_none(), "{args:?}");
+    }
+    let text = String::from_utf8(run(&["doctor"]).stdout).unwrap();
+    assert!(text.contains("Dieser Rechner · Windows-PC"), "{text}");
+    assert!(!text.contains("Das ist ein Windows-PC"), "{text}");
+    for args in [
+        &["doctor", "--health"][..],
+        &["server", "health"],
+        &["status"],
+        &["connect"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(4), "{args:?}");
+    }
+}
+
+/// A Mac is gated for all of it, plain `doctor` included: there is no build and no test machine for it yet.
+#[test]
+fn on_a_mac_plain_doctor_is_still_gated() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    for args in [&["doctor"][..], &["doctor", "--json"], &["server", "check"]] {
+        assert_eq!(run(args).status.code(), Some(4), "{args:?}");
     }
 }

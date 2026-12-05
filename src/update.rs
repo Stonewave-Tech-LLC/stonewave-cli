@@ -456,7 +456,7 @@ try {\r\n\
 
 /// The system folder as Windows itself says it (not the environment, which anyone can change).
 #[cfg(windows)]
-fn system_directory() -> Option<PathBuf> {
+pub(crate) fn system_directory() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     unsafe extern "system" {
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
@@ -468,7 +468,7 @@ fn system_directory() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn system_directory() -> Option<PathBuf> {
+pub(crate) fn system_directory() -> Option<PathBuf> {
     None
 }
 
