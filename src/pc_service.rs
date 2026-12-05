@@ -182,6 +182,14 @@ pub fn write_stopped_by_user(layout: &Layout, now: u64) -> io::Result<()> {
     )
 }
 
+/// Writes `tunnel.json` as a fresh start: the line is "connecting", as the daemon says it before it has a line. A new enrolment does this so
+/// that a state of the old key (`revoked`) cannot survive when the daemon never starts. Written whole and atomically.
+pub fn write_connecting(layout: &Layout, now: u64) -> io::Result<()> {
+    fs::create_dir_all(&layout.server)?;
+    let v = serde_json::json!({ "state": "connecting", "detail": "", "ts": now });
+    atomic_write(&layout.tunnel(), (v.to_string() + "\n").as_bytes(), 0o600)
+}
+
 /// Removes the marker (a new `connect` makes a new key, so the old cut-off does not apply any more).
 pub fn clear_revoked(layout: &Layout) -> io::Result<()> {
     match fs::remove_file(layout.revoked()) {
@@ -529,6 +537,11 @@ pub trait Background {
     fn wait_online(&self, since: u64) -> Line;
     /// The marker is removed (a new `connect` made a new key).
     fn clear_revoked(&self) -> io::Result<()>;
+    /// A new enrolment starts the line afresh: `tunnel.json` says "connecting", whatever the old key left in it. (A PC that is only
+    /// connected again keeps its state: the daemon writes the next one.)
+    fn reset_line(&self, _now: u64) -> io::Result<()> {
+        Ok(())
+    }
     /// One line of the audit log of this PC. A log that cannot be written never stops a connect.
     fn audit(&self, _event: &str, _result: crate::pc_audit::Verdict, _detail: &str) {}
 }
@@ -577,6 +590,10 @@ impl Background for RealBackground<'_> {
 
     fn clear_revoked(&self) -> io::Result<()> {
         clear_revoked(&self.layout)
+    }
+
+    fn reset_line(&self, now: u64) -> io::Result<()> {
+        write_connecting(&self.layout, now)
     }
 
     fn audit(&self, event: &str, result: crate::pc_audit::Verdict, detail: &str) {

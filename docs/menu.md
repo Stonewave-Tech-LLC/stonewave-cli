@@ -69,16 +69,18 @@ the server area (the agent commands refuse root anyway).
 
 On a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
 
-**On a Windows PC** the area is a list of four entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
+**On a Windows PC** the area is a list of six entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
 
 | Entry | Starts | Typed | Asks first |
 |---|---|---|---|
 | Verbinden … | `connect` (in the terminal, the menu steps aside) | `stonewave connect` | yes: one page that says what it does (sign-in in the browser, no administrator rights, a background task of your user that sends a report every minute and takes nothing from Wave), then "Ja" starts the command, which asks again |
 | Prüfen | `doctor --json` | `stonewave server check` | no |
 | Zustand | `status --json` | `stonewave server status` | no |
+| Updates | `server updates --json` | `stonewave server updates` | no |
+| Logs | `server logs --errors --since 1h --json` | `stonewave server logs` | no |
 | Trennen … | `revoke --yes` (in the terminal, the menu steps aside) | `stonewave revoke` | yes: one page that says what it does (the PC goes offline in Wave, the task `Stonewave-PC` is ended and removed, the key stays, `stonewave connect` brings it back; no administrator rights, no internet), **Nein** is the default and Esc goes back; "Ja" runs `revoke --yes`, because this page was the question |
 
-Prüfen and Zustand are read-only pages in the style of the demos, in German (the sentences of the JSON, which is English, are said in German by the same table `stonewave status` uses). There is no Gesundheit, Updates or Logs (they are for Linux servers and still say exit 4 on a PC), no Einrichten and no Zugang sperren (Trennen is the revoke of a PC). Nothing here asks for administrator rights. The rest of this section is the Linux server.
+Prüfen, Zustand, Updates and Logs are read-only pages in the style of the demos, in German (the sentences of the JSON, which is English, are said in German by the same table `stonewave status` uses). **Updates** on a PC shows two rows: the pending Windows updates are "nicht gelesen: Windows Update kümmert sich darum", and "Neustart nötig" says ja or nein; the menu installs nothing. **Logs** shows the errors of the last hour from the two own files of the PC (the log of the background task and the audit log, secrets blacked out), newest first, "Alles ruhig." when there are none, and one sentence when the PC has no log yet. There is no Gesundheit (it is for Linux servers and still says exit 4 on a PC), no Einrichten and no Zugang sperren (Trennen is the revoke of a PC). Nothing here asks for administrator rights. The rest of this section is the Linux server.
 
 Seven entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
 

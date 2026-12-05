@@ -303,7 +303,7 @@ pub fn run() -> ExitCode {
         &from,
         &doctor::SYSTEM,
         &logs::RealFiles {
-            dir: logs::OWN_LOG_DIR,
+            dir: logs::OWN_LOG_DIR.into(),
         },
         crate::daemon::now_secs(),
         setup::AUDIT,

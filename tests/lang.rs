@@ -8,8 +8,13 @@ use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
     let mut c = common::stonewave();
-    // on a Windows PC `status` reads the files of the PC: here a profile folder with nothing in it, whatever PC the test runs on
-    if cfg!(windows) && args.contains(&"status") {
+    // on a Windows PC `status`, `server logs` and `server updates` read the files of the PC: here a profile folder with nothing in it,
+    // whatever PC the test runs on
+    if cfg!(windows)
+        && ["status", "logs", "updates"]
+            .iter()
+            .any(|w| args.contains(w))
+    {
         c.env(
             "LOCALAPPDATA",
             std::env::temp_dir().join("stonewave-test-no-pc-here"),
@@ -443,6 +448,129 @@ fn the_pc_status_follows_lang_on_windows() {
         shape(&run(&["status", "--json"])),
         shape(&run(&["status", "--json", "--lang", "en"]))
     );
+}
+
+/// The object without its time, as one string: the two languages must give the same bytes.
+fn without_ts(o: &Output) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(out(o).trim()).expect("one JSON object on stdout");
+    v.as_object_mut().unwrap().remove("ts");
+    v.to_string()
+}
+
+/// On a Windows PC `server updates` and `server logs` are German by default and English with `--lang en` before or after the command; their
+/// JSON is the same bytes in both languages. (The files are made up: a profile folder with a log folder in it.)
+#[test]
+fn the_pc_logs_and_updates_follow_lang_on_windows() {
+    if !cfg!(windows) {
+        return;
+    }
+    let local = std::env::temp_dir().join(format!("sw-lang-pc-{}", std::process::id()));
+    let logs = local.join("stonewave").join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(
+        logs.join("stonewaved.log"),
+        "daemon: line without a time
+daemon: connection failed
+",
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("audit.jsonl"),
+        "{\"event\":\"connect.start\",\"result\":\"ok\"}
+",
+    )
+    .unwrap();
+    let run_pc = |args: &[&str]| {
+        common::stonewave()
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LOCALAPPDATA", &local)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the binary runs")
+    };
+    // updates
+    let de = out(&run_pc(&["server", "updates"]));
+    assert!(
+        de.contains("Es wird nichts eingespielt") && de.contains("Neustart nötig"),
+        "{de}"
+    );
+    assert!(
+        !de.contains("Nothing is installed") && !de.contains("Restart needed"),
+        "{de}"
+    );
+    for args in [
+        &["server", "updates", "--lang", "en"][..],
+        &["--lang", "en", "server", "updates"],
+        &["server", "--lang=en", "updates"],
+    ] {
+        let en = out(&run_pc(args));
+        assert!(
+            en.contains("Nothing is installed") && en.contains("Restart needed"),
+            "{args:?}
+{en}"
+        );
+        assert!(
+            !en.contains("Es wird nichts") && !en.contains("Neustart"),
+            "{en}"
+        );
+    }
+    // logs
+    let de = out(&run_pc(&["server", "logs", "--since", "1h"]));
+    assert!(
+        de.starts_with(
+            "Logs · PC · letzte 1h
+"
+        ),
+        "{de}"
+    );
+    assert!(de.contains("daemon: connection failed"), "{de}");
+    for args in [
+        &["server", "logs", "--since", "1h", "--lang", "en"][..],
+        &["--lang", "en", "server", "logs", "--since", "1h"],
+    ] {
+        let en = out(&run_pc(args));
+        assert!(
+            en.starts_with(
+                "Logs · PC · last 1h
+"
+            ),
+            "{args:?}
+{en}"
+        );
+        assert!(!en.contains("letzte"), "{en}");
+        // the lines of the machine are its own words in both
+        assert!(en.contains("daemon: connection failed"), "{en}");
+    }
+    // the JSON is the same bytes (apart from the time) in both languages, before and after the command
+    for args in [
+        &["server", "updates", "--json"][..],
+        &["server", "logs", "--json"][..],
+        &["server", "logs", "stonewaved", "--errors", "--json"][..],
+    ] {
+        let plain = run_pc(args);
+        let mut back = args.to_vec();
+        back.extend(["--lang", "en"]);
+        let mut front = vec!["--lang", "en"];
+        front.extend(args);
+        let (en, en2) = (run_pc(&back), run_pc(&front));
+        assert_eq!(plain.status.code(), en.status.code(), "{args:?}");
+        assert_eq!(without_ts(&plain), without_ts(&en), "{args:?}");
+        assert_eq!(without_ts(&plain), without_ts(&en2), "{args:?}");
+        assert_eq!(shape(&plain), shape(&en), "{args:?}");
+    }
+    // a name that is not the PC's: the same exit code and a sentence in each language
+    let o = run_pc(&["server", "logs", "nginx"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("gibt es auf diesem PC nicht"));
+    let o = run_pc(&["server", "logs", "nginx", "--lang", "en"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("does not exist on this PC"));
+    let _ = std::fs::remove_dir_all(&local);
 }
 
 /// `agent-shell` is the forced command of the agent sshd of a Linux server; on a Windows PC it has no meaning and says the calm sentence with

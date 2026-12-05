@@ -1393,7 +1393,11 @@ impl App {
                 entry.title,
                 words(&["server", "logs", "--errors", "--since", "1h", "--json"]),
                 Await::Report(ReportKind::Logs),
-                "Das Journal wird gelesen …",
+                if self.snap.os == Os::Windows {
+                    "Die Logs werden gelesen …"
+                } else {
+                    "Das Journal wird gelesen …"
+                },
             ),
             ServerWhat::Status => self.capture(
                 entry.title,
@@ -2864,7 +2868,7 @@ pub const SERVER_ENTRIES: [ServerEntry; 7] = [
 ];
 
 /// The entries of the server area of a Windows PC: only what works there. No Linux setup and no Linux revoke; "Trennen" is the revoke of a PC.
-pub const PC_ENTRIES: [ServerEntry; 4] = [
+pub const PC_ENTRIES: [ServerEntry; 6] = [
     ServerEntry {
         what: ServerWhat::Connect,
         label: crate::agent::words::SRV_CONNECT,
@@ -2888,6 +2892,22 @@ pub const PC_ENTRIES: [ServerEntry; 4] = [
         typed: "status",
         needs_root: false,
         about: "Ist dieser PC in Wave online, und läuft die Hintergrundaufgabe? Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Updates,
+        label: crate::agent::words::SRV_UPDATES,
+        title: "Updates",
+        typed: "updates",
+        needs_root: false,
+        about: "Muss dieser PC neu starten? Windows Update kümmert sich um die Updates, das Menü spielt nichts ein. Es wird nur gelesen.",
+    },
+    ServerEntry {
+        what: ServerWhat::Logs,
+        label: crate::agent::words::SRV_LOGS,
+        title: "Logs",
+        typed: "logs",
+        needs_root: false,
+        about: "Die Fehler der letzten Stunde aus den eigenen Dateien dieses PCs (Hintergrundaufgabe und Prüfprotokoll). Geheimnisse sind geschwärzt. Es wird nur gelesen.",
     },
     ServerEntry {
         what: ServerWhat::Disconnect,

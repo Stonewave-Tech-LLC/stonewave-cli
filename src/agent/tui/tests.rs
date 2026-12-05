@@ -3882,7 +3882,8 @@ fn the_plain_page_on_a_pc_ends_with_true_commands_and_a_mac_keeps_the_calm_sente
 }
 
 #[test]
-fn the_server_area_of_a_pc_offers_connect_check_and_state_and_nothing_of_linux() {
+fn the_server_area_of_a_pc_offers_connect_check_state_updates_logs_and_disconnect_and_nothing_of_linux()
+ {
     let mut r = Rig::start(pc_snap(Some(Brief::Online)));
     open_area(&mut r, 1);
     assert!(matches!(r.app.top(), Screen::Server { .. }));
@@ -3892,14 +3893,15 @@ fn the_server_area_of_a_pc_offers_connect_check_and_state_and_nothing_of_linux()
         "Verbinden …",
         "Prüfen",
         "Zustand",
+        "Updates",
+        "Logs",
+        "Trennen",
         "Als Befehl: stonewave connect",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
     for not in [
         "Gesundheit",
-        "Updates",
-        "Logs",
         "Einrichten",
         "Zugang sperren",
         "root",
@@ -3917,9 +3919,16 @@ fn the_server_area_of_a_pc_offers_connect_check_and_state_and_nothing_of_linux()
     assert!(page(&r).contains("Als Befehl: stonewave server check"));
     r.press(Key::Down);
     assert!(page(&r).contains("Als Befehl: stonewave server status"));
-    // only three rows: down again does not reach a fourth
+    r.press(Key::Down);
+    assert!(page(&r).contains("Als Befehl: stonewave server updates"));
+    r.press(Key::Down);
+    assert!(page(&r).contains("Als Befehl: stonewave server logs"));
+    r.press(Key::Down);
+    assert!(page(&r).contains("Als Befehl: stonewave server revoke"));
+    // six rows: down again stays on the last one, and nothing of Linux appears
     r.press(Key::Down);
     assert!(!page(&r).contains("Einrichten"));
+    assert!(page(&r).contains("Als Befehl: stonewave server revoke"));
     assert!(r.calls().is_empty(), "nothing started: {:?}", r.calls());
     r.keys(&[Key::Esc]);
     assert!(is_start(&r));
@@ -3953,6 +3962,147 @@ fn check_on_a_pc_runs_doctor_and_says_it_in_german() {
         assert!(!screen.contains(not), "{not}: {screen}");
     }
     assert!(!screen.contains("lässt sich einrichten"), "{screen}");
+}
+
+#[test]
+fn updates_on_a_pc_says_whether_a_restart_is_needed_and_that_windows_update_looks_after_the_rest() {
+    for (required, mark, verdict) in [
+        (
+            "true",
+            "◆ Neustart nötig",
+            "Starte Windows neu, wenn es dir passt",
+        ),
+        ("false", "✓ Neustart nötig", "Das Menü spielt nichts ein."),
+    ] {
+        let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+        let json = format!(
+            r#"{{"schema":"stonewave.updates/1","applicable":true,"os":"windows","installs_nothing":true,"updates":{{"collection":"not_collected","data":{{}},"not_collected":[{{"what":"windows_update","reason":"x","needs":null}}]}},"reboot":{{"collection":"collected","data":{{"required":{required}}},"not_collected":[]}},"findings":[],"commands":[]}}"#
+        );
+        r.world.capture_map = vec![("server updates --json".into(), 0, vec![json])];
+        open_area(&mut r, 1);
+        r.keys(&[Key::Down, Key::Down, Key::Down, E]);
+        assert_eq!(r.calls(), ["capture server updates --json"]);
+        let screen = r.screen();
+        for text in [
+            "Updates dieses PCs",
+            "Windows-Updates",
+            "nicht gelesen: Windows Update kümmert sich darum",
+            mark,
+            verdict,
+        ] {
+            assert!(screen.contains(text), "{text}: {screen}");
+        }
+        for not in [
+            "Paketlisten",
+            "Sicherheits-Updates",
+            "sudo",
+            "apt",
+            "Befehl für den Admin",
+        ] {
+            assert!(!screen.contains(not), "{not}: {screen}");
+        }
+        // Enter goes back, nothing was started that changes the PC
+        r.press(E);
+        assert!(matches!(r.app.top(), Screen::Server { .. }));
+        assert!(r.world.interactive_args.is_empty());
+    }
+    // a restart Windows did not report is "not checked", never a guess
+    let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+    let json = r#"{"schema":"stonewave.updates/1","applicable":true,"os":"windows","reboot":{"collection":"not_collected","data":{},"not_collected":[]}}"#;
+    r.world.capture_map = vec![("server updates --json".into(), 0, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, E]);
+    assert!(r.screen().contains("○ Neustart nötig"), "{}", r.screen());
+}
+
+fn pc_logs_json(daemon: &[&str], audit: &[&str], note: bool) -> Vec<String> {
+    let lines = |l: &[&str]| serde_json::to_string(l).unwrap();
+    let source = |id: &str, l: &[&str]| {
+        if note {
+            format!(
+                r#"{{"id":"{id}","kind":"file","readable":true,"reason":null,"note":"Die Datei gibt es noch nicht.","line_count":0,"redacted_lines":0,"lines":[]}}"#
+            )
+        } else {
+            format!(
+                r#"{{"id":"{id}","kind":"file","readable":true,"reason":null,"note":null,"line_count":{},"redacted_lines":0,"lines":{}}}"#,
+                l.len(),
+                lines(l)
+            )
+        }
+    };
+    vec![format!(
+        r#"{{"schema":"stonewave.logs/1","applicable":true,"os":"windows","scope":"system","since":"1h","errors_only":true,"max_lines":200,"secrets_blacked_out":true,"sources":[{{"id":"journal","kind":"journal","readable":false,"reason":"Windows hat kein Journal (journald). Gelesen werden nur die eigenen Dateien dieses PCs.","note":null,"line_count":0,"redacted_lines":0,"lines":[]}},{},{}]}}"#,
+        source("stonewaved.log", daemon),
+        source("audit.jsonl", audit)
+    )]
+}
+
+#[test]
+fn logs_on_a_pc_show_the_errors_of_its_own_files_newest_first_and_never_a_journal() {
+    let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+    r.world.capture_map = vec![(
+        "server logs --errors --since 1h --json".into(),
+        0,
+        pc_logs_json(
+            &[
+                "2026-12-03T10:00:01Z daemon: connection failed: timed out",
+                "2026-12-03T10:05:09Z daemon: refused: nope",
+            ],
+            &[
+                r#"{"ts":1,"event":"revoke.task_end","result":"attention","detail":"d","by":"stonewave-cli"}"#,
+            ],
+            false,
+        ),
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    assert_eq!(
+        r.calls(),
+        ["capture server logs --errors --since 1h --json"]
+    );
+    let screen = r.screen();
+    for text in [
+        "neueste zuerst",
+        "10:05:09",
+        "daemon: refused: nope",
+        "10:00:01",
+        "revoke.task_end · attention · d",
+        "audit.jsonl",
+        "Enter, Esc oder q zurück",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(
+        screen.find("10:05:09") < screen.find("10:00:01"),
+        "newest first: {screen}"
+    );
+    for not in ["Journal", "nicht lesbar", "sudo", "root"] {
+        assert!(!screen.contains(not), "{not}: {screen}");
+    }
+    // nothing there: one calm sentence; no file yet: another
+    let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+    r.world.capture_map = vec![(
+        "server logs --errors --since 1h --json".into(),
+        0,
+        pc_logs_json(&[], &[], false),
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    assert!(r.screen().contains("Alles ruhig."), "{}", r.screen());
+    let mut r = Rig::start(pc_snap(Some(Brief::NotConnected)));
+    r.world.capture_map = vec![(
+        "server logs --errors --since 1h --json".into(),
+        0,
+        pc_logs_json(&[], &[], true),
+    )];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    let screen = r.screen();
+    assert!(
+        screen.contains("Auf diesem PC gibt es noch keine Logs"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Alles ruhig."), "{screen}");
 }
 
 fn pc_status_json(connected: bool, task: &str) -> Vec<String> {
@@ -4059,8 +4209,8 @@ fn disconnect_on_a_pc_says_what_it_does_first_and_starts_revoke_only_after_a_yes
     open_area(&mut r, 1);
     let list = r.screen();
     assert!(list.contains("Trennen"), "{list}");
-    // the entry after Verbinden, Prüfen, Zustand
-    r.keys(&[Key::Down, Key::Down, Key::Down, E]);
+    // the last entry, after Verbinden, Prüfen, Zustand, Updates, Logs
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, Key::Down, E]);
     let screen = r.screen();
     for text in [
         "Diesen PC von Wave trennen?",

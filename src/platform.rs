@@ -3,9 +3,11 @@
 //! `doctor`, `status` and `server …` look at a Linux server (`/etc/os-release`, systemd, `/var/lib/stonewave`). On a Windows PC or a Mac
 //! there is nothing to look at, and a red list of failed Linux checks would only frighten. So these commands ask [`gate`] first: on anything
 //! but Linux it prints one calm German sentence (or one JSON object with `--json`) and the exit code is [`EXIT_NOT_HERE`].
-//! Four exceptions on a Windows PC: plain `doctor` runs with the short list of `pc_doctor.rs` ([`has_pc_doctor`]), `connect` enrols the
-//! PC with Wave and sets up its background task ([`has_pc_connect`]), `daemon` is that background part ([`has_pc_daemon`]), and `status`
-//! shows the state of the PC ([`has_pc_status`], `pc_status.rs`).
+//! Exceptions on a Windows PC: plain `doctor` runs with the short list of `pc_doctor.rs` ([`has_pc_doctor`]), `connect` enrols the
+//! PC with Wave and sets up its background task ([`has_pc_connect`]), `daemon` is that background part ([`has_pc_daemon`]), `status`
+//! shows the state of the PC ([`has_pc_status`], `pc_status.rs`), `revoke` disconnects it ([`has_pc_revoke`]), and `server logs` and
+//! `server updates` read the PC's own log files and ask Windows whether a restart is needed ([`has_pc_logs`], [`has_pc_updates`]). Still
+//! gated there: `doctor --health`, `setup`, `agent-shell` and `revoke --device`. A Mac is gated for all of it.
 //!
 //! The platform is a parameter ([`Os`]), not a `cfg`: the tests cover Windows, macOS and Linux on every runner.
 
@@ -86,8 +88,8 @@ impl Os {
 }
 
 /// Whether plain `doctor` (and `server check`) runs here with its own checks of a PC, instead of the calm sentence: on Windows, yes.
-/// Everything else of the server commands (`doctor --health`, `setup`, `server updates`, `server logs`)
-/// is still [`gate`]d there, and a Mac is gated for all of them (no build and no test machine yet).
+/// Of the other server commands only `doctor --health`, `setup`, `agent-shell` and `revoke --device` are still [`gate`]d there, and a Mac
+/// is gated for all of them (no build and no test machine yet).
 pub fn has_pc_doctor(os: &Os) -> bool {
     matches!(os, Os::Windows)
 }
@@ -113,6 +115,17 @@ pub fn has_pc_daemon(os: &Os) -> bool {
 /// Whether `revoke` runs here as the disconnect of a PC instead of the calm sentence: on Windows, yes. It ends and removes the background
 /// task of the current user and needs no administrator rights and no internet; a Mac is gated like for everything else.
 pub fn has_pc_revoke(os: &Os) -> bool {
+    matches!(os, Os::Windows)
+}
+
+/// Whether `server logs` runs here as the reader of the PC's own log files (`pc_logs.rs`) instead of the calm sentence: on Windows, yes. It
+/// reads two files of this user and nothing else; a Mac is gated like for everything else.
+pub fn has_pc_logs(os: &Os) -> bool {
+    matches!(os, Os::Windows)
+}
+
+/// Whether `server updates` runs here (`pc_updates.rs`: is a restart needed, read only) instead of the calm sentence: on Windows, yes.
+pub fn has_pc_updates(os: &Os) -> bool {
     matches!(os, Os::Windows)
 }
 
@@ -146,18 +159,6 @@ pub fn gate(
         writeln!(out, "{message}")
     };
     Some(EXIT_NOT_HERE)
-}
-
-/// [`gate`] for the machine this runs on, printing to stdout.
-pub fn gate_here(json: bool, schema: Option<&str>, lang: Lang) -> Option<std::process::ExitCode> {
-    gate(
-        &Os::current(),
-        json,
-        schema,
-        lang,
-        &mut std::io::stdout().lock(),
-    )
-    .map(std::process::ExitCode::from)
 }
 
 #[cfg(test)]
