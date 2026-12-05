@@ -897,7 +897,7 @@ fn json_report(f: &Facts) -> String {
     .to_string()
 }
 
-/// A refusal: one line on stderr that ends with the sentence the installers end with, and the exit code.
+/// A refusal: one line on stderr that ends with [`REFUSED_END`], and the exit code.
 fn refuse(why: &str) -> ExitCode {
     eprintln!("  {}. {REFUSED_END}", why.trim_end_matches('.'));
     ExitCode::from(EXIT_REFUSED)
