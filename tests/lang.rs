@@ -353,3 +353,44 @@ fn the_json_is_the_same_in_both_languages() {
         assert!(!want.contains("\"lang\""), "{want}");
     }
 }
+
+/// On a Windows PC `doctor` has checks of its own: German by default, English with `--lang en` before or after the command, and the JSON is
+/// the same in both (a made-up value of one run, such as milliseconds, aside: see `shape`).
+#[test]
+fn the_pc_doctor_follows_lang_on_windows() {
+    if !cfg!(windows) {
+        return;
+    }
+    let de = out(&run(&["doctor"]));
+    assert!(
+        de.contains("Dieser Rechner · Windows-PC") && de.contains("Verbindung zu Stonewave"),
+        "{de}"
+    );
+    assert!(de.contains("noch nicht verbunden") || de.contains("verbunden"));
+    assert!(
+        !de.contains("This computer") && !de.contains("Outbound"),
+        "{de}"
+    );
+    for args in [
+        &["doctor", "--lang", "en"][..],
+        &["--lang", "en", "doctor"],
+        &["server", "check", "--lang=en"],
+    ] {
+        let en = out(&run(args));
+        assert!(
+            en.contains("This computer · Windows PC") && en.contains("Outbound"),
+            "{args:?}\n{en}"
+        );
+        assert!(
+            !en.contains("Dieser Rechner") && !en.contains("Festplatte"),
+            "{en}"
+        );
+    }
+    // the JSON names the English words in every language, and nothing of the German text
+    let j = out(&run(&["doctor", "--json", "--lang", "en"]));
+    assert!(!j.contains("Festplatte") && !j.contains("frei auf"), "{j}");
+    assert_eq!(
+        shape(&run(&["doctor", "--json"])),
+        shape(&run(&["doctor", "--json", "--lang", "en"]))
+    );
+}

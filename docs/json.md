@@ -15,7 +15,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
    `agent`, ...), `<n>` a whole number starting at 1.
 5. **An exit code that means something.** `0` when the command did its job and the report could be made. Say in the command's help what `1` means
    (a finding to act on, as `doctor --health` does for `high` and `critical`; or that the command itself failed). `2` is a wrong command line. `4` is "not for this
-   machine" (the server commands on a Windows PC or a Mac): the object then says `"applicable": false`, `"reason"`, `"os"` and a `"message"`; on Linux
+   machine" (the server commands on a Windows PC or a Mac, except plain `doctor` on a Windows PC, which runs there): the object then says `"applicable": false`, `"reason"`, `"os"` and a `"message"`; on Linux
    the server commands' objects say `"applicable": true`. A
    command never exits `0` after printing something that is not the object described here.
 6. **Breaking changes get a new number.** Adding a field is not breaking: readers must ignore fields they do not know. Removing or renaming a field,
@@ -48,7 +48,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `server updates --json` | `stonewave.updates/1` | yes | `1` when a finding is `high` (security updates), else `0` | yes |
 | `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` blacks out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`); `2` is a wrong command line | yes |
 | `status --json` | no | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed; `4` on a machine that is not a Linux server (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | partly: **no `schema` field yet** |
-| `doctor --json` | no | yes | `0` when no check failed, `1` otherwise; `4` on a machine that is not a Linux server (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | partly: **no `schema` field yet** |
+| `doctor --json` | no | yes | `0` when no check failed, `1` otherwise; on a Windows PC the same, with the checks of a PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | partly: **no `schema` field yet** |
 | `agent status --json` | no | yes | always `0`; "not connected" is `"connected": false` with a `reason` | partly: **no `schema` field yet** |
 | `update --check --json` | `stonewave.update/1` | yes | `0` up to date (also when this program is newer), `1` a newer release exists, `3` it could not be checked (the object says why: `checked: false`, `error`); `2` is a wrong command line | yes |
 | `whoami --json` | `stonewave.whoami/1` | yes: `person` {id, name, role}, `company` {id, name, slug}, `expires_at`; no email, no token | `0` when Wave answered; `1` with nothing on stdout and one German sentence on stderr when nobody is signed in or Wave refused | yes |
@@ -59,6 +59,8 @@ release. This page is the rule for **every new** `--json` output, and says hones
 `checked`, `error`, `target` and `replace_allowed` (false on a server install, where `install.sh` replaces). The command line `update --json` without `--check` is refused (2).
 
 `server updates --json` (`src/updates.rs`): `updates` and `reboot` each with `collection`, `data` and `not_collected` (the same `data` objects as the checks of the same name in `stonewave.health/1`), `findings` (the `updates:*` and `reboot:*` findings of `doctor --health`, word for word), `commands` (what an administrator would type; `run_by_stonewave` is always `false`), `installs_nothing: true` and `highest`.
+
+`doctor --json` on a Windows PC (`src/pc_doctor.rs`) is the object of the Linux doctor, field for field (`host`, `passed`, `checks` as a list of `id`, `level` and `detail`, `applicable: true`), plus `"os": "windows"`. The checks are `os`, `arch`, `curl`, `outbound`, `disk` and `connected` (a PC has no `root`, `systemd`, `openssh`, `clock`, `firewall` or `existing`). `level` is `ok`, `warn`, `fail` or `info`; `passed` is false and the exit code is `1` only when a check is `fail`. `detail` is English in both languages, and the object carries no secrets and no path of the user's profile. On Linux the object is unchanged and has no `os` field. On a Mac the command still exits `4`.
 
 `server logs --json` (`src/logs.rs`): `scope` (`system`, `unit:<name>`, or `own-service` for the agent), `since`, `errors_only`, `max_lines`, `secrets_blacked_out` and `sources[]`, each with `id`, `kind` (`journal` or `file`), `readable`, `reason` (German sentence, when not readable), `note`, `line_count`, `redacted_lines` and `lines`. The agent gets the same object inside `{"ts":…,"logs":{…}}` from `agent-shell logs`.
 

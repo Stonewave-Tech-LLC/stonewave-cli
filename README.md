@@ -8,7 +8,7 @@ For servers it connects a company's Linux servers to [Wave](https://stonewavetec
 agent gets **safe, scoped hands** on them: short-lived SSH certificates, only the rights an admin gave, every action logged with
 the person it was done for.
 
-> **Early build.** `stonewave doctor` is read only. `stonewave connect` signs in with a device code, registers the
+> **Early build.** `stonewave doctor` is read only (on a Windows PC it checks that PC; everything else of the server commands is for Linux servers). `stonewave connect` signs in with a device code, registers the
 > server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). `setup`, `revoke` and the daemon
 > are real. The Wave side is not switched on for customers yet: the relay is for Stonewave's own servers first.
 > `connect --demo` and `status --demo` only show how the finished CLI will look.
@@ -43,7 +43,7 @@ Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.con
 `timedatectl show` and `df`, and opens one TCP connection to `account.stonewavetech.com:443` without sending
 anything. Exit code 0 means no check failed.
 
-**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`: it only proves the sign-in of a server, which is of no use on a PC), `doctor`, `status` and every `server ...` command check the platform first. On
+**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`: it only proves the sign-in of a server, which is of no use on a PC), `doctor`, `status` and every `server ...` command check the platform first (plain `doctor` on a Windows PC is the one exception, see below). On
 anything but Linux they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
 für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
 Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
@@ -51,6 +51,21 @@ Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 
 has one: `stonewave.health/1`, `stonewave.updates/1`, `stonewave.logs/1`; `doctor` and `status` have none yet), `"applicable": false`,
 `"reason": "not_linux"`, `"os"` (`windows`, `macos`, or the name of the other system) and `"message"` (the sentence). Every JSON output of these
 commands on Linux gains `"applicable": true`; nothing else in them changed. The demos (`status --demo`) and everything about agents work everywhere.
+
+**On a Windows PC, `doctor` runs.** Plain `stonewave doctor` (also `stonewave server check`, also with `--json`) does not say exit code 4 on Windows: it shows a short list for this PC, headed "Dieser Rechner · Windows-PC" (`This computer · Windows PC` with `--lang en`). Read only, no administrator rights, no commands run for it: the values come straight from Windows.
+
+| Check | What it looks at | Level |
+|---|---|---|
+| `os` | Windows version and build, from `RtlGetVersion` | ok for Windows 11 and Windows 10 build 17063 or later; older: warn (`curl.exe` is there from build 17063) |
+| `arch` | the CPU this program was built for | ok for x86_64; anything else: warn ("no release build for this yet") |
+| `curl` | `curl.exe` in the Windows system folder (sign-in needs it) | ok, or fail when it is missing |
+| `outbound` | one TCP connection to `account.stonewavetech.com:443`, nothing is sent | ok; fail when blocked (warn when a proxy is set) |
+| `disk` | free space on the drive of `%LOCALAPPDATA%` | ok from 500 MB, else warn |
+| `connected` | whether `%LOCALAPPDATA%\stonewave\server\server.json` exists ("noch nicht verbunden" / "verbunden"; nothing writes that file yet) | info only |
+
+There is no root, systemd, OpenSSH, clock or firewall check on a PC. The exit code means the same as on Linux: 0 when no check failed, 1 when one did. `--json` is the same object as on Linux (`host`, `passed`, `checks` with `id`, `level` and `detail`, `applicable`) plus `"os": "windows"`, English in both languages.
+
+Still exit code 4 on a Windows PC, as before: `doctor --health`, `status`, `setup`, `revoke`, `connect` (also `--sign-in-only`), `server updates` and `server logs`. A **Mac** is still gated for every one of them, plain `doctor` included.
 
 **One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
 `--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
@@ -259,7 +274,7 @@ stonewave                      # on a terminal: the full-screen menu, starting o
 stonewave agents               # the same menu, opened on the page of the coding agents
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
-stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux
+stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check` on a Windows PC, which runs)
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
@@ -457,6 +472,7 @@ by `scripts/cast2gif.py` with Pillow.
 |---|---|
 | `src/main.rs` | arguments, commands |
 | `src/doctor.rs` | the read-only checks (account and relay reachable) |
+| `src/pc_doctor.rs` | the checks of `doctor` on a Windows PC (and the few Windows calls they stand on) |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
 | `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`) |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |

@@ -27,7 +27,7 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(3);
 /// OpenSSH from this version has everything the agent SSH needs
 /// (certificates, `ExposeAuthInfo`, principals files, KRLs).
 const MIN_OPENSSH: (u32, u32) = (8, 2);
-const MIN_FREE_MB: u64 = 500;
+pub(crate) const MIN_FREE_MB: u64 = 500;
 const SSHD: &str = "/usr/sbin/sshd";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +105,26 @@ pub trait Probe: Sync {
     /// Opens and closes a TCP connection; returns how long it took.
     fn connect(&self, host: &str, port: u16) -> std::result::Result<Duration, String>;
     fn env(&self, name: &str) -> Option<String>;
+
+    // What the checks of a Windows PC ("PC mode", `pc_doctor.rs`) read. The Linux checks never ask for them. A made-up machine answers
+    // what the test needs; the defaults say "not known".
+
+    /// Windows version and build, as `RtlGetVersion` says it; `None` when it cannot be read (and on every system but Windows).
+    fn windows_version(&self) -> Option<crate::pc_doctor::WinVersion> {
+        None
+    }
+    /// The CPU architecture this program was built for (`std::env::consts::ARCH`).
+    fn cpu_arch(&self) -> String {
+        std::env::consts::ARCH.to_owned()
+    }
+    /// Whether `name` is a file in the Windows system folder; `None` when that folder is not known.
+    fn system_file_exists(&self, _name: &str) -> Option<bool> {
+        None
+    }
+    /// Free megabytes for the caller on the drive of `path`; `None` when they cannot be read.
+    fn free_mb(&self, _path: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// The real machine.
@@ -166,6 +186,18 @@ impl Probe for System {
 
     fn env(&self, name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|v| !v.is_empty())
+    }
+
+    fn windows_version(&self) -> Option<crate::pc_doctor::WinVersion> {
+        crate::pc_doctor::sys::windows_version()
+    }
+
+    fn system_file_exists(&self, name: &str) -> Option<bool> {
+        crate::pc_doctor::sys::system_file_exists(name)
+    }
+
+    fn free_mb(&self, path: &str) -> Option<u64> {
+        crate::pc_doctor::sys::free_mb(path)
     }
 }
 
@@ -300,9 +332,9 @@ pub fn parse_df_free_mb(text: &str) -> Option<u64> {
 // ---------------------------------------------------------------- checks
 
 /// What one check found: its level and a short detail, in English and in German.
-type Finding = (Level, String, String);
+pub(crate) type Finding = (Level, String, String);
 
-fn found(level: Level, en: impl Into<String>, de: impl Into<String>) -> Finding {
+pub(crate) fn found(level: Level, en: impl Into<String>, de: impl Into<String>) -> Finding {
     (level, en.into(), de.into())
 }
 
@@ -489,11 +521,23 @@ fn relay_endpoint(p: &dyn Probe) -> (String, u16) {
 }
 
 fn outbound(p: &dyn Probe) -> Finding {
+    outbound_to(p, Some(relay_endpoint(p)))
+}
+
+/// The outbound check. `relay` is where the daemon of this server connects; `None` on a PC that has no daemon yet: then only the account
+/// is looked at.
+pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>) -> Finding {
     match p.connect(OUTBOUND_HOST, 443) {
         Ok(d) => {
             // The sign-in goes to the account, the daemon lives on the relay: both must be reachable. The relay is
             // only a warning, because it may not be switched on yet.
-            let (host, port) = relay_endpoint(p);
+            let Some((host, port)) = relay else {
+                return found(
+                    Level::Ok,
+                    format!("account {} ms (port 443)", d.as_millis()),
+                    format!("Stonewave-Konto {} ms (Port 443)", d.as_millis()),
+                );
+            };
             match p.connect(&host, port) {
                 Ok(r) => found(
                     Level::Ok,
@@ -621,8 +665,11 @@ fn existing(p: &dyn Probe) -> Finding {
 
 type CheckFn = fn(&dyn Probe) -> Finding;
 
+/// One row of a check list: id, English label, German label, check.
+pub(crate) type Def = (&'static str, &'static str, &'static str, CheckFn);
+
 /// All checks, in the order they are shown: id, English label, German label, check.
-pub const CHECKS: [(&str, &str, &str, CheckFn); 10] = [
+pub const CHECKS: [Def; 10] = [
     ("os", "System", "System", os),
     ("arch", "CPU", "CPU", arch),
     ("root", "Root", "Root-Rechte", root),
@@ -652,8 +699,12 @@ fn to_check(
 }
 
 pub fn run_all(p: &dyn Probe) -> Vec<Check> {
-    CHECKS
-        .iter()
+    run_defs(p, &CHECKS)
+}
+
+/// Runs the checks of one list, in its order.
+pub(crate) fn run_defs(p: &dyn Probe, defs: &[Def]) -> Vec<Check> {
+    defs.iter()
         .map(|&(id, label, label_de, f)| to_check(id, label, label_de, f(p)))
         .collect()
 }
@@ -870,6 +921,15 @@ fn waiting_row(m: ColorMode, label: &str) -> String {
 
 /// Machine-readable result for agents: one JSON object.
 pub fn to_json(host: &str, checks: &[Check]) -> String {
+    json_with(host, checks, "")
+}
+
+/// The JSON of the PC checks: the same object as [`to_json`] (same fields, in the same order), with `"os":"windows"` after `applicable`.
+pub fn to_json_pc(host: &str, checks: &[Check]) -> String {
+    json_with(host, checks, r#","os":"windows""#)
+}
+
+fn json_with(host: &str, checks: &[Check], tail: &str) -> String {
     let items: Vec<String> = checks
         .iter()
         .map(|c| {
@@ -882,11 +942,44 @@ pub fn to_json(host: &str, checks: &[Check]) -> String {
         })
         .collect();
     format!(
-        r#"{{"host":"{}","passed":{},"checks":[{}],"applicable":true}}"#,
+        r#"{{"host":"{}","passed":{},"checks":[{}],"applicable":true{tail}}}"#,
         json_escape(host),
         passed(checks),
         items.join(",")
     )
+}
+
+/// Which list of checks a screen shows: those of a Linux server, or those of a Windows PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Server,
+    Pc,
+}
+
+impl Kind {
+    /// The list for this system: the PC checks on Windows, else the checks of a server.
+    pub fn of(os: &crate::platform::Os) -> Kind {
+        if crate::platform::has_pc_doctor(os) {
+            Kind::Pc
+        } else {
+            Kind::Server
+        }
+    }
+
+    pub(crate) fn defs(self) -> &'static [Def] {
+        match self {
+            Kind::Server => &CHECKS,
+            Kind::Pc => &crate::pc_doctor::PC_CHECKS,
+        }
+    }
+
+    /// The JSON of finished checks.
+    pub fn json(self, host: &str, checks: &[Check]) -> String {
+        match self {
+            Kind::Server => to_json(host, checks),
+            Kind::Pc => to_json_pc(host, checks),
+        }
+    }
 }
 
 /// Runs the checks one after another and shows them as they finish.
@@ -894,18 +987,25 @@ pub fn to_json(host: &str, checks: &[Check]) -> String {
 /// Each check runs on its own detached thread, so the screen keeps moving
 /// while one waits and Ctrl-C stops at once (a check still running is simply
 /// left behind when the program ends).
-pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe, lang: Lang) -> Result<Vec<Check>> {
+pub fn show(
+    term: &mut Term,
+    host: &str,
+    p: &'static dyn Probe,
+    lang: Lang,
+    kind: Kind,
+) -> Result<Vec<Check>> {
     let m = term.mode();
-    let label_w = label_width(lang);
+    let defs = kind.defs();
+    let label_w = label_width(defs, lang);
     term.blank();
-    for l in head_lines(m, host, lang) {
+    for l in head_lines(m, host, lang, kind) {
         term.line(&l);
     }
     term.blank();
 
-    let mut done: Vec<Check> = Vec::with_capacity(CHECKS.len());
+    let mut done: Vec<Check> = Vec::with_capacity(defs.len());
     if !term.caps.live {
-        for c in run_all(p) {
+        for c in run_defs(p, defs) {
             term.line(&row(m, &c, label_w, lang));
             done.push(c);
         }
@@ -916,7 +1016,7 @@ pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe, lang: Lang) -> R
     term.hide_cursor();
     let mark = term.mark();
     let t0 = Instant::now();
-    for (i, &(id, label, label_de, f)) in CHECKS.iter().enumerate() {
+    for (i, &(id, label, label_de, f)) in defs.iter().enumerate() {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(f(p));
@@ -930,7 +1030,7 @@ pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe, lang: Lang) -> R
             let mut lines: Vec<String> = done.iter().map(|c| row(m, c, label_w, lang)).collect();
             lines.push(running_row(m, lang.pick(label_de, label), label_w, t, lang));
             lines.extend(
-                CHECKS[i + 1..]
+                defs[i + 1..]
                     .iter()
                     .map(|&(_, l, l_de, _)| waiting_row(m, lang.pick(l_de, l))),
             );
@@ -954,25 +1054,24 @@ pub fn show(term: &mut Term, host: &str, p: &'static dyn Probe, lang: Lang) -> R
 }
 
 /// The widest label, so the details line up.
-fn label_width(lang: Lang) -> usize {
-    CHECKS
-        .iter()
+fn label_width(defs: &[Def], lang: Lang) -> usize {
+    defs.iter()
         .map(|&(_, l, l_de, _)| lang.pick(l_de, l).chars().count())
         .max()
         .unwrap_or(0)
 }
 
 /// The heading of the screen and its promise.
-fn head_lines(m: ColorMode, host: &str, lang: Lang) -> [String; 2] {
+fn head_lines(m: ColorMode, host: &str, lang: Lang, kind: Kind) -> [String; 2] {
+    let title = match (kind, lang) {
+        (Kind::Server, Lang::De) => format!("Prüfe {host}"),
+        (Kind::Server, Lang::En) => format!("Checking {host}"),
+        // the machine's name is in the banner above; this says which kind of machine the list is for
+        (Kind::Pc, Lang::De) => "Dieser Rechner · Windows-PC".to_owned(),
+        (Kind::Pc, Lang::En) => "This computer · Windows PC".to_owned(),
+    };
     [
-        format!(
-            "{INDENT}{} {}",
-            m.fg(pal::CYAN, "●"),
-            m.bold(&match lang {
-                Lang::De => format!("Prüfe {host}"),
-                Lang::En => format!("Checking {host}"),
-            })
-        ),
+        format!("{INDENT}{} {}", m.fg(pal::CYAN, "●"), m.bold(&title)),
         format!(
             "{DETAIL}{}",
             m.fg(
@@ -987,7 +1086,7 @@ fn head_lines(m: ColorMode, host: &str, lang: Lang) -> [String; 2] {
 }
 
 /// The closing line: what the result means.
-fn verdict_line(m: ColorMode, checks: &[Check], lang: Lang) -> String {
+fn verdict_line(m: ColorMode, checks: &[Check], lang: Lang, kind: Kind) -> String {
     let fails = checks.iter().filter(|c| c.level == Level::Fail).count();
     let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
     if fails == 0 {
@@ -999,7 +1098,10 @@ fn verdict_line(m: ColorMode, checks: &[Check], lang: Lang) -> String {
         format!(
             "{INDENT}{} {}{}",
             m.fg_bold(pal::GREEN, "✓"),
-            m.bold(lang.pick("Bereit zum Verbinden", "Ready to connect")),
+            m.bold(match kind {
+                Kind::Server => lang.pick("Bereit zum Verbinden", "Ready to connect"),
+                Kind::Pc => lang.pick("Alles in Ordnung", "All good"),
+            }),
             m.fg(pal::GREY, &extra)
         )
     } else {
@@ -1014,10 +1116,10 @@ fn verdict_line(m: ColorMode, checks: &[Check], lang: Lang) -> String {
 }
 
 /// The closing lines: what the result means.
-pub fn verdict(term: &mut Term, checks: &[Check], lang: Lang) -> Result<()> {
+pub fn verdict(term: &mut Term, checks: &[Check], lang: Lang, kind: Kind) -> Result<()> {
     let m = term.mode();
     term.blank();
-    term.line(&verdict_line(m, checks, lang));
+    term.line(&verdict_line(m, checks, lang, kind));
     term.flush()?;
     Ok(())
 }
@@ -1025,11 +1127,16 @@ pub fn verdict(term: &mut Term, checks: &[Check], lang: Lang) -> Result<()> {
 /// The whole text of `stonewave doctor` for finished checks, without colour: what the screen shows at the end (not the banner above it).
 #[cfg(test)]
 fn plain_screen(host: &str, checks: &[Check], lang: Lang) -> String {
+    plain_screen_kind(host, checks, lang, Kind::Server)
+}
+
+#[cfg(test)]
+pub(crate) fn plain_screen_kind(host: &str, checks: &[Check], lang: Lang, kind: Kind) -> String {
     let m = ColorMode::None;
-    let label_w = label_width(lang);
+    let label_w = label_width(kind.defs(), lang);
     let mut out = String::new();
     out.push('\n');
-    for l in head_lines(m, host, lang) {
+    for l in head_lines(m, host, lang, kind) {
         out.push_str(&l);
         out.push('\n');
     }
@@ -1039,7 +1146,7 @@ fn plain_screen(host: &str, checks: &[Check], lang: Lang) -> String {
         out.push('\n');
     }
     out.push('\n');
-    out.push_str(&verdict_line(m, checks, lang));
+    out.push_str(&verdict_line(m, checks, lang, kind));
     out.push('\n');
     out
 }
@@ -1405,40 +1512,40 @@ PRETTY_NAME=\"Fedora 41\"
         let m = ColorMode::None;
         let good = run_all(&good_server());
         assert_eq!(
-            verdict_line(m, &good, Lang::De).trim(),
+            verdict_line(m, &good, Lang::De, Kind::Server).trim(),
             "✓ Bereit zum Verbinden"
         );
         assert_eq!(
-            verdict_line(m, &good, Lang::En).trim(),
+            verdict_line(m, &good, Lang::En, Kind::Server).trim(),
             "✓ Ready to connect"
         );
         let soft = run_all(&servers()[2]);
         assert_eq!(
-            verdict_line(m, &soft, Lang::De).trim(),
+            verdict_line(m, &soft, Lang::De, Kind::Server).trim(),
             "✓ Bereit zum Verbinden · 4 zum Ansehen"
         );
         assert_eq!(
-            verdict_line(m, &soft, Lang::En).trim(),
+            verdict_line(m, &soft, Lang::En, Kind::Server).trim(),
             "✓ Ready to connect · 4 to look at"
         );
         let failing = run_all(&servers()[1]);
         assert_eq!(
-            verdict_line(m, &failing, Lang::De).trim(),
+            verdict_line(m, &failing, Lang::De, Kind::Server).trim(),
             "✗ Nicht bereit · 4 Prüfungen fehlgeschlagen"
         );
         assert_eq!(
-            verdict_line(m, &failing, Lang::En).trim(),
+            verdict_line(m, &failing, Lang::En, Kind::Server).trim(),
             "✗ Not ready · 4 checks failed"
         );
         let mut one = good_server();
         one.files.remove("/run/systemd/system");
         let one = run_all(&one);
         assert_eq!(
-            verdict_line(m, &one, Lang::De).trim(),
+            verdict_line(m, &one, Lang::De, Kind::Server).trim(),
             "✗ Nicht bereit · 1 Prüfung fehlgeschlagen"
         );
         assert_eq!(
-            verdict_line(m, &one, Lang::En).trim(),
+            verdict_line(m, &one, Lang::En, Kind::Server).trim(),
             "✗ Not ready · 1 check failed"
         );
     }
