@@ -468,7 +468,9 @@ fn connect_pc(
     connect_on(term, host, account, http, enrol, lang, &machine)
 }
 
-/// The identity of a PC that is connected already: its key and identity are there, and Wave has not cut it off (no marker).
+/// The identity of a PC that is connected already: its key and identity are there, Wave has not cut it off (no marker), and the
+/// relay address in the identity is one the daemon can use. A PC whose address is unusable is enrolled anew by `connect`, which
+/// replaces the bad file (reusing it would stop the daemon again at once).
 fn pc_already_connected(machine: &Machine<'_>) -> Option<relay::Identity> {
     if machine
         .paths
@@ -478,7 +480,9 @@ fn pc_already_connected(machine: &Machine<'_>) -> Option<relay::Identity> {
     {
         return None;
     }
-    relay::load(&machine.paths).map(|(_, id)| id)
+    relay::load(&machine.paths)
+        .map(|(_, id)| id)
+        .filter(|id| Account::parse(&id.relay).is_ok())
 }
 
 /// `connect` on a PC that is connected already: no second enrolment, no sign-in (nothing new is asked of Wave). The key stays; the
@@ -2421,6 +2425,54 @@ mod tests {
         );
         assert!(matches!(out, Outcome::Done));
         assert!(!pc.paths().dir.join("revoked").exists());
+    }
+
+    /// The daemon stopped because the relay address in `server.json` is unusable: `connect` must not reuse that file, it enrols anew.
+    #[test]
+    fn a_pc_with_an_unusable_relay_address_is_enrolled_anew_by_connect() {
+        let pc = Pc::new();
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let machine = Machine {
+            sys: &pc.sys,
+            paths: pc.paths(),
+            checks: &|| panic!("no checks"),
+            pc: None,
+            bg: None,
+        };
+        let good = relay::load(&pc.paths()).unwrap().1;
+        assert!(Account::parse(&good.relay).is_ok());
+        assert!(pc_already_connected(&machine).is_some());
+        // the file now holds an address nobody can use
+        let bad = relay::Identity {
+            relay: "this is not an address".into(),
+            ..good.clone()
+        };
+        std::fs::write(pc.paths().identity(), bad.to_json()).unwrap();
+        assert!(
+            pc_already_connected(&machine).is_none(),
+            "not taken as connected"
+        );
+        // connect goes the whole way again and replaces the file
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let now = relay::load(&pc.paths()).unwrap().1;
+        assert!(Account::parse(&now.relay).is_ok(), "{}", now.relay);
+        assert!(pc_already_connected(&machine).is_some());
     }
 
     /// Wave only switches the relay on for some companies: one calm sentence, nothing written, no code on the screen.
