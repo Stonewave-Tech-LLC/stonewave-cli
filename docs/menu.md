@@ -51,7 +51,7 @@ says "nicht angemeldet".
 | Area | Summary (example) | What the page does |
 |---|---|---|
 | **Agenten** | `2 verbunden · Station läuft` | the agents page below |
-| **Server** | on a Windows PC `dieser Rechner · Windows-PC · online` (or `· nicht verbunden`, `· verbindet`, `· angehalten`, `· von Wave getrennt`, `· offline`, `· noch keine Meldung`; read from the PC's own files, no program is started), on a Mac `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
+| **Server** | on a Windows PC `dieser Rechner · Windows-PC · online` (or `· nicht verbunden`, `· verbindet`, `· angehalten`, `· von Wave getrennt`, `· von dir getrennt`, `· offline`, `· noch keine Meldung`; read from the PC's own files, no program is started), on a Mac `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
 | **Firma** | `<Firma>` when signed in, else `nicht angemeldet` | signed in: runs `stonewave company show` and shows name, members, modules and units; not signed in: one sentence and Enter signs in |
 | **Flotte** | `6 Agenten · 2 aktiv · 1 Freigabe offen` (signed in; `stonewave fleet` until it was read, `noch nicht verfügbar` when the Wave server lacks the routes) or `nicht angemeldet` | signed in: the agents (name, kind, how they are as Wave says it, what they work on, last session) and the open approvals below them; the page is read again every few seconds. Up and Down choose an approval, **Enter shows its link** (and opens it in the browser when it is Wave's own); approvals are decided in Wave, never here. Not signed in: one sentence and Enter signs in. A server without the routes: one sentence, nothing to press. Nothing on this page changes anything (only `GET`) |
 | **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |
@@ -69,15 +69,16 @@ the server area (the agent commands refuse root anyway).
 
 On a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
 
-**On a Windows PC** the area is a list of three entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
+**On a Windows PC** the area is a list of four entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
 
 | Entry | Starts | Typed | Asks first |
 |---|---|---|---|
 | Verbinden … | `connect` (in the terminal, the menu steps aside) | `stonewave connect` | yes: one page that says what it does (sign-in in the browser, no administrator rights, a background task of your user that sends a report every minute and takes nothing from Wave), then "Ja" starts the command, which asks again |
 | Prüfen | `doctor --json` | `stonewave server check` | no |
 | Zustand | `status --json` | `stonewave server status` | no |
+| Trennen … | `revoke --yes` (in the terminal, the menu steps aside) | `stonewave revoke` | yes: one page that says what it does (the PC goes offline in Wave, the task `Stonewave-PC` is ended and removed, the key stays, `stonewave connect` brings it back; no administrator rights, no internet), **Nein** is the default and Esc goes back; "Ja" runs `revoke --yes`, because this page was the question |
 
-Prüfen and Zustand are read-only pages in the style of the demos, in German (the sentences of the JSON, which is English, are said in German by the same table `stonewave status` uses). There is no Gesundheit, Updates or Logs (they are for Linux servers and still say exit 4 on a PC), no Einrichten and no Zugang sperren (revoking a PC comes with its own step). Nothing here asks for administrator rights. The rest of this section is the Linux server.
+Prüfen and Zustand are read-only pages in the style of the demos, in German (the sentences of the JSON, which is English, are said in German by the same table `stonewave status` uses). There is no Gesundheit, Updates or Logs (they are for Linux servers and still say exit 4 on a PC), no Einrichten and no Zugang sperren (Trennen is the revoke of a PC). Nothing here asks for administrator rights. The rest of this section is the Linux server.
 
 Seven entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
 
@@ -96,7 +97,7 @@ label on the left, what it found on the right, one sentence of verdict below.
 
 - **Changes are questions with *Nein* as the default.** `setup` always shows its own `--dry-run` preview first, whole, then the question; Enter on it
   changes nothing. `revoke` shows its preview and asks twice. After a "Ja" the real command gets the terminal and asks its own questions as well
-  (the menu never passes `--yes`).
+  (the menu never passes `--yes`, with one exception: on a Windows PC "Trennen" runs `revoke --yes` after its own confirm page, which says what happens and has **Nein** as the default).
 - **sudo:** a command that needs root is not started without root. The menu does not call sudo; it shows the exact typed command
   (`sudo stonewave server setup`) and that `sudo stonewave` opens the whole menu as root.
 - A result that is not the expected JSON is shown as the command printed it.

@@ -472,11 +472,11 @@ fn connect_pc(
 /// relay address in the identity is one the daemon can use. A PC whose address is unusable is enrolled anew by `connect`, which
 /// replaces the bad file (reusing it would stop the daemon again at once).
 fn pc_already_connected(machine: &Machine<'_>) -> Option<relay::Identity> {
-    if machine
-        .paths
-        .dir
-        .join(crate::pc_service::REVOKED_FILE)
-        .exists()
+    // a marker of Wave's cut-off means the key is dead; the user's own `revoke` leaves the key good, so `connect` reuses it
+    let marker = machine.paths.dir.join(crate::pc_service::REVOKED_FILE);
+    if marker.exists()
+        && !std::fs::read_to_string(&marker)
+            .is_ok_and(|t| t.starts_with(crate::pc_service::LOCAL_MARKER_PREFIX))
     {
         return None;
     }
@@ -1010,6 +1010,7 @@ fn enrol_and_set_up(
 /// The end of `connect` on a PC, once its key is stored: the task is set up and started, the line to Wave is waited for (a little), and
 /// then what is true is said: online, still connecting, or refused because the company has no server connections yet.
 fn pc_online(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outcome> {
+    use crate::pc_audit::Verdict;
     use crate::pc_service::{Line, TASK_NAME};
     let m = term.mode();
     let bg = machine
@@ -1017,6 +1018,7 @@ fn pc_online(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outco
         .expect("a PC always has its background part (`connect_pc`)");
     // a new key makes the old cut-off void; the wrapper must not find the marker and stay off
     let since = crate::daemon::now_secs().saturating_sub(1);
+    bg.audit("connect.start", Verdict::Ok, "");
     let installed = bg
         .clear_revoked()
         .map_err(|e| {
@@ -1026,6 +1028,14 @@ fn pc_online(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outco
             )
         })
         .and_then(|()| bg.install(lang));
+    match &installed {
+        Ok(_) => bg.audit(
+            "connect.task_installed",
+            Verdict::Ok,
+            crate::pc_service::TASK_NAME,
+        ),
+        Err(e) => bg.audit("connect.task_installed", Verdict::Attention, e),
+    }
     let notes = match installed {
         Ok(n) => n,
         Err(e) => {
@@ -1076,6 +1086,19 @@ fn pc_online(term: &mut Term, machine: &Machine<'_>, lang: Lang) -> Result<Outco
     ));
     term.flush()?;
     let line = bg.wait_online(since);
+    bg.audit(
+        "connect.line",
+        if line == Line::Up {
+            Verdict::Ok
+        } else {
+            Verdict::Attention
+        },
+        match line {
+            Line::Up => "up",
+            Line::NotYet => "not up yet",
+            Line::NotEnabled => "not switched on at Wave",
+        },
+    );
     term.blank();
     match line {
         Line::Up => {
@@ -2425,6 +2448,62 @@ mod tests {
         );
         assert!(matches!(out, Outcome::Done));
         assert!(!pc.paths().dir.join("revoked").exists());
+    }
+
+    /// The user disconnected this PC with `stonewave revoke`: the key is still good, so `connect` reuses it (no sign-in, no new enrolment),
+    /// clears the marker and makes the task again. Status says "von dir getrennt" until then.
+    #[test]
+    fn connect_after_revoke_reuses_the_key_and_clears_the_marker() {
+        for lang in [Lang::De, Lang::En] {
+            let pc = Pc::new();
+            let (out, _) = run_connect_pc(
+                &pc,
+                lang,
+                signed_in(),
+                vec![reply(201, ENROLLED)],
+                true,
+                false,
+            );
+            assert!(matches!(out, Outcome::Done));
+            let seed = std::fs::read_to_string(pc.paths().seed()).unwrap();
+            let layout = crate::pc_service::Layout::in_local(pc.dir.path());
+            crate::pc_service::mark_stopped_by_user(&layout, crate::daemon::now_secs()).unwrap();
+            crate::pc_service::write_stopped_by_user(&layout, crate::daemon::now_secs()).unwrap();
+            // status says it is the user's doing, not Wave's
+            let inputs = crate::pc_status::read_files(&layout, crate::daemon::now_secs());
+            assert_eq!(
+                crate::pc_status::brief(&inputs),
+                crate::pc_status::Brief::StoppedByYou
+            );
+            assert!(!inputs.cut_off);
+            pc.bg.calls.borrow_mut().clear();
+            let machine = Machine {
+                sys: &pc.sys,
+                paths: pc.paths(),
+                checks: &|| panic!("a PC runs no checks of a server"),
+                pc: Some(crate::agent::key::Acl {
+                    exec: &pc.exec,
+                    user: "TESTPC\\ada",
+                }),
+                bg: Some(&pc.bg),
+            };
+            assert!(pc_already_connected(&machine).is_some());
+            let relay_acct = Account::parse("https://relay.test").unwrap();
+            // no answers for the relay: a second enrolment would fail the test
+            let relay_http = FakeHttp::new(vec![]);
+            let enrol = Enrol {
+                relay: &relay_acct,
+                http: &relay_http,
+                yes: true,
+                trust: Vec::new(),
+            };
+            let mut term = Term::capture();
+            let out = connect_pc_again(&mut term, &host_pc(), &enrol, lang, &machine).unwrap();
+            assert!(matches!(out, Outcome::Done), "{}", term.shown());
+            assert_eq!(pc.calls(), ["clear", "install", "wait"]);
+            assert!(!layout.revoked().exists(), "the marker is gone");
+            assert_eq!(std::fs::read_to_string(pc.paths().seed()).unwrap(), seed);
+        }
     }
 
     /// The daemon stopped because the relay address in `server.json` is unusable: `connect` must not reuse that file, it enrols anew.

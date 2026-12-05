@@ -3799,6 +3799,11 @@ fn the_server_row_of_a_pc_says_whether_it_is_online_in_both_screens_and_language
             "this computer · Windows PC · cut off by Wave",
         ),
         (
+            Some(Brief::StoppedByYou),
+            "dieser Rechner · Windows-PC · von dir getrennt",
+            "this computer · Windows PC · disconnected by you",
+        ),
+        (
             Some(Brief::Offline),
             "dieser Rechner · Windows-PC · offline",
             "this computer · Windows PC · offline",
@@ -4043,6 +4048,45 @@ fn connect_on_a_pc_says_what_it_does_first_and_starts_only_after_a_yes() {
     assert_eq!(r.world.interactive_args, vec![vec!["connect".to_owned()]]);
     assert!(
         r.screen().contains("Das Verbinden ist beendet"),
+        "{}",
+        r.screen()
+    );
+}
+
+#[test]
+fn disconnect_on_a_pc_says_what_it_does_first_and_starts_revoke_only_after_a_yes() {
+    let mut r = Rig::start(pc_snap(Some(Brief::Online)));
+    open_area(&mut r, 1);
+    let list = r.screen();
+    assert!(list.contains("Trennen"), "{list}");
+    // the entry after Verbinden, Prüfen, Zustand
+    r.keys(&[Key::Down, Key::Down, Key::Down, E]);
+    let screen = r.screen();
+    for text in [
+        "Diesen PC von Wave trennen?",
+        "Der Schlüssel bleibt auf diesem PC",
+        "ohne Internet und ohne Administrator-Rechte",
+        "Stonewave-PC",
+        "Nein",
+        "Ja",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    // Nein is the default: Enter and Esc start nothing, and Esc goes back to the list
+    r.press(E);
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    r.keys(&[E, Key::Esc]);
+    assert!(r.world.interactive_args.is_empty());
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    // a yes starts the command (the menu asked already, so it says --yes)
+    r.keys(&[E, Key::Char('j')]);
+    assert_eq!(
+        r.world.interactive_args,
+        vec![vec!["revoke".to_owned(), "--yes".to_owned()]]
+    );
+    assert!(
+        r.screen().contains("Das Trennen ist beendet"),
         "{}",
         r.screen()
     );
