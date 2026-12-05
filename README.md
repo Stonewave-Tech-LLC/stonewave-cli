@@ -9,8 +9,9 @@ agent gets **safe, scoped hands** on them: short-lived SSH certificates, only th
 the person it was done for.
 
 > **Early build.** `stonewave doctor` is read only (on a Windows PC it checks that PC; everything else of the server commands is for Linux servers). `stonewave connect` signs in with a device code, registers the
-> server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). On a Windows PC `connect` signs in and enrols the PC with Wave
-> and keeps its key for your account only (no administrator rights); the PC is **not online yet**, because the background part of the PC comes with the next step. `setup`, `revoke` and the daemon
+> server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). On a Windows PC `connect` signs in, enrols the PC with Wave,
+> keeps its key for your account only and starts a background task of your user (no administrator rights): the PC is then online in Wave while you are signed in to Windows, sends a health
+> report every minute and **accepts nothing from Wave**. That whole path is tested with made-up servers and with the real Windows functions, but **not yet against the live Wave** (see below). `setup`, `revoke` and the daemon
 > are real on Linux. The Wave side is not switched on for customers yet: the relay is for Stonewave's own servers first.
 > `connect --demo` and `status --demo` only show how the finished CLI will look.
 > `stonewave agent ...` connects a coding agent on this machine to Wave; see [agent](#agent-connect-a-coding-agent-to-wave).
@@ -44,7 +45,7 @@ Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.con
 `timedatectl show` and `df`, and opens one TCP connection to `account.stonewavetech.com:443` without sending
 anything. Exit code 0 means no check failed.
 
-**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `doctor`, `status` and every `server ...` command check the platform first (on a Windows PC plain `doctor` and `connect` are the two exceptions, see below). On
+**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `doctor`, `status` and every `server ...` command check the platform first (on a Windows PC plain `doctor`, `connect` and `daemon` are the exceptions, see below). On
 anything but Linux they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
 für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
 Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
@@ -60,15 +61,32 @@ commands on Linux gains `"applicable": true`; nothing else in them changed. The 
 | `os` | Windows version and build, from `RtlGetVersion` | ok for Windows 11 and Windows 10 build 17063 or later; older: warn (`curl.exe` is there from build 17063) |
 | `arch` | the CPU this program was built for | ok for x86_64; anything else: warn ("no release build for this yet") |
 | `curl` | `curl.exe` in the Windows system folder (sign-in needs it) | ok, or fail when it is missing |
-| `outbound` | one TCP connection to `account.stonewavetech.com:443`, nothing is sent | ok; fail when blocked (warn when a proxy is set) |
+| `outbound` | one TCP connection to `account.stonewavetech.com:443` (and to the relay, once the PC is connected), nothing is sent. `STONEWAVE_ACCOUNT_URL` and `STONEWAVE_RELAY_URL` change the address, here and on a Linux server, as they do for `connect` | ok; fail when blocked (warn when a proxy is set): "the background part of this PC only connects outbound" |
 | `disk` | free space on the drive of `%LOCALAPPDATA%` | ok from 500 MB, else warn |
 | `connected` | whether `%LOCALAPPDATA%\stonewave\server\server.json` exists ("noch nicht verbunden" / "verbunden"; `connect` writes that file, see below) | info only |
+| `task` | the background task `Stonewave-PC` (Windows says whether it exists; whether it runs is what the daemon itself shows: a fresh report, or a line that says connected) | info when the PC is not connected, stopped by Wave, or the task has no report yet; ok when it runs; **warn when the PC is connected but the task is missing**, or the line is not up (the calm sentence when Wave has not switched server connections on) |
 
 There is no root, systemd, OpenSSH, clock or firewall check on a PC. The exit code means the same as on Linux: 0 when no check failed, 1 when one did. `--json` is the same object as on Linux (`host`, `passed`, `checks` with `id`, `level` and `detail`, `applicable`) plus `"os": "windows"`, English in both languages.
 
-**On a Windows PC, `connect` runs** (also `connect --sign-in-only`). It needs no administrator rights and sets up nothing of the Linux server (no users, no SSH, no service). It does what the Linux connect does first: the device-code sign-in in the browser, then, after a question (`--yes` skips it), enrolling the PC with Wave under the name of the PC and "Windows 11 (26300)" (the version and build, at most 80 characters). The PC's own key and its identity are kept in `%LOCALAPPDATA%\stonewave\server\` (`server.key`, `server.json`; never the roaming `%APPDATA%`), and **only your account is in their access list**: the folder and both files get exactly your account through `icacls`, and SYSTEM and the Administrators group are taken out explicitly (by SID, so it works on every language of Windows). `doctor` then says "verbunden". The end of the screen is honest: "Der PC ist in Wave eingetragen. Online geht er mit dem nächsten Schritt." The background part that brings the PC online is **not built yet**, so after `connect` the PC is enrolled but not online. If Wave has not switched server connections on for the company (error `relay_not_enabled`), `connect` says so in one sentence, changes nothing and ends with exit code 1.
+**On a Windows PC, `connect` runs** (also `connect --sign-in-only`). It needs no administrator rights and sets up nothing of the Linux server (no users, no SSH, no service). It does what the Linux connect does first: the device-code sign-in in the browser, then, after a question (`--yes` skips it), enrolling the PC with Wave under the name of the PC and "Windows 11 (26300)" (the version and build, at most 80 characters). The PC's own key and its identity are kept in `%LOCALAPPDATA%\stonewave\server\` (`server.key`, `server.json`; never the roaming `%APPDATA%`), and **only your account is in their access list**: the folder and both files get exactly your account through `icacls`, and SYSTEM and the Administrators group are taken out explicitly (by SID, so it works on every language of Windows).
 
-Still exit code 4 on a Windows PC, as before: `doctor --health`, `status`, `setup`, `revoke`, `server updates` and `server logs`. A **Mac** is still gated for every one of them, plain `doctor` and `connect` included.
+After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of your user** (from a task definition, `RunLevel LeastPrivilege`, no elevation, no administrator rights) that starts at your logon and runs a small hidden PowerShell wrapper. The wrapper starts the installed `stonewave.exe daemon` (the absolute path of the program that ran `connect`), waits 20 seconds after it ended and starts it again, and records its own process id and the daemon's (with start times, no secrets) so that `revoke` (a later step) can end exactly those two. It stops for good when the daemon exits with 78 (Wave cut the PC off), when the file `revoked` is there, and when the daemon exits with 0 after writing it. Then `connect` waits up to about 15 seconds for the line to Wave and says what is true: "Der PC ist online in Wave." (online as long as you are signed in to Windows), or that the PC is still connecting and that `stonewave doctor` shows whether the task runs. If the task cannot be made, the PC stays enrolled, the key stays, and `connect` says so calmly; run `connect` again, which then only sets up the task. A PC that is connected already is not enrolled twice: `connect` reuses the key (no sign-in) and only makes the task again (a PC that Wave cut off, marker `revoked`, is enrolled anew). If Wave has not switched server connections on for the company (error `relay_not_enabled`), `connect` says so in one sentence at enrolment, and the daemon says it (once, in its log) and in `doctor`'s `task` check when the line is refused later.
+
+**The daemon on a Windows PC** (`stonewave daemon`, started by the task; PC mode) keeps one outbound line to Wave and does two things with it: it sends the health report once a minute, and it **refuses every `open`** with `open_failed` at once. Structurally: the PC settings have no address to connect to and room for 0 channels, so the daemon never connects locally, whatever Wave sends (on a PC another program may listen on a local port: WSL, Docker, a development server). There is no OpenSSH of ours, no agent user and no port opened on a PC. What the PC has instead of the Linux files, all in `%LOCALAPPDATA%\stonewave\`:
+
+| file | what |
+|---|---|
+| `server\server.key`, `server\server.json` | the key and the identity (`connect`) |
+| `server\tunnel.json`, `server\health.json` | the state of the line and the last report (the daemon) |
+| `server\revoked` | marker: Wave cut this PC off (the daemon ended with 78). At start the daemon sees it, logs one line and exits 0 without connecting; `connect` removes it when the PC is connected anew |
+| `server\stonewave-pc.ps1`, `.task.xml`, `.pids.json` | the wrapper, the task definition, the record of the process ids |
+| `logs\stonewaved.log` | the log of the daemon, in a private folder (same rights as the key folder). About 1 MB; then it is moved to `stonewaved.log.old` (once; one older file is kept) and a new one starts. Never a key, token or signed header |
+
+The health report of a PC has the shape of the one of a server (`docs/relay-protocol.md`), with what exists on a PC: the metrics `disk_free_mb`, `disk_total_mb`, `mem_available_mb` (`GlobalMemoryStatusEx`), `mem_total_mb`, `uptime_s` (`GetTickCount64`); no `load1` and no `updates` (nothing is faked, an unreadable value is left out); `units` is empty; the checks are the ones of `doctor` on a PC plus `reboot_required` (the two registry keys of a pending restart, opened read only) and `task`. A test builds a real frame and checks it against the rules Wave applies when it rebuilds a frame.
+
+Still exit code 4 on a Windows PC: `doctor --health`, `status`, `setup`, `revoke`, `server updates`, `server logs` (they come in the next steps) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect` and `daemon` included.
+
+**Not proven yet.** The PC path has been tested with made-up servers, the real Windows functions, a real PowerShell running the wrapper against a stand-in program, and the XML and `schtasks` arguments as text. It has **not** been run against the live Wave and **not** as a real scheduled task started by a real logon and a reboot; that waits for the Wave server (the relay must be switched on for the company) and a release check with a person at the PC. Windows 11 on x86_64 is the only system looked at.
 
 **One language.** All text for people (`--help`, `status`, `doctor`, `server updates`, `server logs`, the calm line above) is German by default.
 `--lang en` switches it to English, before or after the command (`stonewave --lang en doctor`, `stonewave doctor --lang en`). It is global:
@@ -237,7 +255,7 @@ repository; without it the release is unsigned.
 ## Connect: sign in with a device code
 
 ```bash
-stonewave connect                        # on a Windows PC: sign in, enrol the PC with Wave, keep its key for your account (no admin rights)
+stonewave connect                        # on a Windows PC: sign in, enrol the PC with Wave, keep its key for your account, start the background task (no admin rights)
 sudo stonewave connect                   # on a Linux server: sign in, register this server with Wave, set it up
 sudo stonewave connect --account https://...  # another account address (or STONEWAVE_ACCOUNT_URL); https only, http only for this machine
 ```
@@ -477,6 +495,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/main.rs` | arguments, commands |
 | `src/doctor.rs` | the read-only checks (account and relay reachable) |
 | `src/pc_doctor.rs` | the checks of `doctor` on a Windows PC (and the few Windows calls they stand on) |
+| `src/pc_service.rs`, `src/pc_health.rs` | the background part of a Windows PC: the scheduled task and its wrapper, the marker, the log; the health report of a PC |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
 | `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`) |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |

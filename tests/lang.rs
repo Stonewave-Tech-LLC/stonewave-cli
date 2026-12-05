@@ -396,3 +396,33 @@ fn the_pc_doctor_follows_lang_on_windows() {
         shape(&run(&["doctor", "--json", "--lang", "en"]))
     );
 }
+
+/// `agent-shell` is the forced command of the agent sshd of a Linux server; on a Windows PC it has no meaning and says the calm sentence with
+/// exit code 4, in the language of `--lang` (it has no JSON).
+#[test]
+fn agent_shell_on_a_windows_pc_says_the_calm_sentence_in_both_languages() {
+    if !cfg!(windows) {
+        return;
+    }
+    for (args, want, not) in [
+        (&["agent-shell"][..], "Das ist ein Windows-PC.", "This is a"),
+        (
+            &["agent-shell", "--lang", "en"][..],
+            "This is a Windows PC.",
+            "Das ist ein",
+        ),
+        (
+            &["--lang", "en", "agent-shell"][..],
+            "This is a Windows PC.",
+            "Das ist ein",
+        ),
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(4), "{args:?}");
+        let text = out(&o);
+        assert!(
+            text.contains(want) && !text.contains(not),
+            "{args:?}: {text}"
+        );
+    }
+}

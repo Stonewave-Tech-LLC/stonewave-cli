@@ -125,6 +125,26 @@ pub trait Probe: Sync {
     fn free_mb(&self, _path: &str) -> Option<u64> {
         None
     }
+    /// Total megabytes of the drive of `path`; `None` when they cannot be read.
+    fn total_mb(&self, _path: &str) -> Option<u64> {
+        None
+    }
+    /// Available and total physical memory in megabytes; `None` when they cannot be read.
+    fn memory_mb(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// Seconds since the system started; `None` when not known.
+    fn uptime_s(&self) -> Option<u64> {
+        None
+    }
+    /// Whether Windows waits for a restart (the two registry keys of Windows Update and servicing); `None` when it cannot be read.
+    fn reboot_pending(&self) -> Option<bool> {
+        None
+    }
+    /// The time now, in seconds since 1970.
+    fn now_secs(&self) -> u64 {
+        crate::daemon::now_secs()
+    }
 }
 
 /// The real machine.
@@ -198,6 +218,22 @@ impl Probe for System {
 
     fn free_mb(&self, path: &str) -> Option<u64> {
         crate::pc_doctor::sys::free_mb(path)
+    }
+
+    fn total_mb(&self, path: &str) -> Option<u64> {
+        crate::pc_doctor::sys::total_mb(path)
+    }
+
+    fn memory_mb(&self) -> Option<(u64, u64)> {
+        crate::pc_doctor::sys::memory_mb()
+    }
+
+    fn uptime_s(&self) -> Option<u64> {
+        crate::pc_doctor::sys::uptime_s()
+    }
+
+    fn reboot_pending(&self) -> Option<bool> {
+        crate::pc_doctor::sys::reboot_pending()
     }
 }
 
@@ -500,8 +536,9 @@ fn clock(p: &dyn Probe) -> Finding {
 }
 
 /// `https://host[:port]` as host and port.
-fn host_port(base: &str) -> (String, u16) {
+pub(crate) fn host_port(base: &str) -> (String, u16) {
     let rest = base.split_once("://").map_or(base, |x| x.1);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     match rest.rsplit_once(':') {
         Some((h, port)) if port.parse::<u16>().is_ok() => {
             (h.to_owned(), port.parse().unwrap_or(443))
@@ -510,8 +547,23 @@ fn host_port(base: &str) -> (String, u16) {
     }
 }
 
-/// Where the daemon of this server connects: the relay it was set up with, else the default one.
+/// `STONEWAVE_ACCOUNT_URL` or `STONEWAVE_RELAY_URL` as host and port, when it is set (the same variables `connect` reads; the tests point
+/// them at a made-up address on this machine so that no check reaches a live host). `None` when it is not set or has no host.
+pub(crate) fn env_endpoint(p: &dyn Probe, name: &str) -> Option<(String, u16)> {
+    let (host, port) = host_port(&p.env(name)?);
+    (!host.is_empty()).then_some((host, port))
+}
+
+/// Where the sign-in of this program connects: the account service, or the address `STONEWAVE_ACCOUNT_URL` names.
+pub(crate) fn account_endpoint(p: &dyn Probe) -> (String, u16) {
+    env_endpoint(p, "STONEWAVE_ACCOUNT_URL").unwrap_or_else(|| (OUTBOUND_HOST.to_owned(), 443))
+}
+
+/// Where the daemon of this server connects: the address `STONEWAVE_RELAY_URL` names, else the relay it was set up with, else the default one.
 fn relay_endpoint(p: &dyn Probe) -> (String, u16) {
+    if let Some(e) = env_endpoint(p, "STONEWAVE_RELAY_URL") {
+        return e;
+    }
     let path = format!("{}/{}", crate::setup::VAR_LIB, crate::relay::IDENTITY_FILE);
     let base = p
         .read(&path)
@@ -521,21 +573,49 @@ fn relay_endpoint(p: &dyn Probe) -> (String, u16) {
 }
 
 fn outbound(p: &dyn Probe) -> Finding {
-    outbound_to(p, Some(relay_endpoint(p)))
+    outbound_to(p, Some(relay_endpoint(p)), Who::Server)
 }
 
-/// The outbound check. `relay` is where the daemon of this server connects; `None` on a PC that has no daemon yet: then only the account
+/// Whose background part the outbound check talks about: the daemon of a Linux server, or what runs on a Windows PC. The texts say what
+/// is true for each (a PC has no daemon of that kind: its background part is a task of the signed-in user).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Who {
+    Server,
+    Pc,
+}
+
+/// The outbound check. `relay` is where the daemon of this server connects; `None` on a PC that is not connected yet: then only the account
 /// is looked at.
-pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>) -> Finding {
-    match p.connect(OUTBOUND_HOST, 443) {
+pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>, who: Who) -> Finding {
+    let (account_host, account_port) = account_endpoint(p);
+    // what is said about the part that keeps the line to Wave
+    let (needs_en, needs_de, uses_en, uses_de, only_en, only_de) = match who {
+        Who::Server => (
+            "the daemon needs it",
+            "der Stonewave-Dienst braucht es",
+            "the daemon must use it",
+            "der Stonewave-Dienst muss ihn nutzen",
+            "the daemon only connects outbound",
+            "der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+        ),
+        Who::Pc => (
+            "the background part of this PC needs it",
+            "der Hintergrundteil dieses PCs braucht es",
+            "the background part of this PC must use it",
+            "der Hintergrundteil dieses PCs muss ihn nutzen",
+            "the background part of this PC only connects outbound",
+            "der Hintergrundteil dieses PCs baut die Verbindung nur nach außen auf",
+        ),
+    };
+    match p.connect(&account_host, account_port) {
         Ok(d) => {
             // The sign-in goes to the account, the daemon lives on the relay: both must be reachable. The relay is
             // only a warning, because it may not be switched on yet.
             let Some((host, port)) = relay else {
                 return found(
                     Level::Ok,
-                    format!("account {} ms (port 443)", d.as_millis()),
-                    format!("Stonewave-Konto {} ms (Port 443)", d.as_millis()),
+                    format!("account {} ms (port {account_port})", d.as_millis()),
+                    format!("Stonewave-Konto {} ms (Port {account_port})", d.as_millis()),
                 );
             };
             match p.connect(&host, port) {
@@ -555,12 +635,12 @@ pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>) -> Findin
                 Err(why) => found(
                     Level::Warn,
                     format!(
-                        "account reachable ({} ms) · relay {host}:{port} not reachable ({}): the daemon needs it",
+                        "account reachable ({} ms) · relay {host}:{port} not reachable ({}): {needs_en}",
                         d.as_millis(),
                         with_dns_hint(&why)
                     ),
                     format!(
-                        "Konto erreichbar ({} ms) · Leitung zu Wave {host}:{port} nicht erreichbar ({}): der Stonewave-Dienst braucht es",
+                        "Konto erreichbar ({} ms) · Leitung zu Wave {host}:{port} nicht erreichbar ({}): {needs_de}",
                         d.as_millis(),
                         with_dns_hint_de(&why)
                     ),
@@ -576,11 +656,9 @@ pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>) -> Findin
                 // still work once the daemon speaks through proxies.
                 found(
                     Level::Warn,
+                    format!("no direct connection ({why}) · a proxy is set; {uses_en}"),
                     format!(
-                        "no direct connection ({why}) · a proxy is set; the daemon must use it"
-                    ),
-                    format!(
-                        "keine direkte Verbindung ({}) · ein Proxy ist gesetzt; der Stonewave-Dienst muss ihn nutzen",
+                        "keine direkte Verbindung ({}) · ein Proxy ist gesetzt; {uses_de}",
                         with_dns_hint_de(&why)
                     ),
                 )
@@ -588,11 +666,11 @@ pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>) -> Findin
                 found(
                     Level::Fail,
                     format!(
-                        "{OUTBOUND_HOST}:443 not reachable ({}) · the daemon only connects outbound",
+                        "{account_host}:{account_port} not reachable ({}) · {only_en}",
                         with_dns_hint(&why)
                     ),
                     format!(
-                        "{OUTBOUND_HOST}:443 nicht erreichbar ({}) · der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+                        "{account_host}:{account_port} nicht erreichbar ({}) · {only_de}",
                         with_dns_hint_de(&why)
                     ),
                 )
@@ -854,10 +932,14 @@ fn outbound_de(en: &str) -> Option<String> {
             with_dns_hint_de(why_of(why))
         ));
     }
-    if let Some(r) = en.strip_prefix(&format!("{OUTBOUND_HOST}:443 not reachable (")) {
+    // "<host>:<port> not reachable (<why>) · the daemon only connects outbound"
+    if let Some((addr, r)) = en.split_once(" not reachable (")
+        && !addr.contains(' ')
+        && addr.contains(':')
+    {
         let why = r.strip_suffix(") · the daemon only connects outbound")?;
         return Some(format!(
-            "{OUTBOUND_HOST}:443 nicht erreichbar ({}) · der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+            "{addr} nicht erreichbar ({}) · der Stonewave-Dienst baut die Verbindung nur nach außen auf",
             with_dns_hint_de(why_of(why))
         ));
     }
@@ -1601,6 +1683,108 @@ PRETTY_NAME=\"Fedora 41\"
         fn env(&self, name: &str) -> Option<String> {
             (self.proxy && name == "https_proxy").then(|| "http://p:1".to_owned())
         }
+    }
+
+    /// A machine that records where the outbound check connects.
+    struct Recorder {
+        env: HashMap<&'static str, &'static str>,
+        asked: Mutex<Vec<(String, u16)>>,
+    }
+
+    impl Probe for Recorder {
+        fn read(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn connect(&self, host: &str, port: u16) -> std::result::Result<Duration, String> {
+            self.asked.lock().unwrap().push((host.to_owned(), port));
+            Ok(Duration::from_millis(1))
+        }
+        fn env(&self, name: &str) -> Option<String> {
+            self.env.get(name).map(|s| (*s).to_owned())
+        }
+    }
+
+    #[test]
+    fn the_outbound_check_goes_where_the_address_variables_say() {
+        let ask = |env: &[(&'static str, &'static str)]| {
+            let r = Recorder {
+                env: env.iter().copied().collect(),
+                asked: Mutex::new(Vec::new()),
+            };
+            let f = outbound(&r);
+            let asked = r.asked.lock().unwrap().clone();
+            (f, asked)
+        };
+        // not set: the live hosts, as before
+        let (f, asked) = ask(&[]);
+        assert_eq!(f.0, Level::Ok);
+        assert_eq!(
+            asked,
+            [
+                ("account.stonewavetech.com".to_owned(), 443),
+                ("relay.stonewavetech.com".to_owned(), 443)
+            ]
+        );
+        // set (the way the test helper sets them): host and port of those addresses, nothing live
+        let (f, asked) = ask(&[
+            ("STONEWAVE_ACCOUNT_URL", "http://127.0.0.1:9"),
+            ("STONEWAVE_RELAY_URL", "http://127.0.0.1:19/some/path"),
+        ]);
+        assert_eq!(f.0, Level::Ok);
+        assert_eq!(
+            asked,
+            [("127.0.0.1".to_owned(), 9), ("127.0.0.1".to_owned(), 19)]
+        );
+        assert!(f.1.contains("(port 19)"), "{}", f.1);
+        // only the account redirected
+        let (_, asked) = ask(&[("STONEWAVE_ACCOUNT_URL", "https://account.example.test:8443")]);
+        assert_eq!(asked[0], ("account.example.test".to_owned(), 8443));
+        // an address without a host is ignored
+        let (_, asked) = ask(&[("STONEWAVE_ACCOUNT_URL", "https://")]);
+        assert_eq!(asked[0], ("account.stonewavetech.com".to_owned(), 443));
+        // the same for a PC (account only while it is not connected, plus the relay when named)
+        let r = Recorder {
+            env: HashMap::from([("STONEWAVE_ACCOUNT_URL", "http://127.0.0.1:9")]),
+            asked: Mutex::new(Vec::new()),
+        };
+        let _ = crate::pc_doctor::PC_CHECKS[3].3(&r);
+        assert_eq!(*r.asked.lock().unwrap(), [("127.0.0.1".to_owned(), 9)]);
+    }
+
+    #[test]
+    fn a_failed_outbound_check_names_the_address_it_tried() {
+        struct Refuse;
+        impl Probe for Refuse {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn exists(&self, _: &str) -> bool {
+                false
+            }
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                None
+            }
+            fn connect(&self, _: &str, _: u16) -> std::result::Result<Duration, String> {
+                Err("connection refused".into())
+            }
+            fn env(&self, name: &str) -> Option<String> {
+                (name == "STONEWAVE_ACCOUNT_URL").then(|| "http://127.0.0.1:9".to_owned())
+            }
+        }
+        let f = outbound(&Refuse);
+        assert_eq!(f.0, Level::Fail);
+        assert!(f.1.starts_with("127.0.0.1:9 not reachable"), "{}", f.1);
+        // the German line for `status` still knows it
+        assert!(
+            detail_de("outbound", &f.1)
+                .is_some_and(|d| d.starts_with("127.0.0.1:9 nicht erreichbar"))
+        );
     }
 
     /// The guard of `stonewave status`: it says the daemon's sentences in German by this table, so every sentence a check can report (every

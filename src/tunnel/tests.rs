@@ -83,7 +83,7 @@ fn rig(sshd: SocketAddr) -> Rig {
         open_error: Mutex::new(None),
     });
     let settings = Settings {
-        agent_addr: sshd,
+        agent_addr: Some(sshd),
         health_every: Duration::from_millis(150),
         batch_window: Duration::from_millis(10),
         ..Settings::default()
@@ -685,4 +685,62 @@ fn one_request_never_carries_more_than_64_frames() {
     let counts: Vec<usize> = posts.iter().map(|b| b.lines().count()).collect();
     assert!(counts.iter().all(|n| (1..=64).contains(n)), "{counts:?}");
     assert_eq!(counts.iter().sum::<usize>(), 300, "no frame is lost");
+}
+
+// ---------------------------------------------------------------- a Windows PC takes nothing in
+
+/// PC mode: Wave sends `open` (and bytes for that channel); the answer is `open_failed` at once, and nothing on this machine is
+/// connected to. A real listener stands where Linux would connect (it could be WSL, Docker or a development server on a PC).
+#[test]
+fn a_pc_refuses_every_open_and_never_connects_anywhere() {
+    for name in ["no address at all", "even when an address is given"] {
+        let (listener, addr) = fake_sshd();
+        listener.set_nonblocking(true).unwrap();
+        let mut r = rig(addr);
+        r.settings = match name {
+            "no address at all" => Settings {
+                health_every: Duration::from_millis(150),
+                batch_window: Duration::from_millis(10),
+                ..Settings::pc()
+            },
+            // what Linux would use, put into the PC settings by mistake: `max_channels` of 0 still refuses
+            _ => Settings {
+                agent_addr: Some(addr),
+                health_every: Duration::from_millis(150),
+                batch_window: Duration::from_millis(10),
+                ..Settings::pc()
+            },
+        };
+        r.send(hello().trim());
+        let h = r.run();
+        for ch in [1, 2, 3, 4, 5, 6] {
+            r.send(&format!(r#"{{"t":"open","ch":{ch}}}"#));
+        }
+        r.send(&data_frame(1, b"SSH-2.0-wave\r\n"));
+        let f = r.wait_for("six refusals", |f| {
+            f.iter().filter(|x| x["t"] == "open_failed").count() == 6
+        });
+        assert!(
+            f.iter().all(|x| x["t"] != "opened" && x["t"] != "data"),
+            "{name}: {f:?}"
+        );
+        // give a stray connection time to arrive, then look
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "{name}: the listener must not get a connection"
+        );
+        // the health report still goes out
+        r.wait_for("health", |f| f.iter().any(|x| x["t"] == "health"));
+        r.send(r#"{"t":"bye","reason":"max_age"}"#);
+        assert_eq!(h.join().unwrap(), End::Retry("bye: max_age".into()));
+    }
+}
+
+#[test]
+fn pc_settings_have_no_address_and_no_room() {
+    let s = Settings::pc();
+    assert_eq!(s.agent_addr, None);
+    assert_eq!(s.max_channels, 0);
+    assert!(Settings::default().agent_addr.is_some());
 }

@@ -196,6 +196,7 @@ fn the_help_names_the_new_commands() {
     assert!(t.contains("server logs") && t.contains("server updates") && t.contains("--since"));
 }
 
+#[cfg(unix)]
 fn agent_shell(asked: &str) -> Output {
     common::stonewave()
         .arg("agent-shell")
@@ -206,6 +207,7 @@ fn agent_shell(asked: &str) -> Output {
 }
 
 #[test]
+#[cfg(unix)] // on a Windows PC the agent shell is gated (exit 4); see tests/lang.rs
 fn the_agent_shell_refuses_what_it_does_not_know_and_prints_no_log_line() {
     for asked in [
         "logs nginx",

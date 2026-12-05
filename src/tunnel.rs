@@ -35,7 +35,8 @@ pub const EXIT_REVOKED: u8 = 78;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
-    pub agent_addr: SocketAddr,
+    /// Where an `open` frame is connected to. `None` on a Windows PC: nothing is connected, ever (see [`Settings::pc`]).
+    pub agent_addr: Option<SocketAddr>,
     pub health_every: Duration,
     pub max_channels: usize,
     pub connect_timeout: Duration,
@@ -50,7 +51,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            agent_addr: SocketAddr::from(AGENT_ADDR),
+            agent_addr: Some(SocketAddr::from(AGENT_ADDR)),
             health_every: Duration::from_secs(60),
             max_channels: 4,
             connect_timeout: Duration::from_secs(2),
@@ -58,6 +59,19 @@ impl Default for Settings {
             backoff_start: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
             revoke_confirm: Duration::from_secs(20),
+        }
+    }
+}
+
+impl Settings {
+    /// The settings of a Windows PC ("PC mode"): the line to Wave carries health reports out and nothing in. There is no address to
+    /// connect to and no room for a channel, so every `open` is answered with `open_failed` at once and no local connection is ever made
+    /// (on a PC another program may listen on a local port: WSL, Docker, a development server).
+    pub fn pc() -> Settings {
+        Settings {
+            agent_addr: None,
+            max_channels: 0,
+            ..Settings::default()
         }
     }
 }
@@ -258,6 +272,11 @@ fn open_channel(
     tx: &SyncSender<Up>,
     ch: u32,
 ) {
+    // No address (a PC): there is nothing to connect to, whatever Wave asks.
+    let Some(addr) = s.agent_addr else {
+        let _ = tx.try_send(Up::OpenFailed(ch));
+        return;
+    };
     // Channels that are still connecting count too, so a burst of `open` frames cannot go past the limit.
     if chans.lock().unwrap().len() + opening.fetch_add(1, Ordering::SeqCst) >= s.max_channels {
         opening.fetch_sub(1, Ordering::SeqCst);
@@ -265,8 +284,7 @@ fn open_channel(
         return;
     }
     let s_max = s.max_channels;
-    let (addr, timeout, chans, tx, opening) = (
-        s.agent_addr,
+    let (timeout, chans, tx, opening) = (
         s.connect_timeout,
         chans.clone(),
         tx.clone(),
