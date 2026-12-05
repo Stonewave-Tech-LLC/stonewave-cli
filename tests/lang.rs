@@ -315,10 +315,18 @@ fn shape(o: &Output) -> String {
         }
     }
     strip(&mut v);
-    v.to_string()
-        .chars()
-        .map(|c| if c.is_ascii_digit() { '#' } else { c })
-        .collect()
+    // a run of digits becomes one `#`: a number that gains a digit between two runs (an uptime of 99 s, then 100 s) is still the same shape
+    let mut out = String::new();
+    for c in v.to_string().chars() {
+        if c.is_ascii_digit() {
+            if !out.ends_with('#') {
+                out.push('#');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Doctor, status, updates and logs print the same JSON in German and in English: no key and no value depends on `--lang`.
