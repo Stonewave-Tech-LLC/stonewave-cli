@@ -7,7 +7,7 @@ The tagline under the banner says so: "Dein Stonewave-Werkzeug".
 Every page ends with one quiet line that names the keys that work there. On the start page **q** (or Esc) leaves the menu; on every page below
 it **Esc, q or the left arrow** goes back one page. The selected row is bold in the accent colour. The big banner is only on the start page;
 every other page has one line on top ("stonewave · Agenten"). On the start page the Server row says what this computer is
-("dieser Rechner · Windows-PC", "· Mac"); on Linux it says whether the server is set up. The Agenten page, while nothing is connected, lists
+("dieser Rechner · Windows-PC · online" on a Windows PC, which says whether it is online in Wave; "dieser Rechner · Mac" on a Mac); on Linux it says whether the server is set up. The Agenten page, while nothing is connected, lists
 the coding agents found on this computer (the same detection as `stonewave agents --plain`, read once when the menu starts; the page lists the three agents it can connect, so Gemini CLI, which `--plain` also names, is not on it). The text on the screens is German; this page and the code are English.
 
 ```
@@ -51,7 +51,7 @@ says "nicht angemeldet".
 | Area | Summary (example) | What the page does |
 |---|---|---|
 | **Agenten** | `2 verbunden · Station läuft` | the agents page below |
-| **Server** | `dieser Rechner · Windows-PC` or `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
+| **Server** | on a Windows PC `dieser Rechner · Windows-PC · online` (or `· nicht verbunden`, `· verbindet`, `· angehalten`, `· von Wave getrennt`, `· offline`, `· noch keine Meldung`; read from the PC's own files, no program is started), on a Mac `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
 | **Firma** | `<Firma>` when signed in, else `nicht angemeldet` | signed in: runs `stonewave company show` and shows name, members, modules and units; not signed in: one sentence and Enter signs in |
 | **Flotte** | `6 Agenten · 2 aktiv · 1 Freigabe offen` (signed in; `stonewave fleet` until it was read, `noch nicht verfügbar` when the Wave server lacks the routes) or `nicht angemeldet` | signed in: the agents (name, kind, how they are as Wave says it, what they work on, last session) and the open approvals below them; the page is read again every few seconds. Up and Down choose an approval, **Enter shows its link** (and opens it in the browser when it is Wave's own); approvals are decided in Wave, never here. Not signed in: one sentence and Enter signs in. A server without the routes: one sentence, nothing to press. Nothing on this page changes anything (only `GET`) |
 | **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |
@@ -67,7 +67,17 @@ the server area (the agent commands refuse root anyway).
 
 ## The server area
 
-On a Windows PC or a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Windows-PC. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure. The rest of this section is the Linux server.
+On a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
+
+**On a Windows PC** the area is a list of three entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
+
+| Entry | Starts | Typed | Asks first |
+|---|---|---|---|
+| Verbinden … | `connect` (in the terminal, the menu steps aside) | `stonewave connect` | yes: one page that says what it does (sign-in in the browser, no administrator rights, a background task of your user that sends a report every minute and takes nothing from Wave), then "Ja" starts the command, which asks again |
+| Prüfen | `doctor --json` | `stonewave server check` | no |
+| Zustand | `status --json` | `stonewave server status` | no |
+
+Prüfen and Zustand are read-only pages in the style of the demos, in German (the sentences of the JSON, which is English, are said in German by the same table `stonewave status` uses). There is no Gesundheit, Updates or Logs (they are for Linux servers and still say exit 4 on a PC), no Einrichten and no Zugang sperren (revoking a PC comes with its own step). Nothing here asks for administrator rights. The rest of this section is the Linux server.
 
 Seven entries, each the menu's way to start a command that also exists typed (`stonewave server …` is another name for the old command):
 
@@ -192,6 +202,6 @@ calls and the files are checked with a recording stand-in), a real Mac, the pani
 console session was driven).
 
 The start page and the server area are tested by keys against a scripted machine (`src/agent/tui/tests.rs`, `src/agent/tui/report.rs`) and by the
-real binary on a pseudo-terminal opening every area and coming back with Esc (`tests/menu_pty.rs`). **Not tested:** the server area against a real
+real binary on a pseudo-terminal opening every area and coming back with Esc (`tests/menu_pty.rs`). **Not tested:** the server area of a Windows PC against a live Wave and in a real Windows console (it is tested by keys against a scripted machine, `tests/pc_status.rs` runs the real binary against made-up files of a PC; the PTY tests are unix-only), the server area against a real
 server where `setup` and `revoke` actually change something (their previews and questions are tested with a stand-in; the commands themselves are
 tested in their own modules), and the start page in a real Windows console.

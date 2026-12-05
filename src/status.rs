@@ -34,7 +34,7 @@ fn read_json(path: &str) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-fn age_of(now: u64, ts: u64, lang: Lang) -> String {
+pub(crate) fn age_of(now: u64, ts: u64, lang: Lang) -> String {
     let d = now.saturating_sub(ts);
     match (d, lang) {
         (0..=89, Lang::De) => format!("vor {d} s"),
@@ -195,7 +195,7 @@ fn tunnel_reason_de(detail: &str) -> Option<String> {
 
 /// The reason of the line in the reader's language. English is what the daemon wrote. German is mapped by [`tunnel_reason_de`]; what is
 /// not known is shown after "Meldung des Dienstes:", so no sentence is half German and half English.
-fn tunnel_reason(detail: &str, lang: Lang) -> String {
+pub(crate) fn tunnel_reason(detail: &str, lang: Lang) -> String {
     match lang {
         Lang::En => detail.to_owned(),
         Lang::De => {
@@ -216,6 +216,20 @@ fn check_line(id: &str, detail: &str, lang: Lang) -> String {
                 .find(|c| c.0 == id)
                 .map_or(id, |c| c.2);
             match crate::doctor::detail_de(id, detail) {
+                Some(said) => format!("{label}: {said}"),
+                None => format!("{label}: Meldung des Dienstes: {detail}"),
+            }
+        }
+    }
+}
+
+/// [`check_line`] for a check of a Windows PC: the label and the sentence come from the list of a PC (`pc_doctor`), not from the Linux list.
+pub(crate) fn check_line_pc(id: &str, detail: &str, lang: Lang) -> String {
+    match lang {
+        Lang::En => format!("{id}: {detail}"),
+        Lang::De => {
+            let label = crate::pc_doctor::label_de(id);
+            match crate::pc_doctor::detail_de(id, detail) {
                 Some(said) => format!("{label}: {said}"),
                 None => format!("{label}: Meldung des Dienstes: {detail}"),
             }
@@ -480,7 +494,7 @@ pub fn gather() -> Inputs {
 }
 
 /// The health report, rebuilt field by field like the relay does: nothing unknown is passed on.
-fn health_json(h: &Value, now: u64) -> Value {
+pub(crate) fn health_json(h: &Value, now: u64) -> Value {
     let v = &h["health"];
     let ts = h["ts"].as_u64().unwrap_or(0);
     let metrics: serde_json::Map<String, Value> = METRICS

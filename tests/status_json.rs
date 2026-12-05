@@ -4,13 +4,23 @@ mod common;
 
 #[test]
 fn one_json_object_no_colour_exit_zero() {
-    // not on Linux there is no line to report: "not here" (exit 4), see `not_a_server.rs`
+    // a Windows PC has a report of its own, see `pc_status.rs`; any other system that is not Linux says "not here" (exit 4), see
+    // `not_a_server.rs`
     if !cfg!(target_os = "linux") {
-        let out = common::stonewave()
-            .args(["status", "--json"])
-            .output()
-            .expect("the binary runs");
-        assert_eq!(out.status.code(), Some(4));
+        let mut c = common::stonewave();
+        c.args(["status", "--json"]);
+        if cfg!(windows) {
+            // a profile folder with nothing in it: this PC is not connected, whatever the PC the test runs on
+            c.env(
+                "LOCALAPPDATA",
+                std::env::temp_dir().join("stonewave-test-no-pc-here"),
+            );
+        }
+        let out = c.output().expect("the binary runs");
+        assert_eq!(
+            out.status.code(),
+            if cfg!(windows) { Some(0) } else { Some(4) }
+        );
         return;
     }
     let out = common::stonewave()

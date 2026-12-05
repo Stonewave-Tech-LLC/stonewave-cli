@@ -74,6 +74,10 @@ fn doctor_label(id: &str) -> &str {
         "disk" => "Speicherplatz",
         "firewall" => "Firewall",
         "existing" => "Stonewave",
+        // the checks of a Windows PC that Linux does not have (`pc_doctor.rs`)
+        "curl" => "curl",
+        "connected" => "Verbunden",
+        "task" => "Hintergrundaufgabe",
         other => other,
     }
 }
@@ -82,6 +86,8 @@ fn doctor_label(id: &str) -> &str {
 pub fn doctor(lines: &[String]) -> Option<Report> {
     let v = object(lines)?;
     let checks = v["checks"].as_array()?;
+    // a Windows PC (`"os": "windows"`): its own checks, said in German by the table of `pc_doctor`
+    let pc = v["os"].as_str() == Some("windows");
     let rows: Vec<Row> = checks
         .iter()
         .map(|c| Row {
@@ -92,9 +98,31 @@ pub fn doctor(lines: &[String]) -> Option<Report> {
                 _ => Mark::Info,
             },
             label: doctor_label(c["id"].as_str().unwrap_or("?")).to_owned(),
-            detail: text(&c["detail"]),
+            // the JSON says the English sentence in both languages; the menu is German
+            detail: match c["detail"].as_str() {
+                Some(en) if pc => crate::pc_doctor::detail_de(c["id"].as_str().unwrap_or("?"), en)
+                    .map_or_else(|| text(&c["detail"]), |de| text(&Value::from(de))),
+                _ => text(&c["detail"]),
+            },
         })
         .collect();
+    if pc {
+        let verdict = if v["passed"].as_bool() == Some(true) {
+            if rows.iter().any(|r| r.mark == Mark::Warn) {
+                "Dieser PC lässt sich mit Wave verbinden. Ein paar Dinge sind einen Blick wert."
+            } else {
+                "Dieser PC lässt sich mit Wave verbinden."
+            }
+        } else {
+            "Dieser PC lässt sich so noch nicht verbinden: Behebe die Punkte mit ✗."
+        };
+        return Some(Report {
+            title: "Prüfen: Lässt sich dieser PC verbinden?".into(),
+            rows,
+            verdict: verdict.into(),
+            scroll: 0,
+        });
+    }
     let verdict = if v["passed"].as_bool() == Some(true) {
         if rows.iter().any(|r| r.mark == Mark::Warn) {
             "Dieser Server lässt sich einrichten. Ein paar Dinge sind einen Blick wert."
@@ -372,6 +400,9 @@ pub fn logs(lines: &[String]) -> Option<Report> {
 pub fn status(lines: &[String]) -> Option<Report> {
     let v = object(lines)?;
     v.get("readable")?;
+    if v["os"].as_str() == Some("windows") {
+        return Some(pc_status(&v));
+    }
     let b = |k: &str| v[k].as_bool() == Some(true);
     let mut rows = Vec::new();
     let row = |mark, label: &str, detail: &str| Row {
@@ -478,9 +509,185 @@ pub fn status(lines: &[String]) -> Option<Report> {
     })
 }
 
+/// `stonewave status --json` of a Windows PC (`"os": "windows"`, see `pc_status.rs`): the connection, the line, the background task and the
+/// last report. The sentences the daemon wrote in English are said in German here.
+fn pc_status(v: &Value) -> Report {
+    use crate::lang::Lang;
+    let b = |k: &str| v[k].as_bool() == Some(true);
+    let mut rows = Vec::new();
+    let row = |mark, label: &str, detail: &str| Row {
+        mark,
+        label: label.into(),
+        detail: detail.into(),
+    };
+    let title = "Zustand dieses PCs";
+    if !b("readable") {
+        rows.push(row(
+            Mark::Bad,
+            "Zustand",
+            "nicht lesbar: der Profilordner dieses PCs ist nicht bekannt",
+        ));
+        return Report {
+            title: title.into(),
+            rows,
+            verdict: "Starte `stonewave status` im Terminal.".into(),
+            scroll: 0,
+        };
+    }
+    if v["set_up"].as_bool() != Some(true) {
+        rows.push(row(Mark::Open, "Verbunden", "nein (noch nicht verbunden)"));
+        return Report {
+            title: title.into(),
+            rows,
+            verdict: "Unter „Server“ → „Verbinden“ verbindest du diesen PC.".into(),
+            scroll: 0,
+        };
+    }
+    let who = format!(
+        "{} · {}",
+        text(&v["server"]["name"]),
+        text(&v["server"]["company"])
+    );
+    rows.push(row(Mark::Ok, "PC", &who));
+    let line = &v["line"];
+    rows.push(if b("connected") {
+        row(Mark::Ok, "Leitung zu Wave", "verbunden")
+    } else if b("access_revoked") {
+        row(
+            Mark::Warn,
+            "Leitung zu Wave",
+            "von Wave getrennt · `stonewave connect` verbindet den PC wieder",
+        )
+    } else if line.is_null() {
+        row(Mark::Open, "Leitung zu Wave", "noch keine Meldung")
+    } else {
+        let why = line["detail"].as_str().unwrap_or("");
+        let why = if why.is_empty() {
+            // no reason written: the state in German words, never the raw English one
+            let state = line["state"].as_str().unwrap_or("");
+            if state == "connected" {
+                "seit einer Weile keine Meldung".to_owned()
+            } else {
+                crate::pc_status::state_word(state, Lang::De).to_owned()
+            }
+        } else {
+            text(&Value::from(crate::pc_status::reason(why, Lang::De)))
+        };
+        Row {
+            mark: Mark::Warn,
+            label: "Leitung zu Wave".into(),
+            detail: format!("nicht verbunden ({why})"),
+        }
+    });
+    rows.push(match v["task"]["state"].as_str() {
+        Some("running") => row(Mark::Ok, "Hintergrundaufgabe", "läuft"),
+        Some("not_running") => row(
+            Mark::Warn,
+            "Hintergrundaufgabe",
+            "da, läuft aber nicht (sie startet bei der Anmeldung in Windows)",
+        ),
+        Some("missing") => row(
+            Mark::Warn,
+            "Hintergrundaufgabe",
+            "fehlt · `stonewave connect` richtet sie neu ein",
+        ),
+        _ => row(Mark::Open, "Hintergrundaufgabe", "unbekannt"),
+    });
+    let health = &v["health"];
+    if health.is_null() {
+        rows.push(row(Mark::Open, "Letzter Bericht", "noch keiner"));
+    } else {
+        let age = crate::status::age_of(health["age_s"].as_u64().unwrap_or(0), 0, Lang::De);
+        // an old report is no good news: the same freshness rule as the screen of `status`
+        let old = health["age_s"].as_u64().unwrap_or(0) > crate::pc_doctor::FRESH_S;
+        rows.push(if old {
+            row(
+                Mark::Warn,
+                "Letzter Bericht",
+                &format!("{age} · schon länger her, der PC meldet sich nur, solange du in Windows angemeldet bist"),
+            )
+        } else {
+            row(Mark::Ok, "Letzter Bericht", &age)
+        });
+        for c in health["checks"].as_array().map_or(&[][..], Vec::as_slice) {
+            let mark = match c["level"].as_str() {
+                Some("warn") => Mark::Warn,
+                Some("fail") => Mark::Bad,
+                _ => continue,
+            };
+            let id = c["id"].as_str().unwrap_or("?");
+            let en = c["detail"].as_str().unwrap_or("");
+            let de = crate::pc_doctor::detail_de(id, en)
+                .unwrap_or_else(|| format!("Meldung des Dienstes: {en}"));
+            rows.push(Row {
+                mark,
+                label: crate::pc_doctor::label_de(id).into(),
+                detail: text(&Value::from(de)),
+            });
+        }
+    }
+    Report {
+        title: title.into(),
+        rows,
+        verdict: if b("connected") {
+            "Dieser PC ist online in Wave.".into()
+        } else {
+            "Dieser PC ist gerade nicht online in Wave.".into()
+        },
+        scroll: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pc_json(line: &str, age: u64, connected: bool) -> Vec<String> {
+        vec![format!(
+            r#"{{"os":"windows","readable":true,"set_up":true,"connected":{connected},"access_revoked":false,"server":{{"name":"p","company":"c"}},"line":{line},"task":{{"state":"running"}},"health":{{"age_s":{age},"checks":[]}}}}"#
+        )]
+    }
+
+    fn detail(r: &Report, label: &str) -> (Mark, String) {
+        let row = r.rows.iter().find(|r| r.label == label).unwrap();
+        (row.mark, row.detail.clone())
+    }
+
+    #[test]
+    fn a_pc_line_without_a_reason_is_said_in_german_never_with_a_raw_state() {
+        for (state, want) in [
+            ("connecting", "verbindet"),
+            ("reconnecting", "verbindet neu"),
+            ("checking", "prüft noch einmal"),
+            ("local", "nicht verbunden"),
+            ("stopped", "angehalten"),
+            ("connected", "seit einer Weile keine Meldung"),
+            ("whatever", "unbekannter Zustand"),
+        ] {
+            let line = format!(r#"{{"state":"{state}","detail":"","ts":1,"age_s":5}}"#);
+            let r = status(&pc_json(&line, 20, false)).unwrap();
+            let (mark, d) = detail(&r, "Leitung zu Wave");
+            assert_eq!(mark, Mark::Warn);
+            assert_eq!(d, format!("nicht verbunden ({want})"), "{state}");
+            for raw in ["connecting", "reconnecting", "checking", "whatever"] {
+                assert!(!d.contains(raw) || raw == want, "{d}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_report_of_a_pc_is_a_warning_and_a_fresh_one_is_ok() {
+        let line = r#"{"state":"connected","detail":"","ts":1,"age_s":5}"#;
+        let fresh = status(&pc_json(line, 150, true)).unwrap();
+        assert_eq!(detail(&fresh, "Letzter Bericht").0, Mark::Ok);
+        let old = status(&pc_json(line, 151, true)).unwrap();
+        let (mark, d) = detail(&old, "Letzter Bericht");
+        assert_eq!(mark, Mark::Warn);
+        assert!(
+            d.starts_with("vor 2 Min.") && d.contains("schon länger her"),
+            "{d}"
+        );
+    }
 
     fn l(s: &str) -> Vec<String> {
         vec![s.to_owned()]

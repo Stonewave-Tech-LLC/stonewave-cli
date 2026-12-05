@@ -3,8 +3,9 @@
 //! `doctor`, `status` and `server …` look at a Linux server (`/etc/os-release`, systemd, `/var/lib/stonewave`). On a Windows PC or a Mac
 //! there is nothing to look at, and a red list of failed Linux checks would only frighten. So these commands ask [`gate`] first: on anything
 //! but Linux it prints one calm German sentence (or one JSON object with `--json`) and the exit code is [`EXIT_NOT_HERE`].
-//! Three exceptions on a Windows PC: plain `doctor` runs with the short list of `pc_doctor.rs` ([`has_pc_doctor`]), `connect` enrols the
-//! PC with Wave and sets up its background task ([`has_pc_connect`]), and `daemon` is that background part ([`has_pc_daemon`]).
+//! Four exceptions on a Windows PC: plain `doctor` runs with the short list of `pc_doctor.rs` ([`has_pc_doctor`]), `connect` enrols the
+//! PC with Wave and sets up its background task ([`has_pc_connect`]), `daemon` is that background part ([`has_pc_daemon`]), and `status`
+//! shows the state of the PC ([`has_pc_status`], `pc_status.rs`).
 //!
 //! The platform is a parameter ([`Os`]), not a `cfg`: the tests cover Windows, macOS and Linux on every runner.
 
@@ -85,7 +86,7 @@ impl Os {
 }
 
 /// Whether plain `doctor` (and `server check`) runs here with its own checks of a PC, instead of the calm sentence: on Windows, yes.
-/// Everything else of the server commands (`doctor --health`, `status`, `setup`, `revoke`, `server updates`, `server logs`)
+/// Everything else of the server commands (`doctor --health`, `setup`, `revoke`, `server updates`, `server logs`)
 /// is still [`gate`]d there, and a Mac is gated for all of them (no build and no test machine yet).
 pub fn has_pc_doctor(os: &Os) -> bool {
     matches!(os, Os::Windows)
@@ -94,6 +95,12 @@ pub fn has_pc_doctor(os: &Os) -> bool {
 /// Whether `connect` (also `connect --sign-in-only`) runs here as the connect of a PC instead of the calm sentence: on Windows, yes. It signs
 /// in, enrols the PC with Wave and keeps the key for the current user; it needs no administrator rights and sets up no services.
 pub fn has_pc_connect(os: &Os) -> bool {
+    matches!(os, Os::Windows)
+}
+
+/// Whether `status` (and `status --json`) runs here as the status of a PC instead of the calm sentence: on Windows, yes. It only reads the
+/// files of the PC and asks Windows about the task; a Mac is gated like for everything else.
+pub fn has_pc_status(os: &Os) -> bool {
     matches!(os, Os::Windows)
 }
 

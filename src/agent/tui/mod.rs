@@ -826,6 +826,11 @@ pub fn snapshot(
             crate::status::Access::Missing => start::ServerState::NotSetUp,
             crate::status::Access::Denied => start::ServerState::Unreadable,
         },
+        pc: if dirs.os == crate::agent::dirs::Os::Windows {
+            crate::pc_status::brief_now()
+        } else {
+            None
+        },
         sign_in: sign_in_state(),
         fleet: super::signin::FleetState::Unknown,
     }

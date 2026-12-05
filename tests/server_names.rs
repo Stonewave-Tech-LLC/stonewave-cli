@@ -28,12 +28,23 @@ fn json_without_time(o: &Output) -> serde_json::Value {
 fn server_status_json_prints_what_status_json_prints() {
     // not on Linux: both say "not here" (exit 4) in the same words
     if !cfg!(target_os = "linux") {
+        // a Windows PC reports its own state (exit 0, `pc_status.rs`); the profile folder here has nothing in it
+        let nothing = std::env::temp_dir().join("stonewave-test-no-pc-here");
+        let go = |args: &[&str]| {
+            common::stonewave()
+                .args(args)
+                .env("NO_COLOR", "1")
+                .env("LOCALAPPDATA", &nothing)
+                .output()
+                .expect("the binary runs")
+        };
         let (old, new) = (
-            run(&["status", "--json"]),
-            run(&["server", "status", "--json"]),
+            go(&["status", "--json"]),
+            go(&["server", "status", "--json"]),
         );
-        assert_eq!(old.status.code(), Some(4));
-        assert_eq!(new.status.code(), Some(4));
+        let want = if cfg!(windows) { Some(0) } else { Some(4) };
+        assert_eq!(old.status.code(), want);
+        assert_eq!(new.status.code(), want);
         assert_eq!(json_without_time(&old), json_without_time(&new));
         return;
     }

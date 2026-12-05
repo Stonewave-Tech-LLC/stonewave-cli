@@ -43,13 +43,11 @@ fn os_name() -> &'static str {
 }
 
 /// Every command that is gated on a PC or a Mac, except the ones that are not gated on Windows (see [`commands`]).
-const GATED: [&[&str]; 11] = [
-    &["status"],
+const GATED: [&[&str]; 9] = [
     &["doctor", "--health"],
     &["setup", "--dry-run"],
     &["revoke", "--dry-run"],
     &["server", "health"],
-    &["server", "status"],
     &["server", "setup", "--dry-run"],
     &["server", "revoke", "--dry-run"],
     &["server", "updates"],
@@ -65,6 +63,8 @@ fn commands() -> Vec<&'static [&'static str]> {
     if !cfg!(windows) {
         v.extend([
             &["doctor"][..],
+            &["status"],
+            &["server", "status"],
             &["server", "check"],
             &["connect"],
             &["connect", "--sign-in-only"],
@@ -105,8 +105,6 @@ fn the_line_is_calm_no_red_no_list_no_sudo() {
 fn json_says_not_applicable_and_keeps_the_usual_schema() {
     let Some(want) = sentence() else { return };
     let mut cases: Vec<(&[&str], Option<&str>)> = vec![
-        (&["status", "--json"][..], None),
-        (&["server", "status", "--json"][..], None),
         (
             &["doctor", "--health", "--json"][..],
             Some("stonewave.health/1"),
@@ -124,6 +122,8 @@ fn json_says_not_applicable_and_keeps_the_usual_schema() {
     if !cfg!(windows) {
         cases.push((&["doctor", "--json"][..], None));
         cases.push((&["server", "check", "--json"][..], None));
+        cases.push((&["status", "--json"][..], None));
+        cases.push((&["server", "status", "--json"][..], None));
     }
     for (args, schema) in cases {
         let o = run(args);
@@ -311,11 +311,7 @@ fn on_windows_plain_doctor_runs_and_the_rest_is_still_gated() {
     let text = String::from_utf8(run(&["doctor"]).stdout).unwrap();
     assert!(text.contains("Dieser Rechner · Windows-PC"), "{text}");
     assert!(!text.contains("Das ist ein Windows-PC"), "{text}");
-    for args in [
-        &["doctor", "--health"][..],
-        &["server", "health"],
-        &["status"],
-    ] {
+    for args in [&["doctor", "--health"][..], &["server", "health"]] {
         assert_eq!(run(args).status.code(), Some(4), "{args:?}");
     }
 }

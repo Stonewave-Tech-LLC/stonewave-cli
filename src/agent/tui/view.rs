@@ -10,9 +10,9 @@ use crate::style::{ColorMode, pal};
 use crate::ui::{MARGIN, wave_spinner};
 
 use super::model::{
-    Add, AddStep, AgentRow, App, Confirm, Kind, Level, Mode, SERVER_ENTRIES, Screen, Snapshot,
-    Step, WAYS, Wizard, agent_actions, connect_engines, engine_choosable, engine_note, engine_rows,
-    install_hint, kinds,
+    Add, AddStep, AgentRow, App, Confirm, Kind, Level, Mode, Screen, Snapshot, Step, WAYS, Wizard,
+    agent_actions, connect_engines, engine_choosable, engine_note, engine_rows, install_hint,
+    kinds, server_entries,
 };
 use super::report::{Mark, Report};
 use super::service::{self, ServiceState};
@@ -624,9 +624,18 @@ fn start_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &
 
 fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
     let mut o = vec![p.heading(words::AREA_SERVER)];
-    o.push(p.grey("Dieser Rechner"));
+    // a PC says what it is and whether it is online ("Dieser Rechner · Windows-PC · online"); a Linux server only says "Dieser Rechner"
+    o.push(p.grey(&if app.snap.os == Os::Windows {
+        // the summary starts with "dieser Rechner"; the line says it with a capital
+        let s = super::start::summary(Area::Server, &app.snap, None, Lang::De);
+        s.strip_prefix("dieser")
+            .map_or(s.clone(), |rest| format!("Dieser{rest}"))
+    } else {
+        "Dieser Rechner".to_owned()
+    }));
     o.push(String::new());
-    for (i, e) in SERVER_ENTRIES.iter().enumerate() {
+    let entries = server_entries(app.snap.os);
+    for (i, e) in entries.iter().enumerate() {
         let note = if e.needs_root && !app.snap.root {
             words::NEEDS_ROOT
         } else {
@@ -635,7 +644,7 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
         o.push(p.row2(i == cursor, 22, e.label, note));
     }
     o.push(String::new());
-    let e = &SERVER_ENTRIES[cursor.min(SERVER_ENTRIES.len() - 1)];
+    let e = &entries[cursor.min(entries.len() - 1)];
     o.extend(p.note(e.about));
     if e.needs_root && !app.snap.root {
         o.extend(p.note(&format!(
@@ -643,7 +652,13 @@ fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str)
             e.typed
         )));
     } else {
-        o.extend(p.note(&format!("Als Befehl: stonewave server {}", e.typed)));
+        // `connect` is not under `server …`
+        let typed = if e.typed == "connect" {
+            "stonewave connect".to_owned()
+        } else {
+            format!("stonewave server {}", e.typed)
+        };
+        o.extend(p.note(&format!("Als Befehl: {typed}")));
     }
     (o, words::HINT_PICK_BACK)
 }

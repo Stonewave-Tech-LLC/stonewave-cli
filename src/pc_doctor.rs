@@ -173,7 +173,7 @@ fn server_file(p: &dyn Probe, file: &str) -> Option<String> {
 }
 
 /// A state is fresh when it was written at most this long ago. The daemon reports once a minute.
-const FRESH_S: u64 = 150;
+pub(crate) const FRESH_S: u64 = 150;
 
 /// Whether the background task exists, and whether it keeps the line to Wave (`task`). Windows tells whether a task exists, but not in
 /// words that are the same on every PC, so "it runs" is what the daemon itself shows: its report is fresh, or its line says connected.
@@ -274,6 +274,176 @@ fn reboot_required(p: &dyn Probe) -> Finding {
             "unknown (Windows did not say whether a restart is needed)",
             "unbekannt (Windows hat nicht gesagt, ob ein Neustart nötig ist)",
         ),
+    }
+}
+
+/// The German label of a check of a PC (`stonewave status` says it for the checks the daemon reported); the id itself when it is not one of
+/// ours.
+pub fn label_de(id: &str) -> &str {
+    PC_CHECKS
+        .iter()
+        .chain(HEALTH_EXTRA.iter())
+        .find(|c| c.0 == id)
+        .map_or(id, |c| c.2)
+}
+
+/// The German of a sentence of a check of a PC, which the daemon reported in English (`health.json`). The daemon's report format is not
+/// touched: the sentences are mapped here by their pattern, and a test builds every one of them to see that none is missed. `None` for
+/// a sentence that is not known, so that the caller can show it after a German lead-in instead of in the middle of a German sentence.
+pub fn detail_de(id: &str, en: &str) -> Option<String> {
+    let exact = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .find(|(e, _)| *e == en)
+            .map(|(_, d)| (*d).to_owned())
+    };
+    match id {
+        "os" => exact(&[(
+            "unknown (the Windows version could not be read)",
+            "unbekannt (die Windows-Version ließ sich nicht lesen)",
+        )])
+        .or_else(|| {
+            // "<name> · build <n>" and "<name> · build <n> · curl.exe comes with build <m> and newer"
+            let (name, rest) = en.split_once(" · build ")?;
+            match rest.split_once(" · curl.exe comes with build ") {
+                Some((n, m)) => {
+                    let m = m.strip_suffix(" and newer")?;
+                    Some(format!("{name} · Build {n} · curl.exe gibt es ab Build {m}"))
+                }
+                None => Some(format!("{name} · Build {rest}")),
+            }
+        }),
+        "arch" => en
+            .strip_suffix(" · no release build for this yet")
+            .map(|a| format!("{a} · dafür gibt es noch keine fertige Version"))
+            .or_else(|| (!en.contains(' ')).then(|| en.to_owned())),
+        "curl" => exact(&[
+            ("curl.exe found", "curl.exe ist da"),
+            (
+                "curl.exe not found in the Windows folder · the sign-in needs it",
+                "curl.exe fehlt im Windows-Ordner · die Anmeldung braucht es",
+            ),
+            (
+                "unknown (the Windows folder could not be read)",
+                "unbekannt (der Windows-Ordner ließ sich nicht lesen)",
+            ),
+        ]),
+        "outbound" => {
+            // the sentences of a PC say "the background part of this PC"; the table of the Linux checks says "the daemon"
+            let pairs = [
+                (
+                    "the background part of this PC needs it",
+                    "the daemon needs it",
+                    "der Hintergrundteil dieses PCs braucht es",
+                    "der Stonewave-Dienst braucht es",
+                ),
+                (
+                    "the background part of this PC must use it",
+                    "the daemon must use it",
+                    "der Hintergrundteil dieses PCs muss ihn nutzen",
+                    "der Stonewave-Dienst muss ihn nutzen",
+                ),
+                (
+                    "the background part of this PC only connects outbound",
+                    "the daemon only connects outbound",
+                    "der Hintergrundteil dieses PCs baut die Verbindung nur nach außen auf",
+                    "der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+                ),
+            ];
+            let mut linux = en.to_owned();
+            for (pc_en, linux_en, ..) in pairs {
+                linux = linux.replace(pc_en, linux_en);
+            }
+            // a PC that is not connected yet looks at the account only: "account <n> ms (port <p>)"
+            let account_only = || {
+                let (ms, port) = en.strip_prefix("account ")?.split_once(" ms (port ")?;
+                Some(format!(
+                    "Stonewave-Konto {ms} ms (Port {})",
+                    port.strip_suffix(')')?
+                ))
+            };
+            let mut de = crate::doctor::detail_de("outbound", &linux).or_else(account_only)?;
+            for (_, _, pc_de, linux_de) in pairs {
+                de = de.replace(linux_de, pc_de);
+            }
+            Some(de)
+        }
+        "disk" => exact(&[(
+            "unknown (the free space could not be read)",
+            "unbekannt (der freie Platz ließ sich nicht lesen)",
+        )])
+        .or_else(|| {
+            let (head, on) = match en.split_once(" MB free on ") {
+                Some((h, d)) => (h, format!(" auf {d}")),
+                None => (en.strip_suffix(" MB free")?, String::new()),
+            };
+            Some(match head.strip_prefix("only ") {
+                Some(mb) => format!("nur {mb} MB frei{on}"),
+                None => format!("{head} MB frei{on}"),
+            })
+        }),
+        "connected" => exact(&[
+            ("connected", "verbunden"),
+            ("not connected yet", "noch nicht verbunden"),
+        ]),
+        "task" => exact(&[
+            (
+                "not needed yet · this PC is not connected",
+                "noch nicht nötig · dieser PC ist nicht verbunden",
+            ),
+            (
+                "stopped · Wave cut this PC off; `stonewave connect` connects it again",
+                "angehalten · Wave hat diesen PC getrennt; `stonewave connect` verbindet ihn wieder",
+            ),
+            (
+                "unknown (Windows did not answer about the background task)",
+                "unbekannt (Windows hat zur Hintergrundaufgabe nicht geantwortet)",
+            ),
+            (
+                "the background task is missing · run `stonewave connect` to set it up again",
+                "die Hintergrundaufgabe fehlt · starte `stonewave connect`, um sie neu einzurichten",
+            ),
+            (
+                "the background task runs · the line to Wave is up",
+                "die Hintergrundaufgabe läuft · die Verbindung zu Wave steht",
+            ),
+            (
+                "the line to Wave has stopped (the address of Wave saved on this PC is not usable) · run `stonewave connect` to set it up again",
+                "die Verbindung zu Wave ist angehalten (die auf diesem PC gespeicherte Adresse von Wave ist nicht nutzbar) · starte `stonewave connect`, um sie neu einzurichten",
+            ),
+            (
+                "the background task is there · it is connecting to Wave",
+                "die Hintergrundaufgabe ist da · sie verbindet sich gerade mit Wave",
+            ),
+            (
+                "the background task is there · no report from it yet (it starts when you sign in to Windows)",
+                "die Hintergrundaufgabe ist da · noch kein Bericht von ihr (sie startet, wenn du dich in Windows anmeldest)",
+            ),
+            (
+                crate::pc_service::relay_not_enabled_line(crate::lang::Lang::En),
+                crate::pc_service::relay_not_enabled_line(crate::lang::Lang::De),
+            ),
+        ])
+        .or_else(|| {
+            // "the background task is there, but the line to Wave is not up (<why>)": the German does not carry the why
+            en.starts_with("the background task is there, but the line to Wave is not up")
+                .then(|| {
+                    "die Hintergrundaufgabe ist da, aber die Verbindung zu Wave steht nicht"
+                        .to_owned()
+                })
+        }),
+        "reboot_required" => exact(&[
+            (
+                "a restart is needed to finish updates",
+                "ein Neustart ist nötig, um Updates abzuschließen",
+            ),
+            ("no restart needed", "kein Neustart nötig"),
+            (
+                "unknown (Windows did not say whether a restart is needed)",
+                "unbekannt (Windows hat nicht gesagt, ob ein Neustart nötig ist)",
+            ),
+        ]),
+        _ => None,
     }
 }
 
@@ -1073,6 +1243,145 @@ mod tests {
             !de.contains("timed out") && de.contains("steht nicht"),
             "{de}"
         );
+    }
+
+    /// `stonewave status` says what the daemon reported in German (`detail_de`): every sentence a check of a PC can make has its German, and
+    /// it is the one the check made itself. A new sentence in a check without a line in `detail_de` fails here.
+    #[test]
+    fn every_sentence_of_a_pc_check_has_its_german_for_status() {
+        fn same(id: &str, f: &(Level, String, String)) {
+            assert_eq!(
+                detail_de(id, &f.1).as_deref(),
+                Some(f.2.as_str()),
+                "{id}: {}",
+                f.1
+            );
+        }
+        // the checks of the list, on PCs that differ in what they have
+        let mut pcs = Vec::new();
+        for (major, minor, build) in [(10, 0, 26200), (10, 0, 19045), (10, 0, 17062), (6, 3, 9600)]
+        {
+            let mut p = good_pc();
+            p.version = Some(WinVersion {
+                major,
+                minor,
+                build,
+            });
+            pcs.push(p);
+        }
+        let mut p = good_pc();
+        p.version = None;
+        pcs.push(p);
+        let mut p = good_pc();
+        p.arch = "aarch64";
+        pcs.push(p);
+        for curl in [Some(false), None] {
+            let mut p = good_pc();
+            p.curl = curl;
+            pcs.push(p);
+        }
+        for free in [Some(300), None] {
+            let mut p = good_pc();
+            p.free = free;
+            pcs.push(p);
+        }
+        let mut p = good_pc();
+        p.reachable = false;
+        pcs.push(p);
+        let mut p = good_pc();
+        p.env = HashMap::from([
+            ("LOCALAPPDATA", "C:\\Users\\someone\\AppData\\Local"),
+            ("HTTPS_PROXY", "http://proxy.test:3128"),
+        ]);
+        p.reachable = false;
+        pcs.push(p);
+        for p in &pcs {
+            for c in run(p) {
+                same(c.id, &(c.level, c.detail.clone(), c.detail_de.clone()));
+            }
+        }
+        // the task, in each state
+        let mut states = Vec::new();
+        let mut p = tasked();
+        p.enrolled = false;
+        states.push(p);
+        for (marker, query, health, tunnel) in [
+            (true, Some(0), None, None),
+            (false, Some(1), None, None),
+            (false, None, None, None),
+            (false, Some(0), Some(r#"{"ts":9950,"health":{}}"#), None),
+            (
+                false,
+                Some(0),
+                None,
+                Some(r#"{"state":"connecting","detail":"","ts":9990}"#),
+            ),
+            (false, Some(0), None, None),
+            (
+                false,
+                Some(0),
+                None,
+                Some(r#"{"state":"stopped","detail":"x","ts":9990}"#),
+            ),
+            (
+                false,
+                Some(0),
+                None,
+                Some(r#"{"state":"reconnecting","detail":"refused: relay_not_enabled","ts":9990}"#),
+            ),
+            (
+                false,
+                Some(0),
+                None,
+                Some(r#"{"state":"reconnecting","detail":"curl: timed out","ts":9990}"#),
+            ),
+        ] {
+            let mut p = tasked();
+            p.marker = marker;
+            p.query = query;
+            p.health = health;
+            p.tunnel = tunnel;
+            states.push(p);
+        }
+        for p in &states {
+            same("task", &task_of(p));
+        }
+        // `connected`, and the restart
+        for enrolled in [true, false] {
+            let mut p = tasked();
+            p.enrolled = enrolled;
+            same("connected", &connected(&p));
+        }
+        struct Restart(Option<bool>);
+        impl Probe for Restart {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn exists(&self, _: &str) -> bool {
+                false
+            }
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                None
+            }
+            fn connect(&self, _: &str, _: u16) -> Result<Duration, String> {
+                Err("x".into())
+            }
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn reboot_pending(&self) -> Option<bool> {
+                self.0
+            }
+        }
+        for r in [Some(true), Some(false), None] {
+            same("reboot_required", &reboot_required(&Restart(r)));
+        }
+        // what is not known stays `None`, so that the caller can say so
+        assert_eq!(detail_de("task", "something new"), None);
+        assert_eq!(detail_de("nothing", "x"), None);
+        assert_eq!(label_de("reboot_required"), "Neustart");
+        assert_eq!(label_de("task"), "Aufgabe");
+        assert_eq!(label_de("unknown_id"), "unknown_id");
     }
 
     #[test]

@@ -33,12 +33,12 @@ pub const AREAS: [Area; 6] = [
 /// What a root session sees: only the server area.
 pub const ROOT_AREAS: [Area; 1] = [Area::Server];
 
-/// The sentence for a computer that is not a Linux server (the one `doctor`, `status` and `server …` print there), or `None` on Linux.
-/// It comes from `platform`, so the menu and the commands never say it differently.
+/// The sentence for a computer that is not a Linux server (the one `doctor`, `status` and `server …` print there), or `None` on Linux and on a
+/// Windows PC: a PC has a server area of its own (connect, check, state), so it has no calm sentence there. It comes from `platform`, so the
+/// menu and the commands never say it differently.
 pub fn not_a_server(os: Os) -> Option<&'static str> {
     match os {
-        Os::Linux => None,
-        Os::Windows => crate::platform::Os::Windows.message(),
+        Os::Linux | Os::Windows => None,
         Os::Mac => crate::platform::Os::Mac.message(),
     }
 }
@@ -120,6 +120,13 @@ pub fn summary(area: Area, s: &Snapshot, server_note: Option<&str>, lang: Lang) 
             // A PC or a Mac is not a server: it says what it is instead of "not set up". A server that was set up anyway (or whose
             // state needs root) keeps the state, so nothing true is hidden.
             let state = desktop_kind(s, de).unwrap_or(state);
+            // a PC says whether it is online in Wave (read from its files, no program is started)
+            let state = match (s.os, s.server, s.pc) {
+                (Os::Windows, ServerState::NotSetUp, Some(pc)) => {
+                    format!("{state} · {}", pc.word(lang))
+                }
+                _ => state.to_owned(),
+            };
             match server_note {
                 Some(n) => format!("{host} · {state} · {n}"),
                 None => format!("{host} · {state}"),
