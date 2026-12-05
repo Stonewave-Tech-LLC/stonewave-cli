@@ -830,7 +830,7 @@ fn main() -> ExitCode {
     let mut rng = flow::Rng::new(args.seed);
 
     let result = match args.command {
-        Command::Connect if args.demo => flow::connect(&mut term, &host, &mut rng),
+        Command::Connect if args.demo => flow::connect(&mut term, &host, &mut rng, lang),
         Command::Connect => {
             let raw = args
                 .account
@@ -920,7 +920,7 @@ fn main() -> ExitCode {
             },
             lang,
         ),
-        Command::Banner => flow::banner_only(&mut term),
+        Command::Banner => flow::banner_only(&mut term, lang),
         Command::Doctor => flow::doctor(
             &mut term,
             &host,

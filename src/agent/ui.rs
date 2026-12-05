@@ -69,13 +69,15 @@ pub trait Ui {
 /// The real thing: the terminal.
 pub struct TermUi<'a> {
     pub term: &'a mut Term,
+    lang: Lang,
     last_pause: String,
 }
 
 impl<'a> TermUi<'a> {
-    pub fn new(term: &'a mut Term) -> TermUi<'a> {
+    pub fn new(term: &'a mut Term, lang: Lang) -> TermUi<'a> {
         TermUi {
             term,
+            lang,
             last_pause: String::new(),
         }
     }
@@ -109,13 +111,7 @@ impl Ui for TermUi<'_> {
     }
 
     fn ask_raw(&mut self, question: &str) -> Result<bool> {
-        // the language of the run: `main` of the agent commands sets it before anything is drawn
-        let lang = if crate::ui::german() {
-            Lang::De
-        } else {
-            Lang::En
-        };
-        flow::ask_in(self.term, question, lang)
+        flow::ask_in(self.term, question, self.lang)
     }
 
     fn pause(&mut self, d: Duration, msg: &str) -> Result<()> {
@@ -152,11 +148,11 @@ impl Ui for TermUi<'_> {
     }
 
     fn pace(&mut self) -> Box<dyn Pace + '_> {
-        Box::new(flow::TermPace::new(self.term))
+        Box::new(flow::TermPace::new(self.term, self.lang))
     }
 
     fn banner(&mut self) -> Result<()> {
-        crate::banner::show_agent(self.term, crate::ui::german())
+        crate::banner::show_agent(self.term, self.lang.is_de())
     }
 
     fn flush(&mut self) -> Result<()> {

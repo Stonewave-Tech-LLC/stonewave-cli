@@ -398,7 +398,10 @@ jobs:
           set -u
           for i in 1 2 3; do
             echo "======== round $i"
-            sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" >/dev/null
+            # setup waits for the agent sshd to listen before it says "ok"; keep its words in the log, and stop here if it is not
+            rc=0; sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" > setup-$i.txt 2>&1 || rc=$?
+            cat setup-$i.txt
+            if [ "$rc" -ne 0 ]; then echo "round $i: setup exited with status $rc"; exit 1; fi
             ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-round-$i -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
             timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null

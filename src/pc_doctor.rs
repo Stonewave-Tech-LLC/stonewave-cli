@@ -226,6 +226,14 @@ fn task(p: &dyn Probe) -> Finding {
     let note = server_file(p, TUNNEL_FILE)
         .and_then(|f| p.read(&f))
         .and_then(|t| TunnelNote::parse(&t));
+    // A stop shows at once: the last health report can still be fresh for a couple of minutes after the line stopped.
+    if note.as_ref().is_some_and(TunnelNote::is_stopped) {
+        return found(
+            Level::Warn,
+            "the line to Wave has stopped (the address of Wave saved on this PC is not usable) · run `stonewave connect` to set it up again",
+            "die Verbindung zu Wave ist angehalten (die auf diesem PC gespeicherte Adresse von Wave ist nicht nutzbar) · starte `stonewave connect`, um sie neu einzurichten",
+        );
+    }
     let up = report_ts.is_some_and(fresh)
         || note
             .as_ref()
@@ -242,11 +250,6 @@ fn task(p: &dyn Probe) -> Finding {
             Level::Warn,
             crate::pc_service::relay_not_enabled_line(crate::lang::Lang::En),
             crate::pc_service::relay_not_enabled_line(crate::lang::Lang::De),
-        ),
-        Some(n) if n.is_stopped() => found(
-            Level::Warn,
-            "the line to Wave has stopped (the address of Wave saved on this PC is not usable) · run `stonewave connect` to set it up again",
-            "die Verbindung zu Wave ist angehalten (die auf diesem PC gespeicherte Adresse von Wave ist nicht nutzbar) · starte `stonewave connect`, um sie neu einzurichten",
         ),
         Some(n) if matches!(n.state.as_str(), "connecting" | "connected") && fresh(n.ts) => found(
             Level::Info,
@@ -1231,6 +1234,15 @@ mod tests {
             de.contains("angehalten") && de.contains("stonewave connect"),
             "{de}"
         );
+
+        // the same stop with a fresh health report next to it: the stop shows at once, not "runs"
+        let mut p = tasked();
+        p.health = Some(r#"{"ts":9950,"health":{}}"#);
+        p.tunnel = Some(r#"{"state":"stopped","detail":"x","ts":9990}"#);
+        let (l, en, de) = task_of(&p);
+        assert_eq!(l, Level::Warn);
+        assert!(en.contains("has stopped") && !en.contains("runs"), "{en}");
+        assert!(de.contains("angehalten"), "{de}");
 
         // Wave refuses the company: the calm sentence, no code
         let mut p = tasked();

@@ -190,6 +190,10 @@ impl Sys for RealSys {
         TcpStream::connect_timeout(&addr, Duration::from_millis(800)).is_ok()
     }
 
+    fn pause(&self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
     fn is_symlink(&self, path: &str) -> bool {
         std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
     }

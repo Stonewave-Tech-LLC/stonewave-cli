@@ -494,7 +494,6 @@ fn connect_pc_again(
     let Some(id) = pc_already_connected(machine) else {
         unreachable!("checked by the caller");
     };
-    crate::ui::set_german(lang.is_de());
     let m = term.mode();
     let w = lang.pick(9, 7);
     banner::show_pc(term, lang.is_de())?;
@@ -548,8 +547,6 @@ pub(crate) fn connect_on(
     lang: Lang,
     machine: &Machine<'_>,
 ) -> Result<Outcome> {
-    // the waiting line under the code is drawn by `TermPace`, which reads this
-    crate::ui::set_german(lang.is_de());
     let m = term.mode();
     let w = lang.pick(9, 7);
     let wd = lang.pick(8, 6);
@@ -643,7 +640,7 @@ pub(crate) fn connect_on(
     term.flush()?;
 
     let waited = {
-        let mut pace = TermPace::new(term);
+        let mut pace = TermPace::new(term, lang);
         connect::wait_for_approval(http, account, &started, &mut pace)
     };
     term.show_cursor();
@@ -1192,16 +1189,18 @@ fn fail(term: &mut Term, what: &str, detail: &str, nothing: &str) -> Result<Outc
 /// Draws the waiting line and listens for Ctrl-C while the poll loop runs.
 pub(crate) struct TermPace<'a> {
     term: &'a mut Term,
+    lang: Lang,
     started: Instant,
     mark: usize,
 }
 
 impl<'a> TermPace<'a> {
-    pub(crate) fn new(term: &'a mut Term) -> Self {
+    pub(crate) fn new(term: &'a mut Term, lang: Lang) -> Self {
         term.hide_cursor();
         let mark = term.mark();
         TermPace {
             term,
+            lang,
             started: Instant::now(),
             mark,
         }
@@ -1226,7 +1225,7 @@ impl Pace for TermPace<'_> {
                 wave_spinner(m, t, 5),
                 m.fg(
                     pal::GREY,
-                    &if crate::ui::german() {
+                    &if self.lang.is_de() {
                         format!(
                             "Warte auf deine Bestätigung im Browser · {} vergangen · der Code gilt noch {}",
                             mmss(self.started.elapsed()),
@@ -1251,9 +1250,9 @@ impl Pace for TermPace<'_> {
     }
 }
 
-pub fn connect(term: &mut Term, host: &Host, rng: &mut Rng) -> Result<Outcome> {
+pub fn connect(term: &mut Term, host: &Host, rng: &mut Rng, lang: Lang) -> Result<Outcome> {
     let m = term.mode();
-    banner::show(term, crate::ui::german())?;
+    banner::show(term, lang.is_de())?;
     term.line(&dim_note(
         m,
         "demo · this prototype changes nothing on this machine",
@@ -1677,8 +1676,8 @@ pub fn doctor(
 
 // ---------------------------------------------------------------- banner
 
-pub fn banner_only(term: &mut Term) -> Result<Outcome> {
-    banner::show(term, crate::ui::german())?;
+pub fn banner_only(term: &mut Term, lang: Lang) -> Result<Outcome> {
+    banner::show(term, lang.is_de())?;
     term.blank();
     term.flush()?;
     Ok(Outcome::Done)

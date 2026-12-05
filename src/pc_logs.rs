@@ -3,8 +3,8 @@
 //! A PC has no journal. What there is to read is `stonewaved.log` (the log of the background part, with `stonewaved.log.old` once it was
 //! moved aside) and `audit.jsonl` (the audit log of `connect` and `revoke`), both under `%LOCALAPPDATA%\stonewave\logs\`. Nothing else is
 //! opened: not the Windows event log, not any other folder. The files are read through the same safe reader as on Linux
-//! ([`crate::logs::RealFiles`]: plain names, the last 128 KiB, no link followed), every line goes through [`crate::redact`], the window is
-//! cut after that, and control characters become `?`.
+//! ([`crate::logs::RealFiles`]: plain names, the last 128 KiB, no link followed). `--since` and `--errors` choose the lines first (as on
+//! Linux); the chosen lines go through [`crate::redact`], the newest 200 are cut after that, and control characters become `?`.
 //!
 //! The JSON is the object of Linux (`stonewave.logs/1`, same field names) plus `"os": "windows"`; the journal is one source that says it
 //! is not collected, and why (`docs/json.md`, rule 7). The reasons and notes in it are German sentences in both languages; the text for
@@ -758,8 +758,11 @@ mod tests {
         let made = std::os::windows::fs::symlink_file(&outside, layout.logs.join("stonewaved.log"));
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(&outside, layout.logs.join("stonewaved.log"));
-        // creating a link needs a right that an ordinary Windows account may not have: then there is nothing to test here
-        if made.is_err() {
+        // creating a link needs a right that an ordinary Windows account may not have: then this test proves nothing, and says so
+        if let Err(e) = made {
+            eprintln!(
+                "SKIPPED a_link_is_not_followed: this account cannot create a link ({e}); nothing was proved about links here"
+            );
             return;
         }
         let p = parts(&layout, Some(Source::Daemon), "1h", false);
