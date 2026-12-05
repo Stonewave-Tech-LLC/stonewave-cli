@@ -215,7 +215,7 @@ pub fn read_files(layout: &Layout, now: u64) -> Inputs {
         .ok()
         .and_then(|t| TunnelNote::parse(&t));
     let tunnel = match tunnel {
-        Some(t) if by_user && !t.is_stopped_by_user() => Some(TunnelNote {
+        Some(t) if by_user && !t.is_stopped_by_user() && t.state != "revoked" => Some(TunnelNote {
             state: crate::pc_service::STATE_STOPPED.into(),
             detail: "stopped by you with `stonewave revoke`".into(),
             ts: t.ts,
@@ -1040,6 +1040,29 @@ mod tests {
         assert_eq!(v["access_revoked"], true);
         assert_eq!(v["line"]["state"], "stopped");
         assert_eq!(v["line"]["reason"], "revoked_local");
+    }
+
+    /// The user's marker is there, but the state file says Wave cut the PC off: Wave's cut-off is the one that is said.
+    #[test]
+    fn wave_s_state_wins_over_the_marker_of_the_user() {
+        let dir = TempDir::new("status-both");
+        let l = Layout::in_local(dir.path());
+        std::fs::create_dir_all(&l.server).unwrap();
+        std::fs::write(
+            l.server.join("server.json"),
+            format!(
+                r#"{{"server_ref":"{REF}","relay":"https://relay.example","company":"acme","name":"office-pc"}}"#
+            ),
+        )
+        .unwrap();
+        crate::pc_service::mark_stopped_by_user(&l, NOW).unwrap();
+        std::fs::write(
+            l.tunnel(),
+            format!(r#"{{"state":"revoked","detail":"x","ts":{NOW}}}"#),
+        )
+        .unwrap();
+        let i = read_files(&l, NOW);
+        assert_eq!(line_state(&i), LineState::CutOff);
     }
 
     #[test]

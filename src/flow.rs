@@ -472,12 +472,9 @@ fn connect_pc(
 /// relay address in the identity is one the daemon can use. A PC whose address is unusable is enrolled anew by `connect`, which
 /// replaces the bad file (reusing it would stop the daemon again at once).
 fn pc_already_connected(machine: &Machine<'_>) -> Option<relay::Identity> {
-    // a marker of Wave's cut-off means the key is dead; the user's own `revoke` leaves the key good, so `connect` reuses it
-    let marker = machine.paths.dir.join(crate::pc_service::REVOKED_FILE);
-    if marker.exists()
-        && !std::fs::read_to_string(&marker)
-            .is_ok_and(|t| t.starts_with(crate::pc_service::LOCAL_MARKER_PREFIX))
-    {
+    // Wave's cut-off (its marker, or the state `revoked`) means the key is dead; the user's own `revoke` leaves the key good, so
+    // `connect` reuses it. `revoke` asks the same function.
+    if crate::pc_service::wave_cut_off_in(&machine.paths.dir) {
         return None;
     }
     relay::load(&machine.paths)
@@ -2504,6 +2501,39 @@ mod tests {
             assert!(!layout.revoked().exists(), "the marker is gone");
             assert_eq!(std::fs::read_to_string(pc.paths().seed()).unwrap(), seed);
         }
+    }
+
+    /// The daemon got 78 but could not write the marker: the state `revoked` alone means the key is dead, so `connect` enrols anew, also
+    /// when the user's own marker is there too.
+    #[test]
+    fn a_revoked_state_without_a_marker_is_not_taken_as_connected() {
+        let pc = Pc::new();
+        let (out, _) = run_connect_pc(
+            &pc,
+            Lang::En,
+            signed_in(),
+            vec![reply(201, ENROLLED)],
+            true,
+            false,
+        );
+        assert!(matches!(out, Outcome::Done));
+        let machine = Machine {
+            sys: &pc.sys,
+            paths: pc.paths(),
+            checks: &|| panic!("no checks"),
+            pc: None,
+            bg: None,
+        };
+        assert!(pc_already_connected(&machine).is_some());
+        std::fs::write(
+            pc.paths().dir.join("tunnel.json"),
+            r#"{"state":"revoked","detail":"x","ts":1}"#,
+        )
+        .unwrap();
+        assert!(pc_already_connected(&machine).is_none());
+        let layout = crate::pc_service::Layout::in_local(pc.dir.path());
+        crate::pc_service::mark_stopped_by_user(&layout, 2).unwrap();
+        assert!(pc_already_connected(&machine).is_none());
     }
 
     /// The daemon stopped because the relay address in `server.json` is unusable: `connect` must not reuse that file, it enrols anew.

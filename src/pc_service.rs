@@ -139,6 +139,26 @@ pub fn is_stopped_by_user(layout: &Layout) -> bool {
     fs::read_to_string(layout.revoked()).is_ok_and(|t| t.starts_with(LOCAL_MARKER_PREFIX))
 }
 
+/// Whether Wave cut the PC in the server folder `server` off: its marker is there (and is not the user's own), or `tunnel.json` says
+/// `revoked` (the daemon got 78 but could not write the marker). The key is dead then: `connect` must enrol anew.
+pub fn wave_cut_off_in(server: &Path) -> bool {
+    let marker = server.join(REVOKED_FILE);
+    if marker.exists()
+        && !fs::read_to_string(&marker).is_ok_and(|t| t.starts_with(LOCAL_MARKER_PREFIX))
+    {
+        return true;
+    }
+    fs::read_to_string(server.join(TUNNEL_FILE))
+        .ok()
+        .and_then(|t| TunnelNote::parse(&t))
+        .is_some_and(|n| n.state == "revoked")
+}
+
+/// [`wave_cut_off_in`] for the folders of a PC.
+pub fn wave_cut_off(layout: &Layout) -> bool {
+    wave_cut_off_in(&layout.server)
+}
+
 /// The reason the state file carries after `stonewave revoke`.
 pub const REASON_REVOKED_LOCAL: &str = "revoked_local";
 

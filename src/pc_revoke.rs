@@ -42,6 +42,26 @@ pub struct Env<'a> {
     pub wait: Duration,
 }
 
+/// What Windows says about the task. A failed question is not "no task": only a list of all tasks that does not have the name says that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskLook {
+    There,
+    NotThere,
+    /// Windows could not be asked, or did not answer; the text is the calm reason.
+    Unknown(String),
+}
+
+/// Whether the recorded processes are alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Alive {
+    /// None of them (by id and start time).
+    Gone,
+    /// These ids are.
+    Yes(Vec<u32>),
+    /// PowerShell gave no usable answer: not the same as gone.
+    Unknown,
+}
+
 /// What is on this PC, looked at before anything is changed. Reads only.
 #[derive(Debug, Clone)]
 pub struct Look {
@@ -51,23 +71,22 @@ pub struct Look {
     pub marker: bool,
     /// The marker is the user's own.
     pub by_user: bool,
-    /// The task exists (`None`: Windows did not answer).
-    pub task: Option<bool>,
-    /// The processes of the record are alive (`None`: not known).
-    pub daemon: Option<bool>,
+    /// Wave cut this PC off: its marker, or the state `revoked` when the daemon could not write the marker.
+    pub wave_cut_off: bool,
+    pub task: TaskLook,
+    /// The processes of the record (`Gone` when there is no record).
+    pub daemon: Alive,
     pub record: Option<PidFile>,
 }
 
 impl Look {
-    /// Wave cut this PC off earlier: its marker is there, and it is not the user's own.
-    pub fn wave_cut_off(&self) -> bool {
-        self.marker && !self.by_user
-    }
-
     /// Nothing to end, nothing to remove, and the PC is not connected or is off already. A task that Windows did not answer about
-    /// counts as there.
+    /// counts as there, and so does a process that may be alive.
     pub fn nothing_to_do(&self) -> bool {
-        self.task == Some(false) && self.daemon != Some(true) && (!self.enrolled || self.marker)
+        self.task == TaskLook::NotThere
+            && self.daemon == Alive::Gone
+            && (!self.enrolled || self.marker)
+            && !(self.wave_cut_off && !self.marker)
     }
 }
 
@@ -75,27 +94,69 @@ fn run_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_owned()).collect()
 }
 
-/// Asks Windows whether the task exists (`/Query` changes nothing).
-fn task_exists(env: &Env<'_>) -> Option<bool> {
-    env.exec
+/// Asks Windows about the task (`/Query` changes nothing). Windows words differ by language, so a failed question is told from "not
+/// there" without reading them: it is asked again for the list of all tasks, and only a list that does not have the name means "no task".
+fn task_look(env: &Env<'_>) -> TaskLook {
+    match env
+        .exec
         .run("schtasks", &run_args(&["/Query", "/TN", env.task]))
-        .ok()
-        .map(|o| o.ok)
+    {
+        Err(e) => return TaskLook::Unknown(clean(&e)),
+        Ok(o) if o.ok => return TaskLook::There,
+        Ok(_) => {}
+    }
+    match env
+        .exec
+        .run("schtasks", &run_args(&["/Query", "/FO", "CSV", "/NH"]))
+    {
+        Ok(l) if l.ok => {
+            let wanted = format!("{}{}", char::from(92u8), env.task);
+            let listed = l.stdout.lines().any(|line| {
+                line.split(',')
+                    .next()
+                    .is_some_and(|f| f.trim().trim_matches('"') == wanted)
+            });
+            if listed {
+                TaskLook::There
+            } else {
+                TaskLook::NotThere
+            }
+        }
+        Ok(l) => TaskLook::Unknown(clean(&l.problem())),
+        Err(e) => TaskLook::Unknown(clean(&e)),
+    }
 }
 
-fn record_alive(env: &Env<'_>, rec: &PidFile) -> Option<bool> {
-    env.exec
-        .run(
-            "powershell",
-            &run_args(&[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &crate::pc_status::alive_script(rec),
-            ]),
-        )
-        .ok()
-        .map(|o| crate::pc_status::any_alive(&o))
+/// Asks PowerShell whether the recorded processes are the ones alive (same id and start time). No usable answer is `Unknown`.
+fn record_alive(env: &Env<'_>, rec: &PidFile) -> Alive {
+    let Ok(o) = env.exec.run(
+        "powershell",
+        &run_args(&[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &crate::pc_status::alive_script(rec),
+        ]),
+    ) else {
+        return Alive::Unknown;
+    };
+    if !o.ok || !o.stdout.contains("wrapper=") || !o.stdout.contains("child=") {
+        return Alive::Unknown;
+    }
+    let mut ids = Vec::new();
+    if o.stdout.contains("wrapper=alive") {
+        ids.push(rec.wrapper.pid);
+    }
+    if o.stdout.contains("child=alive")
+        && let Some(c) = &rec.child
+    {
+        ids.push(c.pid);
+    }
+    if ids.is_empty() {
+        Alive::Gone
+    } else {
+        Alive::Yes(ids)
+    }
 }
 
 pub fn look(env: &Env<'_>) -> Look {
@@ -106,8 +167,11 @@ pub fn look(env: &Env<'_>) -> Look {
         enrolled: env.layout.server.join(crate::relay::IDENTITY_FILE).exists(),
         marker: pc_service::is_revoked(env.layout),
         by_user: pc_service::is_stopped_by_user(env.layout),
-        task: task_exists(env),
-        daemon: record.as_ref().and_then(|r| record_alive(env, r)),
+        wave_cut_off: pc_service::wave_cut_off(env.layout),
+        task: task_look(env),
+        daemon: record
+            .as_ref()
+            .map_or(Alive::Gone, |r| record_alive(env, r)),
         record,
     }
 }
@@ -154,6 +218,8 @@ pub struct Row {
     pub step: Step,
     pub ok: bool,
     pub text: String,
+    /// Recorded processes that may still be running (ids), when the row says so.
+    pub left: Vec<u32>,
 }
 
 fn ok(step: Step, text: impl Into<String>) -> Row {
@@ -161,6 +227,7 @@ fn ok(step: Step, text: impl Into<String>) -> Row {
         step,
         ok: true,
         text: text.into(),
+        left: Vec::new(),
     }
 }
 
@@ -169,7 +236,15 @@ fn attention(step: Step, text: impl Into<String>) -> Row {
         step,
         ok: false,
         text: text.into(),
+        left: Vec::new(),
     }
+}
+
+fn ids_text(ids: &[u32]) -> String {
+    ids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn clean(e: &impl std::fmt::Display) -> String {
@@ -203,8 +278,9 @@ pub fn run(env: &Env<'_>, look: &Look, lang: Lang) -> Vec<Row> {
     // 1. the marker, first: whatever happens next, the wrapper does not start the daemon again
     push(
         &mut rows,
-        // Wave's own marker stays as it is: its key is dead, and `connect` must enrol anew then
-        if look.wave_cut_off() {
+        // Wave's own marker stays as it is: its key is dead, and `connect` must enrol anew then. When Wave cut the PC off but the marker
+        // is not there (the daemon could not write it) or is the user's own, Wave's kind of marker is written.
+        if look.wave_cut_off && look.marker && !look.by_user {
             ok(
                 Step::Marker,
                 lang.pick(
@@ -212,6 +288,23 @@ pub fn run(env: &Env<'_>, look: &Look, lang: Lang) -> Vec<Row> {
                     "Wave cut this PC off already; its block stays",
                 ),
             )
+        } else if look.wave_cut_off {
+            match pc_service::mark_revoked(env.layout, crate::daemon::now_secs()) {
+                Ok(()) => ok(
+                    Step::Marker,
+                    lang.pick(
+                        "Wave hat diesen PC getrennt; die Sperre ist gesetzt",
+                        "Wave cut this PC off; the block is set",
+                    ),
+                ),
+                Err(e) => attention(
+                    Step::Marker,
+                    lang.pick(
+                        format!("ließ sich nicht schreiben: {}", clean(&e)),
+                        format!("could not be written: {}", clean(&e)),
+                    ),
+                ),
+            }
         } else {
             match pc_service::mark_stopped_by_user(env.layout, crate::daemon::now_secs()) {
                 Ok(()) => ok(
@@ -244,7 +337,7 @@ pub fn run(env: &Env<'_>, look: &Look, lang: Lang) -> Vec<Row> {
     // 5. the state of the line
     push(
         &mut rows,
-        if look.wave_cut_off() {
+        if look.wave_cut_off {
             ok(
                 Step::State,
                 lang.pick("bleibt „von Wave getrennt“", "stays \"cut off by Wave\""),
@@ -270,18 +363,24 @@ pub fn run(env: &Env<'_>, look: &Look, lang: Lang) -> Vec<Row> {
         rows.push(attention(
             Step::Log,
             lang.pick(
-                format!(
-                    "ließ sich nicht schreiben: {e} (der PC ist trotzdem getrennt, soweit oben ein Haken steht)"
-                ),
-                format!("could not be written: {e} (the PC is off all the same where a step above has a tick)"),
+                format!("ließ sich nicht schreiben: {e}"),
+                format!("could not be written: {e}"),
             ),
         ));
     }
     rows
 }
 
+/// The calm sentence for a task that Windows could not be asked about.
+fn unknown_task_text(why: &str, lang: Lang) -> String {
+    lang.pick(
+        format!("Windows ließ sich zur Aufgabe nicht befragen: {why}"),
+        format!("Windows could not be asked about the task: {why}"),
+    )
+}
+
 fn end_task(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
-    if look.task == Some(false) {
+    if look.task == TaskLook::NotThere {
         return ok(
             Step::EndTask,
             lang.pick("keine Aufgabe da", "there is no task"),
@@ -298,6 +397,10 @@ fn end_task(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
                 format!("{} ended", env.task),
             ),
         ),
+        // Windows could not be asked about the task, and ending it failed too: that is not "it was not running"
+        Ok(_) if let TaskLook::Unknown(why) = &look.task => {
+            attention(Step::EndTask, unknown_task_text(why, lang))
+        }
         // /End fails when the task is not running; the next steps decide whether anything is left
         Ok(_) => ok(
             Step::EndTask,
@@ -338,24 +441,50 @@ fn stop_processes(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
     if let Some(p) = report.problems.first() {
         return attention(Step::Stop, p.clone());
     }
-    // the ended processes must be gone: the record is asked again for a moment
+    // every recorded process is looked at again, ended or not: "no answer" is not "gone"
     let end = Instant::now() + env.wait;
-    if !report.ended.is_empty() {
-        loop {
-            if record_alive(env, rec_ids) != Some(true) {
-                break;
-            }
-            if Instant::now() >= end {
-                return attention(
-                    Step::Stop,
-                    lang.pick(
-                        "Ein Prozess läuft noch, obwohl er beendet wurde. Beende ihn im Task-Manager (Programm `stonewave` oder `powershell`) oder melde dich in Windows ab.",
-                        "A process still runs although it was ended. End it in the Task Manager (the program `stonewave` or `powershell`) or sign out of Windows.",
-                    ),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(250));
+    loop {
+        let state = record_alive(env, rec_ids);
+        if state == Alive::Gone {
+            break;
         }
+        if Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+        let mut row = match &state {
+            Alive::Yes(ids) => attention(
+                Step::Stop,
+                lang.pick(
+                    format!(
+                        "Ein Prozess läuft womöglich noch (PID {}). Beende ihn im Task-Manager (Programm `stonewave` oder `powershell`) oder melde dich in Windows ab.",
+                        ids_text(ids)
+                    ),
+                    format!(
+                        "A process may still be running (PID {}). End it in the Task Manager (the program `stonewave` or `powershell`) or sign out of Windows.",
+                        ids_text(ids)
+                    ),
+                ),
+            ),
+            _ => attention(
+                Step::Stop,
+                lang.pick(
+                    format!(
+                        "Ob die gemerkten Prozesse (PID {}) noch laufen, ließ sich nicht prüfen (PowerShell gab keine Antwort). Sieh im Task-Manager nach oder melde dich in Windows ab.",
+                        ids_text(&recorded_ids(rec_ids))
+                    ),
+                    format!(
+                        "Could not check whether the recorded processes (PID {}) still run (PowerShell gave no answer). Look in the Task Manager or sign out of Windows.",
+                        ids_text(&recorded_ids(rec_ids))
+                    ),
+                ),
+            ),
+        };
+        row.left = match state {
+            Alive::Yes(ids) => ids,
+            _ => recorded_ids(rec_ids),
+        };
+        return row;
     }
     let mut text = match report.ended.len() {
         0 => lang
@@ -373,8 +502,14 @@ fn stop_processes(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
     ok(Step::Stop, text)
 }
 
+fn recorded_ids(rec: &PidFile) -> Vec<u32> {
+    let mut v = vec![rec.wrapper.pid];
+    v.extend(rec.child.as_ref().map(|c| c.pid));
+    v
+}
+
 fn delete_task(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
-    if look.task == Some(false) {
+    if look.task == TaskLook::NotThere {
         return ok(
             Step::DeleteTask,
             lang.pick("keine Aufgabe da", "there is no task"),
@@ -393,7 +528,7 @@ fn delete_task(env: &Env<'_>, look: &Look, lang: Lang) -> Row {
         ),
         Ok(o) => {
             // it may be gone already (somebody else was faster): ask
-            if task_exists(env) == Some(false) {
+            if task_look(env) == TaskLook::NotThere {
                 ok(
                     Step::DeleteTask,
                     lang.pick("war schon weg", "was gone already"),
@@ -463,19 +598,6 @@ fn nothing_text(look: &Look, lang: Lang) -> &'static str {
     }
 }
 
-fn yes_no(
-    b: Option<bool>,
-    yes: &'static str,
-    no: &'static str,
-    unknown: &'static str,
-) -> &'static str {
-    match b {
-        Some(true) => yes,
-        Some(false) => no,
-        None => unknown,
-    }
-}
-
 /// The whole command. `Done` is exit 0 (also when there was nothing to do), `Failed` is exit 1 (something is left), `Declined` is
 /// exit 1 as on Linux (nobody said yes).
 pub fn revoke_with(
@@ -507,23 +629,19 @@ pub fn revoke_with(
             "Disconnect this PC from Wave?"
         ))
     ));
-    let task_word = yes_no(
-        look.task,
-        lang.pick("da", "there"),
-        lang.pick("nicht da", "not there"),
-        lang.pick("unbekannt", "unknown"),
-    );
-    let daemon_word = match (look.record.is_some(), look.daemon) {
+    let task_word = match &look.task {
+        TaskLook::There => lang.pick("da", "there"),
+        TaskLook::NotThere => lang.pick("nicht da", "not there"),
+        TaskLook::Unknown(_) => lang.pick("unbekannt", "unknown"),
+    };
+    let daemon_word = match (look.record.is_some(), &look.daemon) {
         (false, _) => lang.pick(
             "läuft nicht (nichts gemerkt)",
             "not running (nothing recorded)",
         ),
-        (true, d) => yes_no(
-            d,
-            lang.pick("läuft", "running"),
-            lang.pick("läuft nicht", "not running"),
-            lang.pick("unbekannt", "unknown"),
-        ),
+        (true, Alive::Yes(_)) => lang.pick("läuft", "running"),
+        (true, Alive::Gone) => lang.pick("läuft nicht", "not running"),
+        (true, Alive::Unknown) => lang.pick("unbekannt", "unknown"),
     };
     term.line(&format!(
         "{DETAIL}{} {}",
@@ -597,7 +715,47 @@ pub fn revoke_with(
         term.line(&row_line(m, r, lang));
     }
     term.blank();
+    let only_the_log = rows.iter().filter(|r| !r.ok).all(|r| r.step == Step::Log);
+    if only_the_log && rows.iter().any(|r| !r.ok) {
+        // everything was done; only the note of it could not be written. A second run would only say "already off".
+        let why = rows
+            .iter()
+            .find(|r| r.step == Step::Log)
+            .map_or("", |r| r.text.as_str());
+        term.line(&format!(
+            "{INDENT}{}",
+            m.fg_bold(
+                pal::AMBER,
+                &lang.pick(
+                    format!("Der PC ist getrennt. Das Prüfprotokoll {why}"),
+                    format!("The PC is disconnected. The audit log {why}"),
+                )
+            )
+        ));
+        term.flush()?;
+        return Ok(Outcome::Failed);
+    }
     if rows.iter().any(|r| !r.ok) {
+        let left: Vec<u32> = rows.iter().flat_map(|r| r.left.clone()).collect();
+        let blocked = rows.iter().any(|r| r.step == Step::Marker && r.ok);
+        if !left.is_empty() && blocked {
+            term.line(&format!(
+                "{INDENT}{}",
+                m.fg_bold(
+                    pal::RED,
+                    &lang.pick(
+                        format!(
+                            "Der PC kommt nicht von allein wieder (die Sperre ist gesetzt), aber ein Prozess läuft womöglich noch: PID {}.",
+                            ids_text(&left)
+                        ),
+                        format!(
+                            "The PC will not come back by itself (the block is set), but a process may still be running: PID {}.",
+                            ids_text(&left)
+                        ),
+                    )
+                )
+            ));
+        }
         term.line(&format!(
             "{INDENT}{}",
             m.fg_bold(
@@ -681,6 +839,7 @@ pub fn revoke_here(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::exec::Output;
     use crate::agent::exec::ProcInfo;
     use crate::agent::exec::fake::{Fake, failed, ok_out};
     use crate::agent::key::testdir::TempDir;
@@ -707,6 +866,47 @@ mod tests {
             fs::write(layout.pids(), LEDGER).unwrap();
         }
         Pc { _dir: dir, layout }
+    }
+
+    const GONE: &str = "wrapper=gone child=gone";
+
+    /// What `schtasks /Query /FO CSV /NH` prints: the task is in the list, or it is not.
+    fn task_list(present: bool) -> Output {
+        let bs = char::from(92u8);
+        let mut t = format!("\"{bs}Other\",\"N/A\",\"Ready\"\n");
+        if present {
+            t.push_str(&format!("\"{bs}Stonewave-PC\",\"N/A\",\"Ready\"\n"));
+        }
+        ok_out(&t)
+    }
+
+    /// The made-up machine as it is by default: PowerShell says the processes are gone, the task is there.
+    fn base(prog: &str, args: &[String]) -> Option<Output> {
+        match prog {
+            "powershell" => Some(ok_out(GONE)),
+            "schtasks" if args.get(1).is_some_and(|a| a == "/FO") => Some(task_list(true)),
+            _ => None,
+        }
+    }
+
+    fn fake() -> Fake {
+        Fake::new(&[]).with(base)
+    }
+
+    fn fake_with(f: impl Fn(&str, &[String]) -> Option<Output> + 'static) -> Fake {
+        Fake::new(&[]).with(move |p, a| f(p, a).or_else(|| base(p, a)))
+    }
+
+    /// No task of that name: asking for it fails, and the list does not have it.
+    fn no_task(prog: &str, args: &[String]) -> Option<Output> {
+        if prog != "schtasks" || args[0] != "/Query" {
+            return None;
+        }
+        Some(if args.get(1).is_some_and(|a| a == "/FO") {
+            task_list(false)
+        } else {
+            failed("FEHLER: Das System kann die angegebene Datei nicht finden.")
+        })
     }
 
     fn proc(image: &str, start: i64) -> ProcInfo {
@@ -770,7 +970,7 @@ mod tests {
         let marker = p.layout.revoked();
         let seen = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let (m, s) = (marker.clone(), seen.clone());
-        let exec = Fake::new(&[]).with(move |prog, args| {
+        let exec = fake_with(move |prog, args| {
             if prog == "schtasks" && args[0] == "/End" {
                 // by the time the task is ended, the marker is on disk
                 assert!(m.is_file(), "the marker comes first");
@@ -848,7 +1048,7 @@ mod tests {
     #[test]
     fn the_screen_is_english_with_lang_en() {
         let p = pc(true, true);
-        let exec = Fake::new(&[]);
+        let exec = fake();
         running(&exec);
         let (out, text) = go(&p, &exec, true, false, Lang::En);
         assert!(matches!(out, Outcome::Done), "{text}");
@@ -869,15 +1069,19 @@ mod tests {
     #[test]
     fn nothing_there_is_a_calm_exit_0_and_changes_nothing() {
         let p = pc(false, false);
-        let exec = Fake::new(&[]).with(|prog, args| {
-            (prog == "schtasks" && args[0] == "/Query")
-                .then(|| failed("ERROR: The system cannot find the file specified."))
-        });
+        let exec = fake_with(no_task);
         let (out, text) = go(&p, &exec, true, false, Lang::De);
         assert!(matches!(out, Outcome::Done), "{text}");
         assert!(text.contains("Es gibt nichts zu trennen."), "{text}");
         assert!(!text.contains('✗') && !text.contains("trennen?"), "{text}");
-        assert_eq!(exec.lines(), ["schtasks /Query /TN Stonewave-PC"]);
+        // only questions: no /End, no /Delete, nothing ended
+        assert!(
+            exec.lines()
+                .iter()
+                .all(|l| l.starts_with("schtasks /Query")),
+            "{:?}",
+            exec.lines()
+        );
         assert!(!p.layout.revoked().exists() && !p.layout.tunnel().exists());
         assert!(audit_events(&p).is_empty());
     }
@@ -886,25 +1090,32 @@ mod tests {
     fn a_pc_that_is_off_already_says_so_and_does_nothing() {
         let p = pc(true, false);
         pc_service::mark_stopped_by_user(&p.layout, 5).unwrap();
-        let exec = Fake::new(&[]).with(|prog, args| {
-            (prog == "schtasks" && args[0] == "/Query").then(|| failed("ERROR: not found"))
-        });
+        let exec = fake_with(no_task);
         let (out, text) = go(&p, &exec, false, false, Lang::De);
         assert!(matches!(out, Outcome::Done), "{text}");
         assert!(text.contains("schon von dir getrennt"), "{text}");
-        assert_eq!(exec.lines().len(), 1);
+        assert!(exec.ended.borrow().is_empty());
     }
 
     #[test]
     fn a_process_that_is_still_alive_after_the_wait_is_exit_1_with_a_clear_line() {
         let p = pc(true, true);
-        let exec = Fake::new(&[])
-            .with(|prog, _| (prog == "powershell").then(|| ok_out("wrapper=alive child=gone")));
+        let exec =
+            fake_with(|prog, _| (prog == "powershell").then(|| ok_out("wrapper=alive child=gone")));
         running(&exec);
         let (out, text) = go(&p, &exec, true, false, Lang::De);
         assert!(matches!(out, Outcome::Failed), "{text}");
         assert!(text.contains("✗ Hintergrundteil"), "{text}");
-        assert!(text.contains("Ein Prozess läuft noch"), "{text}");
+        assert!(
+            text.contains("Ein Prozess läuft womöglich noch (PID 4242)"),
+            "{text}"
+        );
+        // plainly: it will not come back by itself, a process may still run, and which
+        assert!(
+            text.contains("Der PC kommt nicht von allein wieder (die Sperre ist gesetzt)")
+                && text.contains("PID 4242"),
+            "{text}"
+        );
         assert!(text.contains("Nicht ganz getrennt"), "{text}");
         assert!(!text.contains("Der PC ist getrennt."), "{text}");
         // the other steps still ran, the failure is in the audit log
@@ -917,7 +1128,7 @@ mod tests {
     #[test]
     fn a_process_that_cannot_be_ended_and_a_task_that_cannot_be_deleted_are_exit_1() {
         let p = pc(true, true);
-        let exec = Fake::new(&[]).with(|prog, args| {
+        let exec = fake_with(|prog, args| {
             (prog == "schtasks" && args[0] == "/Delete").then(|| failed("ERROR: Access is denied."))
         });
         running(&exec);
@@ -958,7 +1169,7 @@ mod tests {
     fn wave_s_own_block_stays_and_a_stale_record_is_left_alone() {
         let p = pc(true, true);
         pc_service::mark_revoked(&p.layout, 7).unwrap();
-        let exec = Fake::new(&[]);
+        let exec = fake();
         // the ids belong to other programs now (start times differ): nothing may be ended
         exec.procs
             .borrow_mut()
@@ -976,6 +1187,147 @@ mod tests {
             !p.layout.tunnel().exists(),
             "Wave's cut-off is not rewritten as the user's"
         );
+    }
+
+    /// A recorded process is looked at again after the stop, whether or not this run ended it. "No answer" is not "gone".
+    #[test]
+    fn a_recorded_process_that_was_not_ended_by_us_is_still_looked_at() {
+        // the ids are stale for the stop (nothing is ended), but PowerShell says the wrapper is still alive
+        let p = pc(true, true);
+        let exec =
+            fake_with(|prog, _| (prog == "powershell").then(|| ok_out("wrapper=alive child=gone")));
+        let (out, text) = go(&p, &exec, true, false, Lang::En);
+        assert!(exec.ended.borrow().is_empty());
+        assert!(matches!(out, Outcome::Failed), "{text}");
+        assert!(
+            text.contains("A process may still be running (PID 4242)"),
+            "{text}"
+        );
+        assert!(!text.contains("The PC is disconnected."), "{text}");
+        assert!(
+            text.contains("The PC will not come back by itself (the block is set)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn no_answer_from_powershell_is_unknown_and_not_gone() {
+        let p = pc(true, true);
+        for answer in [failed("boom"), ok_out(""), ok_out("garbage")] {
+            let a = answer.clone();
+            let exec = fake_with(move |prog, _| (prog == "powershell").then(|| a.clone()));
+            running(&exec);
+            let (out, text) = go(&p, &exec, true, false, Lang::En);
+            assert!(matches!(out, Outcome::Failed), "{text}");
+            assert!(
+                text.contains("Could not check whether the recorded processes (PID 4242, 4343)"),
+                "{text}"
+            );
+            assert!(!text.contains("The PC is disconnected."), "{text}");
+            assert!(text.contains("PID 4242, 4343"), "{text}");
+            // the block was set all the same
+            assert!(pc_service::is_revoked(&p.layout));
+            pc_service::clear_revoked(&p.layout).unwrap();
+            fs::write(p.layout.pids(), LEDGER).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_question_about_the_task_is_not_no_task() {
+        // access denied for the list as well: Windows cannot be asked, so it is not "no task", in any language
+        for why in ["ERROR: Access is denied.", "FEHLER: Zugriff verweigert."] {
+            let p = pc(true, false);
+            let w = why.to_owned();
+            // every schtasks call fails (a task that Windows will not talk about cannot be ended or removed either)
+            let exec = fake_with(move |prog, _| (prog == "schtasks").then(|| failed(&w)));
+            let (out, text) = go(&p, &exec, true, false, Lang::En);
+            assert!(matches!(out, Outcome::Failed), "{text}");
+            assert!(
+                text.contains("Windows could not be asked about the task"),
+                "{text}"
+            );
+            assert!(text.contains("unknown"), "{text}");
+            assert!(!text.contains("there is no task"), "{text}");
+            assert!(text.contains("✗ Remove task"), "{text}");
+        }
+        // nothing may be called "nothing to disconnect" because of a failed question
+        let p = pc(false, false);
+        let exec = fake_with(|prog, args| {
+            (prog == "schtasks" && args[0] == "/Query").then(|| failed("ERROR: Access is denied."))
+        });
+        let (out, text) = go(&p, &exec, true, true, Lang::De);
+        assert!(matches!(out, Outcome::Done), "{text}");
+        assert!(!text.contains("nichts zu trennen"), "{text}");
+        assert!(
+            text.contains("Hintergrundaufgabe: Stonewave-PC · unbekannt"),
+            "{text}"
+        );
+        // a localised "not found" is still a real not-found: the list says so, not the words
+        let exec = fake_with(no_task);
+        let (out, text) = go(&pc(false, false), &exec, true, false, Lang::De);
+        assert!(
+            matches!(out, Outcome::Done) && text.contains("nichts zu trennen"),
+            "{text}"
+        );
+    }
+
+    /// The daemon got 78 and wrote `revoked` to tunnel.json but could not write the marker: that is still Wave's cut-off.
+    #[test]
+    fn a_revoked_state_without_a_marker_is_wave_s_cut_off_for_revoke_and_for_connect() {
+        let p = pc(true, true);
+        fs::write(
+            p.layout.tunnel(),
+            r#"{"state":"revoked","detail":"Wave cut this server off","ts":5}"#,
+        )
+        .unwrap();
+        assert!(pc_service::wave_cut_off(&p.layout));
+        let exec = fake();
+        running(&exec);
+        let (out, text) = go(&p, &exec, true, false, Lang::En);
+        assert!(matches!(out, Outcome::Done), "{text}");
+        // not the user's marker, and the state is not rewritten as the user's
+        assert!(!pc_service::is_stopped_by_user(&p.layout));
+        assert!(
+            fs::read_to_string(p.layout.revoked())
+                .unwrap()
+                .starts_with("Wave cut this PC off")
+        );
+        assert!(
+            fs::read_to_string(p.layout.tunnel())
+                .unwrap()
+                .contains("\"revoked\"")
+        );
+        assert!(text.contains("stays \"cut off by Wave\""), "{text}");
+        // and the connect decision is the same function: the key is dead
+        assert!(pc_service::wave_cut_off(&p.layout));
+        // a user's marker plus Wave's state: Wave's wins
+        fs::remove_file(p.layout.revoked()).unwrap();
+        pc_service::mark_stopped_by_user(&p.layout, 9).unwrap();
+        assert!(pc_service::wave_cut_off(&p.layout));
+        let (out, _) = go(&p, &fake(), true, false, Lang::En);
+        assert!(matches!(out, Outcome::Done));
+        assert!(!pc_service::is_stopped_by_user(&p.layout));
+    }
+
+    /// Only the note of it could not be written: the PC is off, and the text says exactly that.
+    #[test]
+    fn when_only_the_audit_log_fails_the_text_says_the_pc_is_off() {
+        let p = pc(true, true);
+        // a folder where the file must be: appending fails
+        fs::create_dir_all(p.layout.logs.join("audit.jsonl")).unwrap();
+        let exec = fake();
+        running(&exec);
+        let (out, text) = go(&p, &exec, true, false, Lang::De);
+        assert!(matches!(out, Outcome::Failed), "{text}");
+        assert!(
+            text.contains("Der PC ist getrennt. Das Prüfprotokoll ließ sich nicht schreiben:"),
+            "{text}"
+        );
+        assert!(!text.contains("noch einmal"), "{text}");
+        assert!(!text.contains("Nicht ganz getrennt"), "{text}");
+        assert!(pc_service::is_stopped_by_user(&p.layout));
+        let (out, text) = go(&pc(true, true), &fake(), true, false, Lang::En);
+        assert!(matches!(out, Outcome::Done), "{text}");
     }
 
     #[test]
