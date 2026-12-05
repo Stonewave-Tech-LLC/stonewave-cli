@@ -1184,8 +1184,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                 };
-                crate::ui::set_german(lang.is_de());
-                let mut ui = super::ui::TermUi::new(&mut term);
+                let mut ui = super::ui::TermUi::new(&mut term, lang);
                 let out = run(Some(&mut ui));
                 drop(term);
                 show(out)
@@ -1199,7 +1198,6 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
 
 /// The screens of `login` and `logout`: the terminal, in the language of the text for people, and the exit code from what happened.
 fn with_screen(lang: Lang, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>) -> ExitCode {
-    crate::ui::set_german(lang.is_de());
     let mut term = match term::Term::open(&term::Options::default()) {
         Ok(t) => t,
         Err(e) => {
@@ -1211,7 +1209,7 @@ fn with_screen(lang: Lang, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>)
         }
     };
     let result = {
-        let mut ui = super::ui::TermUi::new(&mut term);
+        let mut ui = super::ui::TermUi::new(&mut term, lang);
         f(&mut ui)
     };
     drop(term);

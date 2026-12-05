@@ -80,6 +80,8 @@ pub trait Sys {
     fn run(&self, cmd: &str, args: &[&str]) -> Run;
     /// Whether something listens on 127.0.0.1:port.
     fn listening(&self, port: u16) -> bool;
+    /// Waits a moment (used between two looks at something that needs time to come up).
+    fn pause(&self, ms: u64);
     fn euid(&self) -> u32;
     /// Whether the path itself is a symbolic link (not what it points to).
     fn is_symlink(&self, path: &str) -> bool;
@@ -1256,7 +1258,27 @@ fn revoke_own_logs(sys: &dyn Sys, dry: bool, lang: Lang) -> R<StepReport> {
     })
 }
 
-/// Step 7: does it work? Reads only.
+/// How often, and how long between looks, health waits for the agent sshd to listen.
+const LISTEN_LOOKS: u32 = 20;
+const LISTEN_PAUSE_MS: u64 = 250;
+
+/// Whether something listens on the port, waiting a bounded time (about five seconds) for it.
+/// `systemctl restart` returns before sshd has bound its port, so a single look right after setup
+/// restarted it can say "nothing listens" although it is only a moment away from listening, and
+/// a "ready" that comes earlier than the port would send the next ssh into "connection refused".
+fn listens_soon(sys: &dyn Sys, port: u16) -> bool {
+    for look in 0..LISTEN_LOOKS {
+        if sys.listening(port) {
+            return true;
+        }
+        if look + 1 < LISTEN_LOOKS {
+            sys.pause(LISTEN_PAUSE_MS);
+        }
+    }
+    false
+}
+
+/// Step 7: does it work? Reads only (it only waits for the port).
 pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
     let mut problems = Vec::new();
     for unit in ["stonewave-sshd", "stonewaved"] {
@@ -1267,7 +1289,7 @@ pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
             ));
         }
     }
-    if !sys.listening(AGENT_PORT) {
+    if !listens_soon(sys, AGENT_PORT) {
         problems.push(lang.pick(
             format!("nichts lauscht auf 127.0.0.1:{AGENT_PORT}"),
             format!("nothing listens on 127.0.0.1:{AGENT_PORT}"),
@@ -1981,6 +2003,10 @@ pub mod fake {
         pub procs: RefCell<bool>,
         pub euid: u32,
         pub links: RefCell<BTreeSet<String>>,
+        /// The agent sshd is active, but only listens after this many more looks (a restart is not instant).
+        pub listen_after: RefCell<u32>,
+        /// How often health paused to wait for the port.
+        pub pauses: RefCell<u32>,
     }
 
     impl Fake {
@@ -2084,7 +2110,14 @@ pub mod fake {
             self.files.borrow_mut().remove(path);
         }
         fn listening(&self, port: u16) -> bool {
+            if *self.listen_after.borrow() > 0 {
+                *self.listen_after.borrow_mut() -= 1;
+                return false;
+            }
             port == AGENT_PORT && self.active.borrow().contains("stonewave-sshd")
+        }
+        fn pause(&self, _ms: u64) {
+            *self.pauses.borrow_mut() += 1;
         }
         fn euid(&self) -> u32 {
             self.euid
@@ -2628,6 +2661,40 @@ mod tests {
             precheck(&checks(Level::Fail), Lang::En),
             Outcome::Attention(_)
         ));
+    }
+
+    #[test]
+    fn health_waits_for_a_restarted_sshd_to_listen() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        // the units are active, but the port opens only a few looks later
+        *fake.listen_after.borrow_mut() = 5;
+        *fake.pauses.borrow_mut() = 0;
+        let out = health(&fake, &checks(Level::Ok), Lang::En);
+        assert!(matches!(out, Outcome::Kept(_)), "{out:?}");
+        assert_eq!(
+            *fake.pauses.borrow(),
+            5,
+            "it waited, once per look that said no"
+        );
+    }
+
+    #[test]
+    fn health_gives_up_on_a_port_that_never_opens() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        *fake.listen_after.borrow_mut() = u32::MAX;
+        *fake.pauses.borrow_mut() = 0;
+        let out = health(&fake, &checks(Level::Ok), Lang::En);
+        let Outcome::Attention(why) = out else {
+            panic!("a port that never opens must be reported");
+        };
+        assert!(why.contains("nothing listens on 127.0.0.1:2222"), "{why}");
+        assert_eq!(
+            *fake.pauses.borrow(),
+            LISTEN_LOOKS - 1,
+            "the wait is bounded"
+        );
     }
 
     #[test]

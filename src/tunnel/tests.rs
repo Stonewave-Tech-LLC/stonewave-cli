@@ -142,7 +142,17 @@ impl Rig {
     }
 }
 
+/// Held while a test needs a port that is known to be dead, and briefly by every test that binds one.
+/// Without it, a parallel test could be handed the freed port by the OS, and the connect to the
+/// "dead" port would succeed (this is what made the test flaky on macOS).
+static PORT_LOCK: Mutex<()> = Mutex::new(());
+
+fn port_lock() -> std::sync::MutexGuard<'static, ()> {
+    PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn fake_sshd() -> (TcpListener, SocketAddr) {
+    let _guard = port_lock();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let a = l.local_addr().unwrap();
     (l, a)
@@ -202,12 +212,15 @@ fn a_frame_cannot_name_another_target_and_a_dead_agent_sshd_is_reported() {
     let (_conn, peer) = sshd.accept().unwrap();
     assert!(peer.ip().is_loopback());
     r.wait_for("opened", |f| f.iter().any(|x| x["t"] == "opened"));
+    // no other test may bind (and so be handed the freed port) until the refusal is seen
+    let dead_port = port_lock();
     drop(sshd);
     // now nothing listens there any more
     r.send(r#"{"t":"open","ch":2}"#);
     r.wait_for("open_failed", |f| {
         f.iter().any(|x| x["t"] == "open_failed" && x["ch"] == 2)
     });
+    drop(dead_port);
     r.send(r#"{"t":"bye","reason":"x"}"#);
     h.join().unwrap();
 }
@@ -534,7 +547,10 @@ fn the_real_curl_transport_signs_streams_and_posts() {
     )
     .unwrap();
     let server_ref = "11111111-1111-4111-8111-111111111111.22222222-2222-4222-8222-222222222222";
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = {
+        let _guard = port_lock();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
     let port = listener.local_addr().unwrap().port();
     let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let got_health = Arc::new(AtomicBool::new(false));

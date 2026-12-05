@@ -191,8 +191,6 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
     };
 
     // the sign-in screens speak German unless `--lang en` asks for English (the locale is not asked)
-    let german = lang.is_de();
-    crate::ui::set_german(german);
     let mut term = match term::Term::open(&term::Options {
         no_anim: args.no_anim,
         ..term::Options::default()
@@ -207,7 +205,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
         }
     };
     let result = {
-        let mut ui = ui::TermUi::new(&mut term);
+        let mut ui = ui::TermUi::new(&mut term, lang);
         match args.sub {
             cli::Sub::Connect => connect_flow::connect(
                 &ctx,
