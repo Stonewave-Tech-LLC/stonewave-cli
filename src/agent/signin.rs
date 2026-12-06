@@ -959,6 +959,12 @@ enum Cmd {
     Help,
 }
 
+/// Whether these words are a command line of `login`, `logout`, `whoami`, `company show` or `fleet` (the list of actions is tested against it).
+#[cfg(test)]
+pub(crate) fn accepts(raw: &[String]) -> bool {
+    parse(raw, Lang::En).is_ok()
+}
+
 fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args {
         cmd: Cmd::Help,
@@ -1039,9 +1045,15 @@ fn env_url(name: &str) -> Option<String> {
 }
 
 /// Whether a person is looking at the screen (a terminal for both ends): only then a command may ask for a sign-in.
+/// With `--no-input` nobody is ever asked, whatever the terminal is.
 fn person_present() -> bool {
     use crossterm::tty::IsTty;
-    std::io::stdin().is_tty() && std::io::stdout().is_tty()
+    !crate::no_input::on() && std::io::stdin().is_tty() && std::io::stdout().is_tty()
+}
+
+/// Whether `whoami`, `company show` and `fleet` may start a sign-in for this run: nobody asked for JSON, a person is there, and no `--no-input`.
+fn may_sign_in_inline(json: bool, person_present: bool, no_input: bool) -> bool {
+    !json && person_present && !no_input
 }
 
 pub fn main(raw: &[String], lang: Lang) -> ExitCode {
@@ -1133,7 +1145,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                 opts: &opts,
             };
             // a sign-in for this run only happens where there is no keychain, a person is there and nobody asked for JSON
-            let inline = !args.json && person_present();
+            let inline = may_sign_in_inline(args.json, person_present(), crate::no_input::on());
             let show = |out: Result<String, String>| match out {
                 Ok(t) => {
                     print!("{t}");
@@ -1231,6 +1243,20 @@ fn with_screen(lang: Lang, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>)
             eprintln!("stonewave: {}", super::key::scrub(&e.to_string()));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod inline_tests {
+    use super::may_sign_in_inline;
+
+    #[test]
+    fn no_input_never_starts_a_sign_in() {
+        assert!(may_sign_in_inline(false, true, false));
+        assert!(!may_sign_in_inline(false, true, true), "--no-input");
+        assert!(!may_sign_in_inline(true, true, false), "--json");
+        assert!(!may_sign_in_inline(false, false, false), "no person");
     }
 }
 

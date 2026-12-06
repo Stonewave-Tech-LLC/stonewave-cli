@@ -133,7 +133,8 @@ impl Caps {
         let keys = out_tty && !dumb && (in_tty || cfg!(unix));
         let input = if opts.autoplay {
             Input::Autoplay
-        } else if keys {
+        } else if keys && !crate::no_input::on() {
+            // `--no-input`: nobody is asked, whatever the terminal could do
             Input::Keyboard
         } else {
             Input::None

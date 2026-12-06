@@ -664,6 +664,7 @@ pub fn show(term: &mut Term, host: &Host, lang: Lang) -> Result<Outcome> {
 pub fn report_json(i: &Inputs) -> Value {
     let line = line_state(i);
     let mut v = json!({
+        "schema": crate::status::SCHEMA,
         "applicable": true,
         "os": "windows",
         "stonewave": crate::VERSION,
@@ -1191,6 +1192,7 @@ mod tests {
     #[test]
     fn the_json_has_the_fields_of_linux_and_says_what_a_pc_does_not_have() {
         let v = report_json(&online());
+        assert_eq!(v["schema"], "stonewave.status/1");
         assert_eq!(v["applicable"], true);
         assert_eq!(v["os"], "windows");
         assert_eq!(v["readable"], true);

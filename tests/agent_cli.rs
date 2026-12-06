@@ -118,6 +118,7 @@ fn status_json_with_nothing_connected_is_one_object_and_exit_0() {
     assert_eq!(t.lines().count(), 1, "{t}");
     assert!(!t.contains('\u{1b}'));
     let v: serde_json::Value = serde_json::from_str(t.trim()).unwrap();
+    assert_eq!(v["schema"], "stonewave.agent-status/1");
     assert_eq!(v["connected"], false);
     assert!(
         v["reason"]

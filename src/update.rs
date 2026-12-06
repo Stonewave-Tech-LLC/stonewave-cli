@@ -793,6 +793,12 @@ struct Opts {
     json: bool,
 }
 
+/// Whether these words are a command line of `stonewave update` (the list of actions is tested against the parsers).
+#[cfg(test)]
+pub(crate) fn accepts(raw: &[String]) -> bool {
+    parse_args(raw, Lang::En).is_ok()
+}
+
 fn parse_args(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
     let mut o = Opts {
         check: false,

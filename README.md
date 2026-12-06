@@ -79,7 +79,7 @@ After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of yo
 - **Hintergrundaufgabe** (the background task): running (the task is there and the daemon reported lately, or the processes recorded in the ledger are still the same processes: same id and start time), "da, läuft aber nicht" (there, not running; it starts when you sign in to Windows), or missing (`connect` makes it again). If Windows does not answer it says "unbekannt".
 - **Letzter Bericht** (the last report): how long ago, free disk, free memory, uptime, and every check of the report that is not ok (for example `Neustart: ein Neustart ist nötig, um Updates abzuschließen`). The sentences the daemon wrote in English are said in German here; one that is not known comes after "Meldung des Dienstes:".
 
-`stonewave status --json` on a Windows PC is one object with the fields of the Linux `status` where they mean the same (`stonewave`, `ts`, `readable`, `set_up`, `connected`, `access_revoked`, `server`, `line`, `daemon`, `health`), plus `"applicable": true`, `"os": "windows"` and `task` (`{"name": "Stonewave-PC", "state": "running|not_running|missing|unknown"}`). `daemon` is the task in the words of `systemctl is-active` (`active`, `inactive`, `missing`, `unknown`; `null` when the PC is not connected). A PC has no agent sshd and no admin devices, so `agent_ssh` and `trusted_devices` say `{"collected": false, "reason": ...}` instead of a state: never a made-up `active` or a count of zero. `health.metrics.load1` and `updates` are `null` (a PC has neither). No key, no token, no path of the profile; the same JSON in both languages. The exit code is 0 whenever a report could be made. `status` has no `schema` field yet, on any system.
+`stonewave status --json` on a Windows PC is one object with the fields of the Linux `status` where they mean the same (`stonewave`, `ts`, `readable`, `set_up`, `connected`, `access_revoked`, `server`, `line`, `daemon`, `health`), plus `"applicable": true`, `"os": "windows"` and `task` (`{"name": "Stonewave-PC", "state": "running|not_running|missing|unknown"}`). `daemon` is the task in the words of `systemctl is-active` (`active`, `inactive`, `missing`, `unknown`; `null` when the PC is not connected). A PC has no agent sshd and no admin devices, so `agent_ssh` and `trusted_devices` say `{"collected": false, "reason": ...}` instead of a state: never a made-up `active` or a count of zero. `health.metrics.load1` and `updates` are `null` (a PC has neither). No key, no token, no path of the profile; the same JSON in both languages. The exit code is 0 whenever a report could be made. The object has `"schema": "stonewave.status/1"` on every system.
 
 **The daemon on a Windows PC** (`stonewave daemon`, started by the task; PC mode) keeps one outbound line to Wave and does two things with it: it sends the health report once a minute, and it **refuses every `open`** with `open_failed` at once. Structurally: the PC settings have no address to connect to and room for 0 channels, so the daemon never connects locally, whatever Wave sends (on a PC another program may listen on a local port: WSL, Docker, a development server). There is no OpenSSH of ours, no agent user and no port opened on a PC. What the PC has instead of the Linux files, all in `%LOCALAPPDATA%\stonewave\`:
 
@@ -533,6 +533,13 @@ still has it. `stonewave daemon` keeps the line to Wave (see
 [docs/relay-protocol.md](docs/relay-protocol.md)) and `/var/lib/stonewave/health.json` fresh. Without a server key it only
 keeps the local health report.
 
+## For agents and scripts
+
+- `stonewave actions --json` lists everything this program does as one JSON object (`stonewave.actions/1`): the stable id, the area, the command to type, the schema of its `--json` output, where it runs, what it needs, and whether it is for people only. Each action says `available_here`, and why not when it is false. Without `--json` the same list is printed as text for this machine; `--area <area>` keeps one area.
+- `--no-input` (or `STONEWAVE_NO_INPUT=1`) means the program never asks and never opens the menu. Bare `stonewave` prints the plain start page. A command that would ask stops before it changes anything, with exit code 2 and one sentence that names the missing flag, mostly `--yes`.
+- The rules for every `--json` output (one line, a `schema` field, no secrets, an exit code that means something) are in [docs/json.md](docs/json.md).
+- **Human-only actions stay with people.** Signing in and out, connecting a machine or an agent, replacing an agent key, stopping or disconnecting agents and cutting a machine's agent access are marked `human_only: true`. A new action is for people only unless it is released on purpose. Today the list only says so; it does not yet refuse anything at run time.
+
 ## Demo screens
 
 ```bash
@@ -562,6 +569,7 @@ by `scripts/cast2gif.py` with Pillow.
 | Path | What |
 |---|---|
 | `src/main.rs` | arguments, commands |
+| `src/actions.rs`, `src/no_input.rs` | `stonewave actions`: every action as data (areas, labels, commands, schemas, platforms, the people-only list); `--no-input` |
 | `src/doctor.rs` | the read-only checks (account and relay reachable) |
 | `src/pc_doctor.rs` | the checks of `doctor` on a Windows PC (and the few Windows calls they stand on) |
 | `src/pc_service.rs`, `src/pc_health.rs` | the background part of a Windows PC: the scheduled task and its wrapper, the marker, the log; the health report of a PC |

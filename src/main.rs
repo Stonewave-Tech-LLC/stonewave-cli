@@ -1,5 +1,6 @@
 //! `stonewave`: the Stonewave CLI, early build. `stonewave --help` says which commands are real and which are demos; `README.md` has the details.
 
+mod actions;
 mod agent;
 mod agent_shell;
 mod b64;
@@ -12,6 +13,7 @@ mod health;
 mod health_checks;
 mod lang;
 mod logs;
+mod no_input;
 mod pc_audit;
 mod pc_doctor;
 mod pc_health;
@@ -132,6 +134,7 @@ Befehle:
   whoami         Wer du bist und in welcher Firma (--json: stonewave.whoami/1); `stonewave login --help` hat die Einzelheiten
   company show   Name, Mitglieder, Module und Einheiten deiner Firma (--json: stonewave.company/1)
   fleet          Deine Agenten (Art, wie es ihnen geht, woran sie arbeiten) und die offenen Freigaben, nur lesen (--json: stonewave.fleet/1)
+  actions        Alles, was dieses Programm kann, als eine Liste (--json: stonewave.actions/1, für Agenten und Skripte; --area <Bereich>)
 
 Optionen:
   --lang <de|en> Die Sprache aller Texte für Menschen (Standard: de); vor oder nach dem Befehl. JSON ändert sich nicht.
@@ -153,6 +156,7 @@ Optionen:
   --os <Name>    Demo: das angezeigte Betriebssystem
   --user <Name>  Demo: der angezeigte Benutzer
   --plain        Die Startseite als Text (mit `agents`: die Agentenliste), nichts wird gefragt (für Skripte und Agenten)
+  --no-input     Nie fragen und nie das Menü öffnen (auch STONEWAVE_NO_INPUT=1). Was fragen würde, endet mit Exit-Code 2 und nennt die fehlende Angabe, meist --yes
   -h, --help     Diese Hilfe
   -V, --version  Version
 
@@ -194,6 +198,7 @@ Commands:
   whoami         Who you are and which company (--json: stonewave.whoami/1); `stonewave login --help` has the details
   company show   Name, members, modules and units of your company (--json: stonewave.company/1)
   fleet          Your agents (kind, how they are, what they work on) and the open approvals, read only (--json: stonewave.fleet/1)
+  actions        Everything this program does, as one list (--json: stonewave.actions/1, for agents and scripts; --area <area>)
 
 Options:
   --lang <de|en> The language of all text for people (default: de); before or after the command. JSON does not change.
@@ -215,6 +220,7 @@ Options:
   --os <name>    Demo: OS to show
   --user <name>  Demo: user to show
   --plain        The start page as text (with `agents`: the agents list), nothing is asked (for scripts and agents)
+  --no-input     Never ask and never open the menu (also STONEWAVE_NO_INPUT=1). What would ask ends with exit code 2 and names what is missing, mostly --yes
   -h, --help     This help
   -V, --version  Version
 
@@ -526,7 +532,6 @@ fn server_gate_in(
 ) -> Option<u8> {
     let schema = match args.command {
         Command::Doctor if args.health => Some(health_checks::SCHEMA),
-        // `doctor` and `status` have no schema name yet
         // plain `doctor` (and `server check`, which is the same command) has its own checks on a Windows PC
         Command::Doctor if platform::has_pc_doctor(os) => return None,
         // `connect` (also `--sign-in-only`) enrols a Windows PC (`flow.rs`, PC mode); on a Mac it is still for a Linux server only.
@@ -541,9 +546,9 @@ fn server_gate_in(
         Command::Revoke if platform::has_pc_revoke(os) && args.device.is_none() => return None,
         // `server updates` asks Windows about a restart there (`pc_updates.rs`)
         Command::ServerUpdates if platform::has_pc_updates(os) => return None,
-        Command::Doctor
-        | Command::Status
-        | Command::Setup
+        Command::Doctor => Some(doctor::SCHEMA),
+        Command::Status => Some(status::SCHEMA),
+        Command::Setup
         | Command::Revoke
         | Command::Connect
         | Command::Daemon
@@ -556,6 +561,21 @@ fn server_gate_in(
         return None;
     }
     platform::gate(os, args.json, schema, lang, out)
+}
+
+/// With `--no-input`: `connect` (which registers this machine), `setup` and `revoke` ask before they change anything unless `--yes` is given.
+/// A dry run, `--sign-in-only` and the demos change nothing and ask nothing. `None` lets the command go on.
+fn no_input_guard(args: &Args, lang: Lang) -> Option<ExitCode> {
+    if !no_input::on() || args.yes || args.demo || args.dry_run {
+        return None;
+    }
+    let name = match args.command {
+        Command::Connect if !args.sign_in_only => "connect",
+        Command::Setup => "setup",
+        Command::Revoke => "revoke",
+        _ => return None,
+    };
+    Some(no_input::refuse(lang, args.json, name, "--yes"))
 }
 
 /// The platform check of `server logs`, which asks after its own checks of the command line: a Windows PC reads its own files
@@ -679,6 +699,11 @@ fn main() -> ExitCode {
         }
     };
     let lang = asked.unwrap_or_default();
+    // `--no-input` is global too (and so is STONEWAVE_NO_INPUT=1): nothing below asks a question or opens the menu
+    let (raw, no_input_flag) = no_input::take(raw);
+    no_input::set(
+        no_input_flag || no_input::env_asks(std::env::var(no_input::ENV).ok().as_deref()),
+    );
     // `stonewave agent ...` has its own words and options
     let raw = match expand_server(raw, lang) {
         Ok(r) => r,
@@ -687,6 +712,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // `stonewave actions`: the list of everything this program does, for agents and scripts
+    if raw.first().map(String::as_str) == Some("actions") {
+        return actions::main(&raw[1..], lang);
+    }
     if raw.first().map(String::as_str) == Some("agent") {
         return agent::main(&raw[1..], lang);
     }
@@ -705,15 +734,15 @@ fn main() -> ExitCode {
     if let Some(req) = menu_request(&raw) {
         use crossterm::tty::IsTty;
         let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
-        // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu)
-        if req.plain {
+        // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu). `--no-input` means the same
+        if req.plain || no_input::on() {
             return if req.agents {
                 agent::menu::main(false, lang)
             } else {
                 agent::menu::start_main(lang)
             };
         }
-        if on_terminal {
+        if on_terminal && !no_input::on() {
             // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
             if asked == Some(Lang::En) {
                 eprintln!(
@@ -744,6 +773,10 @@ fn main() -> ExitCode {
     if let Some(code) = server_gate(&args, lang) {
         return code;
     }
+    // `--no-input`: what would ask before it changes this machine needs `--yes`, said before anything happens
+    if let Some(code) = no_input_guard(&args, lang) {
+        return code;
+    }
     match args.command {
         Command::Help => {
             let (status, help) = help_text(lang);
@@ -754,6 +787,14 @@ fn main() -> ExitCode {
             println!("{status}");
             println!();
             print!("{help}");
+            println!();
+            println!(
+                "{}",
+                lang.pick(
+                    "Alles, was dieses Programm kann, als Liste (für Agenten und Skripte): `stonewave actions` oder `stonewave actions --json`.",
+                    "Everything this program does, as one list (for agents and scripts): `stonewave actions` or `stonewave actions --json`."
+                )
+            );
             return ExitCode::SUCCESS;
         }
         Command::Version => {

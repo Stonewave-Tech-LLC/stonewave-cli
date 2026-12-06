@@ -822,6 +822,7 @@ fn status_json_has_a_stable_shape_and_no_secrets() {
     );
     assert_eq!(text.lines().count(), 1);
     let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["schema"], "stonewave.agent-status/1");
     for k in [
         "stonewave",
         "connected",
