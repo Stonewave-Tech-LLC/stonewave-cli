@@ -14,7 +14,7 @@
 //! ## Who may do what: the human-only list
 //!
 //! A new action is for people only unless it is released on purpose. [`AGENT_FREE`] is the list of releases; everything else is `human_only: true`
-//! and must say why in [`HUMAN_ONLY`], by one of the groups of [`HUMAN_ONLY_GROUPS`] (the things a person decides, never an agent) or as not
+//! and must say why in [`HUMAN_ONLY`], by one of the groups of [`HUMAN_ONLY_GROUPS`] (approvals, kill switch, sign-in, team and billing, data-protection requests, own profile: what a person decides, never an agent) or as not
 //! released yet. A test fails when an action is in neither list, in both, or has a `human_only` that disagrees with them.
 
 use std::process::ExitCode;
@@ -180,7 +180,7 @@ pub struct Action {
     pub needs: Needs,
     /// For people only. True unless the id is in [`AGENT_FREE`]; see the module comment.
     pub human_only: bool,
-    /// Asks for confirmation before it acts.
+    /// A confirmation comes before it acts. Where the command itself does not ask (`logout`, `update`), the menu asks; the command line does not.
     pub risky: bool,
     pub state: State,
 }
@@ -623,8 +623,13 @@ pub static ACTIONS: &[Action] = &[
     ),
 ];
 
-/// The actions that are released for agents, on purpose. Everything not in this list is for people only. These only read what is on this
-/// computer or the program's own facts, and show no secret.
+/// Commands that are not in the table on purpose: `banner` plays a demo, `daemon` is the service part of a connected machine and `agent-shell`
+/// is the forced command of the agent's ssh; none is something a user does. (`connect --demo` and `status --demo` are demos of listed commands.)
+#[cfg(test)]
+const NOT_ACTIONS: &[&str] = &["banner", "daemon", "agent-shell"];
+
+/// The actions that are released for agents, on purpose. Everything not in this list is for people only. These only read: this computer's
+/// own state, or (`update --check`) the public release list, which is the one that contacts a server. None changes anything or shows a secret.
 // Read by the tests that check the rule; nothing at run time looks at it until the part that refuses exists.
 #[cfg_attr(not(test), allow(dead_code))]
 pub const AGENT_FREE: &[&str] = &[
@@ -641,7 +646,7 @@ pub const AGENT_FREE: &[&str] = &[
     "agents.station_status",
 ];
 
-/// The things a person decides and an agent never does (D-285, point 3). The CLI maps its actions onto these; most groups have no CLI action
+/// The things a person decides and an agent never does (actions only a person may take). The CLI maps its actions onto these; most groups have no CLI action
 /// today, and the list is here so that a new one is put into the right group instead of being released by accident.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HumanGroup {
@@ -666,7 +671,7 @@ pub struct GroupInfo {
     pub en: &'static str,
 }
 
-/// The six groups of D-285 point 3, in its order.
+/// The six groups of things only a person does.
 pub const HUMAN_ONLY_GROUPS: &[GroupInfo] = &[
     GroupInfo {
         group: HumanGroup::Decisions,
@@ -709,7 +714,7 @@ pub const HUMAN_ONLY_GROUPS: &[GroupInfo] = &[
 /// Why a human-only action is for people only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
-    /// It falls into one of the groups of D-285 point 3.
+    /// It falls into one of the groups of things only a person does.
     Group(HumanGroup),
     /// It is not on that list but is not released either: nobody has decided that an agent may do it. It stays for people until someone does.
     NotReleased,
@@ -759,7 +764,7 @@ pub const HUMAN_ONLY: &[(&str, Reason)] = &[
     ("agents.station_run", Group(G::Mandates)),
     ("agents.station_pause", Group(G::Mandates)),
     ("agents.station_resume", Group(G::Mandates)),
-    // Replacing the program itself is not on D-285's list, and nobody has decided an agent may do it.
+    // Replacing the program itself is not one of those groups, and nobody has decided an agent may do it.
     ("this_computer.update_install", NotReleased),
     // Announced areas: nothing exists to release.
     ("wave.quick", NotReleased),
@@ -866,7 +871,7 @@ pub fn to_text(os: &Os, lang: Lang, area: Option<Area>) -> String {
                 }
             }
             if a.risky {
-                notes.push(lang.pick("fragt nach", "asks first"));
+                notes.push(lang.pick("Menü fragt nach", "menu asks first"));
             }
             let note = if notes.is_empty() {
                 String::new()
@@ -1289,6 +1294,46 @@ mod tests {
         assert!(gate_allows(&Os::Windows, &["server", "logs", "--json"]));
         assert!(gate_allows(&Os::Mac, &["update", "--check", "--json"]));
         assert!(crate::platform::has_pc_doctor(&Os::Windows));
+    }
+
+    /// The other way round: every command the help names is in the table or on the list of what is left out on purpose.
+    #[test]
+    fn every_command_of_the_help_is_a_listed_action_or_left_out_on_purpose() {
+        let help = crate::HELP_EN;
+        let block = help
+            .split(
+                "Commands:
+",
+            )
+            .nth(1)
+            .and_then(|t| {
+                t.split(
+                    "
+Options:",
+                )
+                .next()
+            })
+            .expect("a commands block");
+        let mut seen = 0;
+        for line in block.lines() {
+            let Some(rest) = line.strip_prefix("  ") else {
+                continue;
+            };
+            let word = rest.split_whitespace().next().unwrap_or("");
+            if word.is_empty()
+                || rest.starts_with(' ')
+                || !word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            {
+                continue;
+            }
+            seen += 1;
+            let listed = ACTIONS.iter().any(|a| a.argv.first() == Some(&word));
+            assert!(
+                listed || NOT_ACTIONS.contains(&word),
+                "`stonewave {word}` is in the help but neither in the table nor in NOT_ACTIONS"
+            );
+        }
+        assert!(seen >= 15, "the help block was read ({seen} commands)");
     }
 
     // ---------------------------------------------------------------- the commands are real

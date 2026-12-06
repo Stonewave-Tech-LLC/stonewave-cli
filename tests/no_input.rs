@@ -121,3 +121,19 @@ fn the_flag_does_not_change_commands_that_never_ask() {
     assert_eq!(plain.status.code(), flagged.status.code());
     assert_eq!(plain.stdout, flagged.stdout);
 }
+
+/// Without a stored sign-in `whoami`, `company show` and `fleet` end with exit 1 and one sentence, and never start a sign-in. (There is no
+/// terminal in a test, so the decision itself is a unit test in `src/agent/signin.rs`; this checks the command line is accepted and ends.)
+#[test]
+fn reads_that_need_a_sign_in_end_with_one_sentence_and_no_prompt() {
+    for args in [
+        &["whoami", "--no-input"][..],
+        &["company", "show", "--no-input"],
+        &["fleet", "--no-input"],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stderr(&o));
+        assert_eq!(stderr(&o).lines().count(), 1, "{}", stderr(&o));
+        assert!(o.stdout.is_empty());
+    }
+}
