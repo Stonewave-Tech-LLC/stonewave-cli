@@ -84,11 +84,17 @@ impl Drop for Home {
     }
 }
 
+/// Whether `curl` is there. Where the `CI` variable is set, a missing `curl` fails the test instead of skipping it, so CI never skips silently.
 fn have_curl() -> bool {
-    Command::new("curl")
+    let ok = Command::new("curl")
         .arg("--version")
         .output()
-        .is_ok_and(|o| o.status.success())
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        ok || std::env::var_os("CI").is_none(),
+        "curl is missing, and with CI set these tests must run"
+    );
+    ok
 }
 
 fn stdout(o: &Output) -> String {
@@ -376,21 +382,26 @@ fn action_words(a: &Value) -> Vec<String> {
     words(&cmd)
 }
 
-fn help_texts() -> String {
-    let mut all = String::new();
-    for argv in [
-        &["--help"][..],
-        &["whoami", "--help"],
-        &["agent", "--help"],
-        &["agent", "station", "--help"],
-        &["update", "--help"],
-        &["server", "logs", "--help"],
-    ] {
-        let o = common::stonewave().args(argv).output().unwrap();
-        all.push_str(&stdout(&o));
-        all.push_str(&String::from_utf8_lossy(&o.stderr));
-    }
-    all
+/// The flags every command takes, in the words of the main help (`--help` lists them once, for all commands).
+const GLOBAL_FLAGS: &[&str] = &[
+    "--no-input",
+    "--lang",
+    "--plain",
+    "--agent",
+    "--key-env",
+    "--wave",
+    "--json",
+    "--help",
+];
+
+/// The help of one command: `stonewave <words> --help`. A flag that only another command has is not found here.
+fn help_of(words: &[String]) -> String {
+    let o = common::stonewave()
+        .args(words)
+        .arg("--help")
+        .output()
+        .unwrap();
+    format!("{}{}", stdout(&o), String::from_utf8_lossy(&o.stderr))
 }
 
 fn source_text(dir: &Path, out: &mut String) {
@@ -462,7 +473,6 @@ fn every_runnable_command_names_a_real_command_and_real_flags() {
                 .map(|w| w.iter().map(|s| s.to_string()).collect()),
         )
         .collect();
-    let help = help_texts();
     let cmds = commands();
     assert!(
         cmds.len() >= 8,
@@ -479,12 +489,18 @@ fn every_runnable_command_names_a_real_command_and_real_flags() {
             c.line,
             c.tokens.join(" ")
         );
-        for t in c.tokens.iter().filter(|t| t.starts_with("--")) {
+        let help = help_of(&w);
+        for t in c
+            .tokens
+            .iter()
+            .filter(|t| t.starts_with("--") && t.len() > 2)
+        {
             assert!(
-                help.contains(t.as_str()),
-                "{}:{}: the flag {t} is in no help text",
+                GLOBAL_FLAGS.contains(&t.as_str()) || help.contains(t.as_str()),
+                "{}:{}: the flag {t} is neither global nor in the help of `stonewave {}`",
                 c.file,
-                c.line
+                c.line,
+                w.join(" ")
             );
         }
     }

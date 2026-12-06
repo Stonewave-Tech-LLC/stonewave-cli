@@ -6,8 +6,11 @@ agents. Every command, flag, schema and example in it is checked against the rea
 
 ## Two ways to use the CLI
 
-**(a) On a person's machine, with the person's sign-in.** A person ran `stonewave login`. You run the read commands with `--json`. You see what
-the person sees. Anything that changes something, or that asks the person to confirm, waits for the person: you do not run it, you tell them.
+**(a) On a person's machine, without a key of your own.** You use only the local, read-only commands: `actions`, `status`, `doctor`,
+`server updates`, `server logs` and `update --check`, all with `--json` and `--no-input` (the table says which run on this system). They read this
+computer or the public release list. They never use a person's sign-in to read Wave data for you: `whoami`, `company show` and `fleet` are not
+for an agent on a person's sign-in. For anything in Wave, use your own key (way b) or ask the person. Anything that changes something, or that
+asks the person to confirm, waits for the person: you do not run it, you tell them.
 
 **(b) With your own agent key.** You are an agent connected to Wave. You have a key (`wak_...`). The CLI is in agent mode when:
 
@@ -77,14 +80,18 @@ This prints one object, `stonewave.actions/1`. It lists every action, including 
 }
 ```
 
-`stonewave.error/1` always has `schema`, `error`, `reason` and `message` (English in both languages). The reasons you can meet:
+A `stonewave.error/1` object has `schema`, `error`, `reason` and `message` (English in both languages), and `applicable: false` when exit 4 says
+"not for you". The reasons you can meet in it:
 
 | `reason` | meaning |
 |---|---|
 | `human_only` | the action is for people only. `action` is its id (`null` when the command is not in the table at all), `group` says why |
 | `personal_agent`, `owner_unknown` | you are a personal agent, see below |
 | `refused_by_wave` | Wave refused the read for your key (`company show`) |
-| `not_linux` | the command is for a Linux server; this machine is not one |
+
+Exit 4 on a system a command is not for is a different thing. It is not a `stonewave.error/1`. With `--json` the command prints its own usual
+object (its own `schema`) with `"applicable": false`, `"reason": "not_linux"`, `"os"` and `"message"`; without `--json` it prints one sentence.
+Check `applicable` before you read the other fields.
 
 A `stonewave.error/1` object with `"error": "needs_flag"` and exit 2 is the JSON form of "this command would ask a question". Add the flag it names in `missing`
 only when a person told you to.
@@ -124,7 +131,7 @@ and `agent station run|pause|resume`. Everything else the table lists reads only
 A **company agent** belongs to a company's team. It may use the CLI in agent mode.
 
 A **personal agent** has an owner (a person). **Personal agents are refused for now**: the CLI cannot yet limit them to their owner's rights.
-`whoami` and `fleet` answer exit 4, one sentence, and nothing else is asked of Wave. If Wave does not say whether you have an owner, you are refused
+`whoami`, `fleet` and `company show` answer exit 4, one sentence, and nothing else is asked of Wave. If Wave does not say whether you have an owner, you are refused
 too (`owner_unknown`).
 
 <!-- example: personal-agent -->
@@ -390,9 +397,11 @@ stonewave server updates --json --no-input
 stonewave server logs --json --no-input
 stonewave update --check --json --no-input
 stonewave agent status --json --no-input
-stonewave agent station status
-stonewave agents --plain
 ```
 
-Each prints the schema named in `actions --json`. On a system they are not for, they exit `4` with `"applicable": false`. See [json.md](json.md) for
-their fields and for the exit codes of each.
+Each prints the schema named in `actions --json`. Where they run is in `platforms` of the table. `actions`, `update --check` and `agent status` run
+everywhere. `status`, `doctor`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
+`doctor --health` is Linux only: it exits `4` on Windows and on a Mac. On Windows the other commands run with their own checks and exit `0` or `1`.
+See [json.md](json.md) for their fields and for the exit codes of each.
+
+`stonewave agent station status` and `stonewave agents --plain` have no JSON and print German text. They are for people. Do not use them.

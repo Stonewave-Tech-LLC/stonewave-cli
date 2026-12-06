@@ -17,7 +17,7 @@ Do not use it to change anything. It will not let you.
 
 ## The commands
 
-Always put `--json` and `--no-input` on. The agent key comes from `WAVE_AGENT_KEY` (set by `stonewave agent run`), from `--key-env NAME`, or from `--agent NAME`.
+Always put `--json` and `--no-input` on. `whoami`, `fleet` and `company show` need your own agent key: from `WAVE_AGENT_KEY` (set by `stonewave agent run`), from `--key-env NAME`, or from `--agent NAME`. Without a key, use only the local commands (`actions`, `status`, `doctor`, `server logs`, `update --check`, `agent status`) and ask the person for anything in Wave.
 
 ```sh
 stonewave actions --json --no-input
@@ -33,7 +33,7 @@ stonewave agent status --json --no-input
 
 - `actions` lists everything the CLI does and who may do it. Start here when unsure.
 - `whoami`, `fleet`, `company show` use your own key. In agent mode they answer with `/2` schemas.
-- `status`, `doctor`, `server logs` and `update --check` read this computer. They may answer exit 4 on a system they are not for.
+- `status`, `doctor`, `server logs` and `update --check` read this computer. `status`, `doctor` and `server logs` exit 4 on a Mac (their own object with `"applicable": false`).
 
 If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They fail when the key is missing. An empty `WAVE_AGENT_KEY` is not agent mode.
 
@@ -46,7 +46,8 @@ If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They
   - `1`: a finding or a failure. Often nothing on stdout and one sentence on stderr (no key, key refused).
   - `2`: wrong command line, or the command would have asked a question (add the flag it names).
   - `3`: `update` could not check, or refused.
-  - `4`: not for you. Read `reason` in the `stonewave.error/1` object: `human_only`, `personal_agent`, `owner_unknown`, `refused_by_wave`, `not_linux`.
+  - `4`: not for you. In a `stonewave.error/1` object read `reason`: `human_only`, `personal_agent`, `owner_unknown`, `refused_by_wave`. A command on a system it is not for prints its own object with `"applicable": false` and `"reason": "not_linux"`.
+  - On exit 4: stop, tell the person, do not retry.
   - `78`: only the background daemon (Wave cut this computer off). Not for you.
 - A field that is `null` and named in `missing`, or `"available": false`, means Wave does not tell agents that yet. Do not guess it.
 
@@ -56,6 +57,6 @@ If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They
 2. Never decide an approval. `fleet` lists open approvals and may give a `url`. Show it to the person.
 3. Never use the agent key for anything but this CLI. Never print it. Never call Wave's REST routes with it.
 4. Always `--no-input`. Never answer a prompt for a person.
-5. Personal agents (an agent that has an owner) are refused for now (exit 4).
+5. Personal agents (an agent that has an owner) are refused for now: `whoami`, `fleet` and `company show` exit 4.
 
 More: `docs/agents.md`. The rules of every `--json` output: `docs/json.md`.
