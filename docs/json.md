@@ -110,6 +110,8 @@ works on this machine (German, English with `--lang en`).
 
 ## Agent mode: the same commands with an agent's own key
 
+The guide written for agents, with the commands, exit codes and examples in one place, is [agents.md](agents.md).
+
 An agent uses this program with **its own agent key** (`wak_...`), never with a person's sign-in. The program is in agent mode when
 
 - `--agent <name>` is given (the key from the private key file `agent connect` wrote), or
