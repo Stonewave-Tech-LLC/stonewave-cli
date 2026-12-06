@@ -24,8 +24,6 @@ pub const ROOT_SERVER: &str =
 
 // ------------------------------------------------------------------ the start page and its areas
 
-pub const TAGLINE: &str = "Dein Stonewave-Werkzeug";
-
 // The key hints at the bottom of the menu. Only keys that work on that page are named: on the start page q (and Esc) leaves the menu,
 // on every page below it Esc, q and the left arrow go back one page.
 pub const HINT_START: &str = "↑↓ wählen · Enter öffnen · q beenden";

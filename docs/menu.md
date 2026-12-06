@@ -1,30 +1,91 @@
 # The menu
 
-`stonewave` on a terminal opens a full-screen menu: one start page with six areas. It is the one tool for all of Stonewave (Wave, Elara, Time and your
-servers): the place to connect a coding agent and set up its station, to check and set up a server, and to see the company and its fleet.
-The tagline under the banner says so: "Dein Stonewave-Werkzeug".
-
-Every page ends with one quiet line that names the keys that work there. On the start page **q** (or Esc) leaves the menu; on every page below
-it **Esc, q or the left arrow** goes back one page. The selected row is bold in the accent colour. The big banner is only on the start page;
-every other page has one line on top ("stonewave · Agenten"). On the start page the Server row says what this computer is
-("dieser Rechner · Windows-PC · online" on a Windows PC, which says whether it is online in Wave; "dieser Rechner · Mac" on a Mac); on Linux it says whether the server is set up. The Agenten page, while nothing is connected, lists
-the coding agents found on this computer (the same detection as `stonewave agents --plain`, read once when the menu starts; the page lists the three agents it can connect, so Gemini CLI, which `--plain` also names, is not on it). The text on the screens is German; this page and the code are English.
+`stonewave` on a terminal opens a full-screen menu: one home page that says how things stand and what can be done. It is the one tool for all of
+Stonewave (Wave, Elara, Time and your servers): the place to see the account and this computer, to connect a coding agent and set up its station, to
+check and set up a server, and to see the company and its fleet.
 
 ```
-stonewave                       # the full-screen menu on the start page (a terminal is needed)
-stonewave agents                # the same menu, opened on the page of the coding agents (Esc leads to the start page)
+stonewave                       # the full-screen menu on the home page (a terminal is needed)
+stonewave agents                # the same menu, opened on the page of the coding agents (Esc leads to the home page)
+stonewave --lang en             # the home page, the search and the help in English
 stonewave --plain               # the start page as plain text: the same areas and summaries, nothing is asked (German, like the menu)
 stonewave --plain --lang en     # the same page in English
 stonewave agents --plain        # the coding agents as plain text
+stonewave actions               # every action the menu offers, as a list (also `--json`, for scripts and agents)
 ```
 
-Keys: arrow keys (or `j`/`k`) move, Enter chooses, Esc goes back one step, `q` quits on the start page, Ctrl-C quits anywhere. In a text field the
-keys type, Ctrl-U clears the field. Any key ends the banner's wave early.
+## The home page
 
-The full screen is not used (the plain menu is shown instead, with a line saying why) when `TERM=dumb`, when the terminal is smaller than 50x16, or
-when the terminal cannot be taken over. Without a terminal on stdin and stdout, `stonewave` keeps its old behaviour.
+```
+ ≈ stonewave  v0.7.0                                      ● angemeldet · Example Co
+┌ Bereiche ────────────────────────────┬ Dieser Computer ──────────────────────────┐
+│   Übersicht                          │ Windows-PC · desktop-1                    │
+│   Konto                   ● angemeldet│                                           │
+│ › Dieser Computer             ● online│ Wave           ● online                   │
+│   Agenten                 2 verbunden │ Programm       Version 0.7.0              │
+│   Wave                          kommt │                                           │
+│   Apps                          kommt │ Das kannst du tun                         │
+│   Elara                         kommt │   Zustand dieses Computers zeigen         │
+│   Time                          kommt │   Diesen Computer prüfen                  │
+│   Verbindungen                  kommt │   …                                       │
+│                                      │                                           │
+│                                      │ Als Befehl: stonewave status --json       │
+└──────────────────────────────────────┴───────────────────────────────────────────┘
+ ↑↓ wählen   Enter öffnen   / suchen   ? Hilfe   q beenden
+```
 
-The terminal is always given back: on `q` and Ctrl-C, on SIGTERM and SIGHUP (a closed ssh session), and on a panic (before its message is printed).
+Left, the areas of this computer, each with a state as a symbol **and** a word (`● angemeldet`, `○ nicht angemeldet`, `! abgelaufen`; never colour alone).
+Right, what the selected area says (its state, read from the same files and facts the menu always read: the sign-in in the keychain, this computer,
+the agents on it, the last read of the fleet, the version of the program; nothing is made up), **Das kannst du tun** (the actions of that area from
+`stonewave actions` that exist on this computer), **Als Befehl** (the typed command of the selected action) and, when one is clear, a **Nächster
+Schritt** (for example "Anmelden" before anybody is signed in; when there is none, nothing is said).
+
+| Area | What it is | Enter opens |
+|---|---|---|
+| **Übersicht** | how things stand: account, this computer, agents, fleet, the program | a page that lists the company, the fleet and the program's update |
+| **Konto** | signed in or not, who, which company | the sign-in page below (signed out: Enter signs in at once) |
+| **Dieser Computer** | what this computer is (Linux server, Windows PC, Mac) and its state | the server area below (a Mac: one calm sentence) |
+| **Agenten** | the coding agents connected here | the agents page below |
+| **Wave**, **Apps**, **Elara**, **Time**, **Verbindungen** | announced, not built yet: dim, with `kommt` | one honest sentence and Esc; **Wave** also has "In Wave öffnen" (the address of the sign-in, else `STONEWAVE_WAVE_URL`, else the address the wizard proposes) |
+
+What this computer has decides what is shown: a **Linux server** shows no Apps, Elara or Time (they have nothing for a server); **as root** only
+*Dieser Computer* is shown (the agent commands refuse root anyway).
+
+## Keys
+
+| Key | Does |
+|---|---|
+| ↑ ↓ (or `j` `k`) | choose |
+| Enter or → | open the area, or run the picked action |
+| Tab / Shift-Tab | pick an action on the right (↑ ↓ then choose among them, Enter runs it, Esc or ← goes back to the list) |
+| Esc, ← or `q` | **one level back**, always; on the home page Esc and `q` leave the menu |
+| `/` | the search, from every page (not in a text field, where it is a letter) |
+| `?` or F1 | the help of the page (F1 works in a text field too; the question mark needs Shift on a German keyboard) |
+| `c` | shows the typed command of the picked action; this program has no way to the clipboard, so it says so and does not copy |
+| Ctrl-C | quits, anywhere |
+
+Every page ends with one quiet line of at most five keys that work there. The search and the help lie over the page, which is **dimmed** behind them.
+
+## The search
+
+`/` opens it over any page. It lists every action of this computer (the list of `stonewave actions`) and filters as you type: a plain,
+case-insensitive substring of the German label, the English label or the command, and umlauts match with and without their spelled-out form
+(`prüfen`, `pruefen`, `prufen`). Each result shows the typed command on the right, with the match marked. Enter runs the action the way its menu
+entry does, or opens its page (what it opens lies on top of the page you came from, so Esc is one step back); Esc closes the search. Actions that are
+announced but not built yet are found too and open their "kommt" page.
+
+## Narrow windows
+
+Under **70 columns** the home page is one list with the state on every row, and Enter opens the detail of the area as a page of its own (then Enter
+opens the area, ↑ ↓ pick an action). The menu still needs 50×16; below that the plain menu is shown with a line saying why.
+
+## Language and colour
+
+The home page, the search, the help and the footers speak the language of `--lang` (German by default, English with `--lang en`). The pages below the
+home page (the agents wizard, the server area, the fleet, ...) are German for now. Colour is the menu's own palette: one cyan accent, green, amber,
+grey. With `NO_COLOR` there is no colour at all: the states keep their symbol and word, the selected row is reverse video and the dimmed page is the
+"faint" attribute. 256-colour terminals get indexed colours; true colour is used only where the terminal says so (`COLORTERM`, Windows Terminal).
+The menu never rings the bell.
 
 ## What it never does
 
@@ -41,14 +102,14 @@ the restrictions of the wake command are all in `station run`, and the preview i
 - The only files the menu writes by itself are `<agent>.profile.json` (what the wizard decided: rooms, folder, where the key comes from) and, when you
   say yes, the user service file.
 
-## The start page
+## The pages below the home page
 
-The banner, one line for the sign-in (`angemeldet · <Firma>`, or `nicht angemeldet`, with `· kein Schlüsselbund` where this computer has none and `· Anmeldung abgelaufen`
-when it ran out), and six areas, each with a short summary on the right that the menu reads again every few seconds. The summaries are cheap: files of
-this user and the plain facts of the sign-in in the keychain (never the token itself), no network, no root. Where a summary would need a sign-in it
-says "nicht angemeldet".
+These are the pages the home page opens (and the search, and the overview page): the agents page (area *Agenten*), the server area (*Dieser Computer*),
+the sign-in page (*Konto*), and, from the overview page or the search, the company, the fleet and the tool page (version, help, "Nach Updates suchen").
+The summaries they show are cheap: files of this user and the plain facts of the sign-in in the keychain (never the token itself), no network, no
+root. Where a page would need a sign-in it says "nicht angemeldet". The home page reads them again every few seconds.
 
-| Area | Summary (example) | What the page does |
+| Page | Summary (example) | What the page does |
 |---|---|---|
 | **Agenten** | `2 verbunden · Station läuft` | the agents page below |
 | **Server** | on a Windows PC `dieser Rechner · Windows-PC · online` (or `· nicht verbunden`, `· verbindet`, `· angehalten`, `· von Wave getrennt`, `· von dir getrennt`, `· offline`, `· noch keine Meldung`; read from the PC's own files, no program is started), on a Mac `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
@@ -57,13 +118,13 @@ says "nicht angemeldet".
 | **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |
 | **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and **Nach Updates suchen**: it runs `stonewave update --check` and shows the answer; when there is a newer release it asks *Jetzt aktualisieren?* (*Nein* is the default) and only then starts `stonewave update` with the terminal handed over, so its checks and refusals are seen as they are |
 
-When nobody is signed in (and this computer has a keychain, and the menu does not run as root) the cursor of the start page already waits on **Anmelden**: signing in is
+When nobody is signed in (and this computer has a keychain, and the menu does not run as root) the cursor of the home page already waits on **Konto**: signing in is
 one key, Enter. The menu steps aside while `stonewave login` has the terminal (the browser opens, the code and the four words stay on the screen) and comes
 straight back when it worked. On a computer without a keychain the Anmelden, Firma and Flotte pages say so in one sentence and offer nothing; `stonewave whoami`,
 `stonewave company show` and `stonewave fleet` then sign in for that one call.
 
-Esc on any of these pages is one step back to the start page; `q` on the start page (or "Beenden") ends the menu. **As root** the start page shows only
-the server area (the agent commands refuse root anyway).
+Esc on any of these pages is one step back; the home page is left with `q` or Esc. **As root** the home page shows only
+*Dieser Computer* (the agent commands refuse root anyway).
 
 ## The server area
 
@@ -204,7 +265,13 @@ test with a stand-in for Claude Code, no key written anywhere).
 calls and the files are checked with a recording stand-in), a real Mac, the panic hook (a panic is not provoked), and Windows beyond the unit tests (the terminal code compiles and its screens are tested; no real Windows
 console session was driven).
 
-The start page and the server area are tested by keys against a scripted machine (`src/agent/tui/tests.rs`, `src/agent/tui/report.rs`) and by the
-real binary on a pseudo-terminal opening every area and coming back with Esc (`tests/menu_pty.rs`). **Not tested:** the server area of a Windows PC against a live Wave and in a real Windows console (it is tested by keys against a scripted machine, `tests/pc_status.rs` runs the real binary against made-up files of a PC; the PTY tests are unix-only), the server area against a real
-server where `setup` and `revoke` actually change something (their previews and questions are tested with a stand-in; the commands themselves are
-tested in their own modules), and the start page in a real Windows console.
+The home page, the search, the help, the narrow layout and English are tested by keys against a scripted machine and drawn as text at 100×30, 80×24
+and 60×16 and without colour (`src/agent/tui/home_tests.rs`), including a walk that opens every reachable screen and presses Esc until the home
+page is back (no dead end, never the end of the menu). The real binary is driven on a **real pseudo-terminal with real key bytes** (arrows, Enter,
+Esc, `/`, typed text, `?`, F1, `q`) and the screen is checked after each step (`tests/menu_pty.rs`, Unix; it runs in CI on Linux and macOS). The
+server area and the other pages are tested by keys against a scripted machine (`src/agent/tui/tests.rs`, `src/agent/tui/report.rs`).
+
+**Not tested:** a run in Windows Terminal or any other real Windows console (the pseudo-terminal tests are Unix only; on Windows the home page is
+drawn and driven by the unit tests, and the key mapping is crossterm's), a real Mac (CI has one for the tests, nobody has used it), the server area
+of a Windows PC against a live Wave, and the server area against a real server where `setup` and `revoke` actually change something (their
+previews and questions are tested with a stand-in; the commands themselves are tested in their own modules).

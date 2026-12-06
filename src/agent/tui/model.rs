@@ -10,11 +10,14 @@ use crate::agent::key::is_invisible;
 use crate::agent::words;
 use crate::connect::{Account, is_agent_slug};
 
+use super::home;
 use super::profile::{Profile, plain_word};
 use super::report::{self, Report};
 use super::service::{self, ServiceState};
-use super::start::{AREAS, Area, ROOT_AREAS, ServerState};
+use super::start::{Area, ServerState};
+use crate::actions::{Action, Area as HomeArea, State as ActionState};
 use crate::agent::signin::{FleetErr, FleetState, FleetView, State};
+use crate::lang::Lang;
 
 /// Where Wave is when nothing else is known (the wizard offers it, editable).
 pub const DEFAULT_WAVE: &str = "https://wave-dev.preview.stonewavetech.com";
@@ -40,6 +43,8 @@ pub enum Key {
     Char(char),
     CtrlC,
     CtrlU,
+    /// F1: help (the question mark needs Shift on a German keyboard).
+    F1,
 }
 
 /// One line of text being typed.
@@ -388,8 +393,20 @@ pub fn agent_actions(a: &AgentRow, os: Os) -> Vec<AgentAction> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
-    /// The start page: the six areas.
+    /// The home page: the areas on the left, what the selected one says and can do on the right. `act` is the action picked in the right
+    /// part with Tab (Enter then runs it instead of opening the area).
     Start {
+        cursor: usize,
+        act: Option<usize>,
+    },
+    /// A narrow window: what the right part of the home page says, as a page of its own.
+    Detail {
+        area: HomeArea,
+        act: Option<usize>,
+    },
+    /// An area that has no page of its own: the overview, and the areas that are only announced (one honest sentence and a way out).
+    Area {
+        area: HomeArea,
         cursor: usize,
     },
     /// The server area: check, health, line status, set up, revoke.
@@ -889,7 +906,29 @@ pub struct App {
     pub env_probe: fn(&str) -> bool,
     /// What the last check of this computer found ("1 Warnung"), for the start page.
     pub server_note: Option<String>,
+    /// The language of the words of the home page, the search and the help (the pages below the home page are German).
+    pub lang: Lang,
+    /// The size of the terminal, as the loop last saw it: under 70 columns the home page is one list.
+    pub cols: usize,
+    pub rows: usize,
+    /// The search or the help, over the page that is shown.
+    pub overlay: Option<Overlay>,
     awaiting: Await,
+}
+
+/// What lies over the page: the search over every action, or the help of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    Search { query: Input, cursor: usize },
+    Help,
+}
+
+/// What an entry of an area page does.
+#[derive(Debug, Clone, Copy)]
+pub enum AreaItem {
+    Action(&'static Action),
+    /// Opens Wave in the browser.
+    OpenWave,
 }
 
 pub fn real_env_probe(name: &str) -> bool {
@@ -913,6 +952,10 @@ impl App {
             crest: None,
             env_probe: real_env_probe,
             server_note: None,
+            lang: Lang::De,
+            cols: 100,
+            rows: 30,
+            overlay: None,
             awaiting: Await::Nothing,
         }
     }
@@ -922,12 +965,14 @@ impl App {
         let mut app = App::new(snap);
         // nobody signed in (and this computer can keep a sign-in): the cursor waits on "Anmelden", so Enter is all it takes
         let cursor = match app.snap.sign_in {
-            State::SignedOut | State::Expired(_) if !app.snap.root => {
-                AREAS.iter().position(|a| *a == Area::SignIn).unwrap_or(0)
-            }
+            State::SignedOut | State::Expired(_) if !app.snap.root => app
+                .home_areas()
+                .iter()
+                .position(|a| *a == HomeArea::Account)
+                .unwrap_or(0),
             _ => 0,
         };
-        app.stack = vec![Screen::Start { cursor }];
+        app.stack = vec![Screen::Start { cursor, act: None }];
         app
     }
 
@@ -939,9 +984,25 @@ impl App {
         app
     }
 
-    /// The areas of the start page: as root only the server area.
-    pub fn areas(&self) -> &'static [Area] {
-        if self.snap.root { &ROOT_AREAS } else { &AREAS }
+    /// The areas of the home page: what this computer has (no Apps, Elara or Time on a Linux server); as root only its own area.
+    pub fn home_areas(&self) -> Vec<HomeArea> {
+        home::visible_areas(self.snap.os, self.snap.root)
+    }
+
+    /// The window is narrow: one list, and the detail of an area is a page of its own.
+    pub fn narrow(&self) -> bool {
+        self.cols < home::NARROW
+    }
+
+    pub fn with_lang(mut self, lang: Lang) -> App {
+        self.lang = lang;
+        self
+    }
+
+    /// The loop tells the model how big the terminal is (the layout of the home page depends on it).
+    pub fn set_size(&mut self, cols: usize, rows: usize) {
+        self.cols = cols;
+        self.rows = rows;
     }
 
     /// Whether the screen on top shows what the machine says (the main screen and an agent's page).
@@ -967,6 +1028,9 @@ impl App {
             self.quit = true;
             return vec![];
         }
+        if self.overlay.is_some() {
+            return self.overlay_key(key);
+        }
         if self.busy.is_some() {
             // a read of Wave runs in the background: leaving it is allowed at once (the key only stops the waiting)
             if self.reading.is_some() && matches!(key, Key::Esc | Key::Left | Key::Char('q' | 'Q'))
@@ -977,13 +1041,22 @@ impl App {
             }
             return vec![];
         }
+        // the search and the help work from every page; in a text field the keys type, so `/` and `?` are letters there (F1 still helps)
+        match key {
+            Key::F1 => return self.open_help(),
+            Key::Char('?') if !self.takes_text() => return self.open_help(),
+            Key::Char('/') if !self.takes_text() => return self.open_search(),
+            _ => {}
+        }
         self.notice = None;
         let Some(screen) = self.stack.pop() else {
             self.quit = true;
             return vec![];
         };
         let fx = match screen {
-            Screen::Start { cursor } => self.key_start(cursor, key),
+            Screen::Start { cursor, act } => self.key_start(cursor, act, key),
+            Screen::Detail { area, act } => self.key_detail(area, act, key),
+            Screen::Area { area, cursor } => self.key_area(area, cursor, key),
             Screen::Server { cursor } => self.key_server(cursor, key),
             Screen::Info(area) => self.key_info(area, key),
             Screen::Account { cursor } => self.key_account(cursor, key),
@@ -1017,32 +1090,156 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------------- the start page and its areas
+    // ---------------------------------------------------------------- the home page and its areas
 
-    fn key_start(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
-        let areas = self.areas();
-        // the areas, then "Beenden"
-        let n = areas.len() + 1;
-        if matches!(key, Key::Char('q' | 'Q') | Key::Esc) {
-            return vec![];
-        }
-        let cursor = App::move_cursor(cursor, n, key);
-        self.stack.push(Screen::Start { cursor });
-        if key != Key::Enter {
-            return vec![];
-        }
+    /// What the right part of an area lists as things to do (the same rows the detail draws).
+    fn entries_of(&self, area: HomeArea) -> Vec<home::Entry> {
+        home::detail(&self.snap, area, self.server_note.as_deref(), self.lang).entries
+    }
+
+    /// The home page. Up and Down choose an area; Tab picks an action in the right part (then Up and Down choose among them, Enter runs
+    /// it, Esc or Left goes back to the list); Enter or Right opens the area. Esc and q leave the menu: this is the top.
+    fn key_start(&mut self, cursor: usize, act: Option<usize>, key: Key) -> Vec<Effect> {
+        let areas = self.home_areas();
+        let cursor = cursor.min(areas.len().saturating_sub(1));
         let Some(area) = areas.get(cursor).copied() else {
-            self.stack.pop();
             return vec![];
         };
+        let n_act = self.entries_of(area).len();
+        match (key, act) {
+            (Key::Esc | Key::Left, Some(_)) => {
+                self.stack.push(Screen::Start { cursor, act: None });
+                return vec![];
+            }
+            (Key::Esc | Key::Char('q' | 'Q'), None) => return vec![],
+            (Key::Tab | Key::BackTab, _) => {
+                let act = App::cycle(act, n_act, key == Key::BackTab);
+                self.stack.push(Screen::Start { cursor, act });
+                return vec![];
+            }
+            (Key::Up | Key::Down | Key::Char('j' | 'k') | Key::Home | Key::End, Some(i)) => {
+                let i = App::move_cursor(i, n_act, key);
+                self.stack.push(Screen::Start {
+                    cursor,
+                    act: Some(i),
+                });
+                return vec![];
+            }
+            (Key::Char('c' | 'C'), _) => {
+                self.stack.push(Screen::Start { cursor, act });
+                self.show_command(area, act);
+                return vec![];
+            }
+            _ => {}
+        }
+        let moved = App::move_cursor(cursor, areas.len(), key);
+        if moved != cursor || !matches!(key, Key::Enter | Key::Right) {
+            self.stack.push(Screen::Start {
+                cursor: moved,
+                act: None,
+            });
+            return vec![];
+        }
+        self.stack.push(Screen::Start { cursor, act });
+        if let Some(i) = act {
+            return match self.entries_of(area).get(i) {
+                Some(e) => self.run_action(e.action),
+                None => vec![],
+            };
+        }
+        if self.narrow() {
+            self.stack.push(Screen::Detail { area, act: None });
+            return vec![];
+        }
+        self.open_area(area)
+    }
+
+    /// A narrow window: the detail of an area as a page. Up, Down and Tab pick an action, Enter runs it (or opens the area when none is
+    /// picked), Esc goes back.
+    fn key_detail(&mut self, area: HomeArea, act: Option<usize>, key: Key) -> Vec<Effect> {
+        let n_act = self.entries_of(area).len();
+        match (key, act) {
+            (Key::Esc | Key::Left, Some(_)) => {
+                self.stack.push(Screen::Detail { area, act: None });
+                return vec![];
+            }
+            (Key::Esc | Key::Left | Key::Char('q' | 'Q'), None) => return vec![],
+            (Key::Tab | Key::Down | Key::Char('j'), _) => {
+                let act = App::cycle(act, n_act, false);
+                self.stack.push(Screen::Detail { area, act });
+                return vec![];
+            }
+            (Key::BackTab | Key::Up | Key::Char('k'), _) => {
+                let act = App::cycle(act, n_act, true);
+                self.stack.push(Screen::Detail { area, act });
+                return vec![];
+            }
+            (Key::Char('c' | 'C'), _) => {
+                self.stack.push(Screen::Detail { area, act });
+                self.show_command(area, act);
+                return vec![];
+            }
+            (Key::Enter | Key::Right, _) => {}
+            _ => {
+                self.stack.push(Screen::Detail { area, act });
+                return vec![];
+            }
+        }
+        self.stack.push(Screen::Detail { area, act });
+        match act {
+            Some(i) => match self.entries_of(area).get(i) {
+                Some(e) => self.run_action(e.action),
+                None => vec![],
+            },
+            None => self.open_area(area),
+        }
+    }
+
+    /// Tab: none, the first action, the next, ..., none again (Shift-Tab the other way round).
+    fn cycle(act: Option<usize>, n: usize, back: bool) -> Option<usize> {
+        if n == 0 {
+            return None;
+        }
+        match (act, back) {
+            (None, false) => Some(0),
+            (None, true) => Some(n - 1),
+            (Some(i), false) if i + 1 < n => Some(i + 1),
+            (Some(i), true) if i > 0 => Some(i - 1),
+            _ => None,
+        }
+    }
+
+    /// `c`: the command that does the same, said in a line. This program has no way to the clipboard (and no dependency for one), so it says so
+    /// instead of pretending.
+    fn show_command(&mut self, area: HomeArea, act: Option<usize>) {
+        let entries = self.entries_of(area);
+        let Some(e) = entries.get(act.unwrap_or(0)) else {
+            return;
+        };
+        if e.action.argv.is_empty() {
+            return;
+        }
+        let text = format!(
+            "{} {}",
+            e.action.command_line(),
+            self.lang.pick(
+                "(Kopieren ist hier nicht eingebaut: markiere den Befehl mit der Maus.)",
+                "(Copying is not built in here: select the command with the mouse.)"
+            )
+        );
+        self.say(Level::Ok, &text);
+    }
+
+    /// Enter on an area of the home page: the page that area has (the agents, the server, the sign-in, ...), or an area page.
+    fn open_area(&mut self, area: HomeArea) -> Vec<Effect> {
         match area {
-            Area::Agents => {
+            HomeArea::Agents => {
                 // the first entry of the agents page is "Agent hinzufügen": that is where the cursor starts
                 let cursor = self.snap.agents.len();
                 self.stack.push(Screen::Main { cursor });
                 vec![Effect::Refresh]
             }
-            Area::Server => {
+            HomeArea::ThisComputer => {
                 // not a Linux server: one calm page (the sentence of `platform`), nothing to choose and nothing that could start
                 if super::start::not_a_server(self.snap.os).is_some() {
                     self.stack.push(Screen::Info(Area::Server));
@@ -1051,50 +1248,320 @@ impl App {
                 }
                 vec![]
             }
-            Area::SignIn => match self.snap.sign_in {
+            HomeArea::Account => match self.snap.sign_in {
                 // signed in: who it is and what can be done; otherwise Enter signs in straight away, no page in between
                 State::SignedIn(_) => {
                     self.stack.push(Screen::Account { cursor: 0 });
                     vec![]
                 }
                 State::NoKeychain => {
-                    self.stack.push(Screen::Info(area));
+                    self.stack.push(Screen::Info(Area::SignIn));
                     vec![]
                 }
                 State::SignedOut | State::Expired(_) => self.sign_in(),
             },
-            Area::Company => match self.snap.sign_in {
-                State::SignedIn(_) => {
-                    self.awaiting = Await::ShowAndRefresh("Firma".into());
-                    self.busy = Some("Die Firma wird gelesen …".into());
-                    self.reading = Some(ReadKind::Company);
-                    vec![Effect::CaptureRead {
-                        title: "Firma".into(),
-                        args: vec!["company".into(), "show".into()],
-                    }]
-                }
-                _ => {
-                    self.stack.push(Screen::Info(area));
+            // the overview and the areas that are only announced
+            _ => {
+                self.stack.push(Screen::Area { area, cursor: 0 });
+                vec![]
+            }
+        }
+    }
+
+    /// What an area page lists.
+    pub fn area_items(&self, area: HomeArea) -> Vec<AreaItem> {
+        match area {
+            HomeArea::Overview => self
+                .entries_of(area)
+                .iter()
+                .map(|e| AreaItem::Action(e.action))
+                .collect(),
+            HomeArea::Wave => vec![AreaItem::OpenWave],
+            _ => Vec::new(),
+        }
+    }
+
+    /// An area page: Up and Down choose, Enter does it, Esc goes back.
+    fn key_area(&mut self, area: HomeArea, cursor: usize, key: Key) -> Vec<Effect> {
+        if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
+            return vec![];
+        }
+        let items = self.area_items(area);
+        let cursor = App::move_cursor(cursor, items.len().max(1), key);
+        self.stack.push(Screen::Area { area, cursor });
+        if key != Key::Enter {
+            return vec![];
+        }
+        match items.get(cursor) {
+            Some(AreaItem::Action(a)) => self.run_action(a),
+            Some(AreaItem::OpenWave) => {
+                let url = home::wave_url(&self.snap);
+                let text = self.lang.pick(
+                    "Wave wird im Browser geöffnet",
+                    "Opening Wave in the browser",
+                );
+                self.say(Level::Ok, &format!("{text}: {url}"));
+                vec![Effect::OpenLink { url }]
+            }
+            None => vec![],
+        }
+    }
+
+    /// The company: read from Wave in the background when somebody is signed in; otherwise a page that says why and signs in on Enter.
+    fn open_company(&mut self) -> Vec<Effect> {
+        match self.snap.sign_in {
+            State::SignedIn(_) => {
+                self.awaiting = Await::ShowAndRefresh("Firma".into());
+                self.busy = Some("Die Firma wird gelesen …".into());
+                self.reading = Some(ReadKind::Company);
+                vec![Effect::CaptureRead {
+                    title: "Firma".into(),
+                    args: vec!["company".into(), "show".into()],
+                }]
+            }
+            _ => {
+                self.stack.push(Screen::Info(Area::Company));
+                vec![]
+            }
+        }
+    }
+
+    /// The fleet page (or the page that says why there is none).
+    fn open_fleet(&mut self) -> Vec<Effect> {
+        match self.snap.sign_in {
+            State::SignedIn(_) => {
+                self.stack.push(Screen::Fleet {
+                    cursor: 0,
+                    link: None,
+                });
+                // the page says "wird gelesen" while the first read runs (not a busy line, so every key works)
+                self.fleet_wait = 0;
+                vec![Effect::FetchFleet]
+            }
+            _ => {
+                self.stack.push(Screen::Info(Area::Fleet));
+                vec![]
+            }
+        }
+    }
+
+    /// Runs an action the way its menu entry does, or opens its page: from the right part of the home page, from an area page and from the
+    /// search. What it opens lies on top of the page it came from, so Esc is one step back.
+    pub fn run_action(&mut self, a: &'static Action) -> Vec<Effect> {
+        let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
+        if a.state == ActionState::Coming {
+            self.stack.push(Screen::Area {
+                area: a.area,
+                cursor: 0,
+            });
+            return vec![];
+        }
+        match a.id {
+            "overview.start" => self.capture(
+                "Startseite",
+                args(&["--plain"]),
+                Await::Show("Startseite".into()),
+                "Einen Moment …",
+            ),
+            "overview.actions" => self.capture(
+                "Aktionen",
+                args(&["actions"]),
+                Await::Show("Aktionen".into()),
+                "Einen Moment …",
+            ),
+            "account.login" => match self.snap.sign_in {
+                State::NoKeychain => {
+                    self.stack.push(Screen::Info(Area::SignIn));
                     vec![]
                 }
+                _ => self.sign_in(),
             },
-            Area::Fleet => match self.snap.sign_in {
-                State::SignedIn(_) => {
-                    self.stack.push(Screen::Fleet {
-                        cursor: 0,
-                        link: None,
-                    });
-                    // the page says "wird gelesen" while the first read runs (not a busy line, so every key works)
-                    self.fleet_wait = 0;
-                    vec![Effect::FetchFleet]
+            "account.logout" => {
+                if matches!(self.snap.sign_in, State::SignedIn(_)) {
+                    self.logout_confirm();
+                } else {
+                    self.say(
+                        Level::Warn,
+                        self.lang
+                            .pick("Du bist nicht angemeldet.", "You are not signed in."),
+                    );
                 }
-                _ => {
-                    self.stack.push(Screen::Info(area));
-                    vec![]
+                vec![]
+            }
+            "account.whoami" => {
+                match self.snap.sign_in {
+                    State::SignedIn(_) => self.stack.push(Screen::Account { cursor: 0 }),
+                    State::NoKeychain => self.stack.push(Screen::Info(Area::SignIn)),
+                    _ => self.say(
+                        Level::Warn,
+                        self.lang
+                            .pick("Du bist nicht angemeldet.", "You are not signed in."),
+                    ),
                 }
-            },
-            Area::Tool => {
-                self.stack.push(Screen::Tool { cursor: 0 });
+                vec![]
+            }
+            "account.company" => self.open_company(),
+            "agents.fleet" => self.open_fleet(),
+            "agents.list" => {
+                self.stack.push(Screen::Main { cursor: 0 });
+                vec![Effect::Refresh]
+            }
+            "agents.connect" => {
+                let cursor = self.snap.agents.len() + 1;
+                self.stack.push(Screen::Main { cursor });
+                self.stack.push(Screen::Wizard(Box::new(Wizard::start())));
+                vec![]
+            }
+            "agents.status" => {
+                let cursor = self.snap.agents.len() + 2;
+                self.stack.push(Screen::Main { cursor });
+                let lines = super::view::status_lines(&self.snap);
+                self.stack.push(Screen::Output {
+                    title: "Status".into(),
+                    lines,
+                    scroll: 0,
+                });
+                vec![]
+            }
+            // the rest of the agent commands work on one agent: its page offers them
+            id if id.starts_with("agents.") => {
+                self.stack.push(Screen::Main { cursor: 0 });
+                if self.snap.agents.is_empty() {
+                    self.say(
+                        Level::Warn,
+                        self.lang.pick(
+                            "Es ist noch kein Agent verbunden.",
+                            "No agent is connected yet.",
+                        ),
+                    );
+                } else {
+                    self.say(
+                        Level::Ok,
+                        "Wähle einen Agenten: auf seiner Seite stehen Station, Trennen und mehr.",
+                    );
+                }
+                vec![]
+            }
+            "this_computer.update_check" | "this_computer.update_install" => {
+                // only looks first (`update --check`); the question to install comes after the answer
+                self.stack.push(Screen::Tool { cursor: 1 });
+                self.capture(
+                    "Updates",
+                    args(&["update", "--check"]),
+                    Await::UpdateCheck,
+                    "Es wird nach Updates gesucht …",
+                )
+            }
+            id if id.starts_with("this_computer.") => {
+                let what = match id {
+                    "this_computer.status" => Some(ServerWhat::Status),
+                    "this_computer.doctor" => Some(ServerWhat::Check),
+                    "this_computer.health" => Some(ServerWhat::Health),
+                    "this_computer.updates" => Some(ServerWhat::Updates),
+                    "this_computer.logs" => Some(ServerWhat::Logs),
+                    "this_computer.connect_pc" => Some(ServerWhat::Connect),
+                    "this_computer.setup_server" => Some(ServerWhat::Setup),
+                    "this_computer.revoke_server" => Some(ServerWhat::Revoke),
+                    "this_computer.disconnect_pc" => Some(ServerWhat::Disconnect),
+                    _ => None,
+                };
+                let entries = server_entries(self.snap.os);
+                let found = what.and_then(|w| entries.iter().position(|e| e.what == w));
+                match found {
+                    Some(i) => {
+                        self.stack.push(Screen::Server { cursor: i });
+                        self.run_server_entry(entries[i])
+                    }
+                    // `connect` on a server: the server page, where setting up is
+                    None => self.open_area(HomeArea::ThisComputer),
+                }
+            }
+            _ => self.open_area(a.area),
+        }
+    }
+
+    // ---------------------------------------------------------------- the search and the help
+
+    /// Whether the page on top has a text field: there the keys type, `/` and `?` included.
+    fn takes_text(&self) -> bool {
+        match self.stack.last() {
+            Some(Screen::Wizard(w)) => wizard_has_text(w),
+            Some(Screen::Add(a)) => a.step == AddStep::Name,
+            _ => false,
+        }
+    }
+
+    fn open_search(&mut self) -> Vec<Effect> {
+        if self.busy.is_none() {
+            self.overlay = Some(Overlay::Search {
+                query: Input::default(),
+                cursor: 0,
+            });
+        }
+        vec![]
+    }
+
+    fn open_help(&mut self) -> Vec<Effect> {
+        if self.busy.is_none() {
+            self.overlay = Some(Overlay::Help);
+        }
+        vec![]
+    }
+
+    /// What the search finds for what is typed so far.
+    pub fn hits(&self) -> Vec<home::Hit> {
+        match &self.overlay {
+            Some(Overlay::Search { query, .. }) => {
+                home::search(&self.snap, &query.value(), self.lang)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn overlay_key(&mut self, key: Key) -> Vec<Effect> {
+        let hits = self.hits();
+        let Some(overlay) = self.overlay.take() else {
+            return vec![];
+        };
+        match overlay {
+            // the help closes on any of the keys that opened it, and on Esc and Enter
+            Overlay::Help => {
+                if !matches!(
+                    key,
+                    Key::Esc | Key::Enter | Key::F1 | Key::Left | Key::Char('?' | 'q' | 'Q')
+                ) {
+                    self.overlay = Some(Overlay::Help);
+                }
+                vec![]
+            }
+            Overlay::Search { mut query, cursor } => {
+                let mut cursor = cursor;
+                match key {
+                    Key::Esc => return vec![],
+                    Key::F1 => {
+                        self.overlay = Some(Overlay::Help);
+                        return vec![];
+                    }
+                    Key::Up => cursor = cursor.saturating_sub(1),
+                    Key::Down => cursor = (cursor + 1).min(hits.len().saturating_sub(1)),
+                    Key::PageUp => cursor = cursor.saturating_sub(5),
+                    Key::PageDown => cursor = (cursor + 5).min(hits.len().saturating_sub(1)),
+                    Key::Enter => {
+                        let Some(hit) = hits.get(cursor.min(hits.len().saturating_sub(1))) else {
+                            self.overlay = Some(Overlay::Search { query, cursor });
+                            return vec![];
+                        };
+                        self.notice = None;
+                        return self.run_action(hit.action);
+                    }
+                    Key::Tab | Key::BackTab => {}
+                    other => {
+                        if query.edit(other) {
+                            cursor = 0;
+                        }
+                    }
+                }
+                self.overlay = Some(Overlay::Search { query, cursor });
                 vec![]
             }
         }
@@ -1175,7 +1642,10 @@ impl App {
 
     pub fn wants_fleet(&self) -> bool {
         matches!(self.snap.sign_in, State::SignedIn(_))
-            && matches!(self.top(), Screen::Start { .. } | Screen::Fleet { .. })
+            && matches!(
+                self.top(),
+                Screen::Start { .. } | Screen::Detail { .. } | Screen::Fleet { .. }
+            )
     }
 
     /// What the menu reads right after it opened: the fleet, so the start page can say how it is.
@@ -1221,6 +1691,12 @@ impl App {
         if cursor == 0 {
             return self.sign_in();
         }
+        self.logout_confirm();
+        vec![]
+    }
+
+    /// The question before signing out: one sentence on what follows, "Nein" is the default.
+    fn logout_confirm(&mut self) {
         self.confirm(
             "Abmelden".into(),
             vec![
@@ -1233,7 +1709,6 @@ impl App {
             },
             Await::ShowAndRefresh("Abmelden".into()),
         );
-        vec![]
     }
 
     fn key_tool(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
@@ -1313,7 +1788,11 @@ impl App {
         if key != Key::Enter {
             return vec![];
         }
-        let entry = entries[cursor];
+        self.run_server_entry(entries[cursor])
+    }
+
+    /// What an entry of the server area does: the page, the check or the question. Also the way the home page and the search run those actions.
+    fn run_server_entry(&mut self, entry: ServerEntry) -> Vec<Effect> {
         // what changes something, or reads what only root may read, never starts without root: the menu does not call sudo, it says the
         // exact typed command
         if entry.needs_root && !self.snap.root {
@@ -1654,7 +2133,7 @@ impl App {
                     &title,
                     args,
                     Await::Show(title.clone()),
-                    "Wave wird gefragt …",
+                    self.lang.pick("Wave wird gefragt …", "Asking Wave …"),
                 )
             }
             AgentAction::SetUpStation => {

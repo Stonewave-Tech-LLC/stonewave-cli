@@ -30,6 +30,8 @@ use super::station_run::{self, KeySource};
 use crate::connect::{Account, Curl};
 use crate::style::ColorMode;
 
+pub mod home;
+pub mod home_view;
 pub mod model;
 pub mod profile;
 pub mod reads;
@@ -233,6 +235,8 @@ pub fn run_loop_timed(
             app.crest = None;
         }
         pump(app, world, con, mode, started, &mut reads);
+        let (cols, rows) = con.size();
+        app.set_size(cols, rows);
         draw(app, con, mode, started);
         // right after the first picture: how the fleet is, for the start page
         if first {
@@ -377,6 +381,7 @@ fn map_key(k: crossterm::event::KeyEvent) -> Option<Key> {
         KeyCode::Esc => Key::Esc,
         KeyCode::Tab => Key::Tab,
         KeyCode::BackTab => Key::BackTab,
+        KeyCode::F(1) => Key::F1,
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Delete => Key::Delete,
         _ => return None,
@@ -869,12 +874,12 @@ fn suitable() -> Result<(), &'static str> {
 }
 
 /// `stonewave` with no words on a terminal. Falls back to the plain menu where the full screen cannot be used.
-pub fn main(at_agents: bool) -> ExitCode {
+pub fn main(at_agents: bool, lang: crate::lang::Lang) -> ExitCode {
     if let Err(why) = suitable() {
         eprintln!(
             "stonewave: the full-screen menu is not used here ({why}); showing the plain list of coding agents. `stonewave --plain` shows the start page as text, `stonewave agents --plain` this list."
         );
-        return super::menu::main(true, super::menu::Lang::De);
+        return super::menu::main(true, lang);
     }
     let dirs = match Dirs::system() {
         Ok(d) => d,
@@ -900,13 +905,14 @@ pub fn main(at_agents: bool) -> ExitCode {
         App::start_at_agents(snap)
     } else {
         App::start(snap)
-    };
+    }
+    .with_lang(lang);
     let mode = color_mode();
     let mut screen = match Screen::enter() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("stonewave: cannot take over the terminal: {}", e.kind());
-            return super::menu::main(true, super::menu::Lang::De);
+            return super::menu::main(true, lang);
         }
     };
     // a panic gives the terminal back BEFORE its message is printed, so the message can be read
@@ -915,9 +921,7 @@ pub fn main(at_agents: bool) -> ExitCode {
         restore_terminal();
         previous(info);
     }));
-    let animate = mode != ColorMode::None
-        && !std::env::var_os("STONEWAVE_NO_ANIM").is_some_and(|v| !v.is_empty());
-    run_loop(&mut app, &mut world, &mut screen, mode, animate);
+    run_loop(&mut app, &mut world, &mut screen, mode, false);
     drop(screen);
     ExitCode::SUCCESS
 }
