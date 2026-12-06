@@ -759,15 +759,8 @@ fn main() -> ExitCode {
             };
         }
         if on_terminal && !no_input::on() {
-            // the full-screen menu is German: `--lang de` asks for what it is anyway, only English is refused
-            if asked == Some(Lang::En) {
-                eprintln!(
-                    "stonewave: the full-screen menu is German. `stonewave --plain --lang en` shows the plain menu in English.\n{}",
-                    try_help(lang)
-                );
-                return ExitCode::from(2);
-            }
-            return agent::tui::main(req.agents);
+            // the home page, the search and the help speak the language asked for; the pages below the home page are German
+            return agent::tui::main(req.agents, lang);
         }
         if req.agents {
             return agent::menu::main(false, lang);

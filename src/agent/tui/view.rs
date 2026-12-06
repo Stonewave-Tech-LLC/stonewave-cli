@@ -10,13 +10,13 @@ use crate::style::{ColorMode, pal};
 use crate::ui::{MARGIN, wave_spinner};
 
 use super::model::{
-    Add, AddStep, AgentRow, App, Confirm, Kind, Level, Mode, Screen, Snapshot, Step, WAYS, Wizard,
-    agent_actions, connect_engines, engine_choosable, engine_note, engine_rows, install_hint,
-    kinds, server_entries,
+    Add, AddStep, AgentRow, App, AreaItem, Confirm, Kind, Level, Mode, Screen, Snapshot, Step,
+    WAYS, Wizard, agent_actions, connect_engines, engine_choosable, engine_note, engine_rows,
+    install_hint, kinds, server_entries,
 };
 use super::report::{Mark, Report};
 use super::service::{self, ServiceState};
-use super::start::{self, Area};
+use super::start::Area;
 use crate::agent::menu::Lang;
 use crate::agent::signin::{FleetState, State, agent_line};
 
@@ -276,7 +276,7 @@ pub fn too_small(w: usize, h: usize) -> bool {
     w < MIN_WIDTH || h < MIN_HEIGHT
 }
 
-/// The whole screen as lines (at most `h`), margin included.
+/// The whole screen as lines (at most `h`), margin included. The search or the help lies over the page, which is dimmed then.
 pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String> {
     if too_small(w, h) {
         return vec![
@@ -284,6 +284,19 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
             format!("{MARGIN}Mindestens {MIN_WIDTH}×{MIN_HEIGHT} Zeichen; q beendet."),
         ];
     }
+    let page = if app.busy.is_none() && super::home_view::draws(app) {
+        super::home_view::page(app, w, h, m)
+    } else {
+        render_page(app, w, h, m, t)
+    };
+    match &app.overlay {
+        Some(ov) => super::home_view::overlay(app, ov, &page, w, h, m),
+        None => page,
+    }
+}
+
+/// A page of the menu that is not the home page.
+fn render_page(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String> {
     let p = P {
         m,
         w: w.saturating_sub(MARGIN.len() * 2),
@@ -292,9 +305,7 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
 
     // header
     // the big banner belongs to the start page only; every page below it has one quiet line
-    let big = matches!(app.top(), Screen::Start { .. })
-        && h >= BIG_BANNER_MIN_HEIGHT
-        && w >= MARGIN.len() + banner::WIDTH + 2;
+    let big = false && h >= BIG_BANNER_MIN_HEIGHT && w >= MARGIN.len() + banner::WIDTH + 2;
     if big {
         for l in banner::frame(m, app.crest) {
             lines.push(format!("{MARGIN}{l}"));
@@ -357,7 +368,8 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
 /// The short name of a page for the one-line header ("stonewave · Agenten").
 fn page_name(screen: &Screen) -> String {
     match screen {
-        Screen::Start { .. } => "Menü".to_owned(),
+        Screen::Start { .. } | Screen::Detail { .. } => "Menü".to_owned(),
+        Screen::Area { area, .. } => area.label(Lang::De).to_owned(),
         Screen::Server { .. } | Screen::Report(_) => words::AREA_SERVER.to_owned(),
         Screen::Info(area) => area.label(Lang::De).to_owned(),
         Screen::Account { .. } => words::AREA_SIGN_IN.to_owned(),
@@ -373,7 +385,8 @@ fn page_name(screen: &Screen) -> String {
 
 fn screen_body(app: &App, p: &P, rows: usize) -> (Vec<String>, &'static str) {
     match app.top() {
-        Screen::Start { cursor } => start_screen(app, p, *cursor, rows),
+        Screen::Start { .. } | Screen::Detail { .. } => (Vec::new(), ""),
+        Screen::Area { area, cursor } => area_screen(app, p, *area, *cursor),
         Screen::Server { cursor } => server_screen(app, p, *cursor),
         Screen::Info(area) => info_screen(app, p, *area),
         Screen::Account { cursor } => account_screen(app, p, *cursor),
@@ -584,42 +597,48 @@ impl P {
     }
 }
 
-fn start_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'static str) {
-    let s = &app.snap;
-    let mut o = Vec::new();
-    if s.root {
-        o.push(p.heading(words::ROOT_HEADING));
-        o.extend(p.paragraph(words::ROOT_ONLY_SERVER));
-    } else {
-        o.push(p.heading(words::START_HEADING));
-        let (signed_in, line) = start::status_line(s, Lang::De);
-        o.push(format!(
-            "{} {}",
-            if signed_in {
-                p.m.fg(pal::GREEN, "●")
-            } else {
-                p.m.fg(pal::DIM, "○")
-            },
-            if signed_in { line } else { p.grey(&line) }
-        ));
+/// An area page: the overview (what it points at) or an area that is only announced (one honest sentence and the way out, if there is one).
+fn area_screen(
+    app: &App,
+    p: &P,
+    area: crate::actions::Area,
+    cursor: usize,
+) -> (Vec<String>, &'static str) {
+    let lang = app.lang;
+    let mut o = vec![p.heading(area.label(lang)), String::new()];
+    match super::home::coming_sentence(area, lang) {
+        Some(s) => o.extend(p.paragraph(s)),
+        None => o.extend(p.paragraph(lang.pick(
+            "Von hier aus erreichst du die Seiten der Firma, der Flotte und des Programms.",
+            "From here you reach the pages of the company, the fleet and the program.",
+        ))),
     }
     o.push(String::new());
-    let areas = app.areas();
-    let mut entries: Vec<(String, String)> = areas
-        .iter()
-        .map(|a| {
-            (
-                a.label(Lang::De).to_owned(),
-                start::summary(*a, s, app.server_note.as_deref(), Lang::De),
-            )
-        })
-        .collect();
-    entries.push((words::QUIT.to_owned(), String::new()));
-    let room = rows.saturating_sub(o.len());
-    for i in window(entries.len(), cursor, room) {
-        o.push(p.row2(i == cursor, 11, &entries[i].0, &entries[i].1));
+    let items = app.area_items(area);
+    for (i, item) in items.iter().enumerate() {
+        let text = match item {
+            AreaItem::Action(a) => a.label(lang).to_owned(),
+            AreaItem::OpenWave => lang.pick("In Wave öffnen", "Open Wave").to_owned(),
+        };
+        o.push(p.row(i == cursor, &text));
+        if let AreaItem::OpenWave = item {
+            o.push(p.note(&super::home::wave_url(&app.snap)).remove(0));
+        }
     }
-    (o, words::HINT_START)
+    if items.is_empty() {
+        o.push(p.grey(lang.pick("Esc zurück", "Esc back")));
+    }
+    (
+        o,
+        if items.is_empty() {
+            lang.pick("Esc zurück", "Esc back")
+        } else {
+            lang.pick(
+                "↑↓ wählen · Enter ausführen · Esc zurück",
+                "↑↓ select · Enter do it · Esc back",
+            )
+        },
+    )
 }
 
 fn server_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {

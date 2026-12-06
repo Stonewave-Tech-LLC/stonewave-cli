@@ -295,7 +295,11 @@ def main():
     ap.add_argument("--hold", type=float, default=3.0, help="seconds to hold the last frame")
     ap.add_argument("--title", default="root@srv-prod-01")
     ap.add_argument("--png-scale", type=int, default=2)
+    ap.add_argument("--light", action="store_true", help="light window (for light terminal themes)")
     args = ap.parse_args()
+    if args.light:
+        global WIN_BG, BAR_BG, FG, DOTS, TITLE
+        WIN_BG, BAR_BG, FG, DOTS, TITLE = (255, 255, 255), (238, 241, 245), (30, 41, 59), (200, 206, 214), (110, 120, 134)
 
     header, events = load(args.cast)
     cols = header["width"]

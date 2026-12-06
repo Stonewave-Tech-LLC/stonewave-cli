@@ -327,6 +327,19 @@ impl Rig {
         r
     }
 
+    /// The home page with the cursor on "Agenten" (what Enter on the first row of the old start page opened).
+    fn on_agents(s: Snapshot) -> Rig {
+        let mut r = Rig::start(s);
+        let cursor = r
+            .app
+            .home_areas()
+            .iter()
+            .position(|a| *a == crate::actions::Area::Agents)
+            .unwrap_or(0);
+        r.app.stack = vec![Screen::Start { cursor, act: None }];
+        r
+    }
+
     fn with(s: Snapshot) -> Rig {
         let mut app = App::new(s.clone());
         app.env_probe = env_probe;
@@ -402,7 +415,7 @@ impl Rig {
     }
 
     fn screen(&self) -> String {
-        view::render(&self.app, 100, 40, ColorMode::None, 0.0).join("\n")
+        home_tests::strip(&view::render(&self.app, 100, 40, ColorMode::None, 0.0).join("\n"))
     }
 
     fn calls(&self) -> Vec<String> {
@@ -1798,23 +1811,6 @@ fn a_terminal_that_is_too_small_gets_a_sentence_instead_of_a_broken_screen() {
 }
 
 #[test]
-fn the_banner_plays_once_at_the_start_and_any_key_ends_it() {
-    let mut r = Rig::start(snap());
-    let mut world = Fake::default();
-    r.term.keys = [Key::Down, Key::Char('q')].into_iter().collect();
-    super::run_loop(
-        &mut r.app,
-        &mut world,
-        &mut r.term,
-        ColorMode::TrueColor,
-        true,
-    );
-    let first = r.term.frames.first().unwrap().join("\n");
-    assert!(first.contains("Dein Stonewave-Werkzeug"), "{first}");
-    assert!(r.app.crest.is_none(), "the key ended the wave");
-}
-
-#[test]
 fn the_busy_line_is_drawn_while_wave_is_asked() {
     let mut r = Rig::new();
     signed_in(&mut r);
@@ -2070,12 +2066,40 @@ fn is_start(r: &Rig) -> bool {
     matches!(r.app.top(), Screen::Start { .. })
 }
 
-/// Opens the area at this position of the start page (cursor on the first row) and reads the page.
+/// Opens what the start page of old had at this position: 0 agents, 1 server, 2 company, 3 fleet, 4 sign-in, 5 tool, 6 quit. The areas are
+/// reached the way the home page reaches them (Down and Enter); the company, the fleet and the tool are actions now.
 fn open_area(r: &mut Rig, index: usize) {
-    for _ in 0..index {
-        r.press(Key::Down);
+    use crate::actions::Area as A;
+    // as root the home page has the one area, the computer's own
+    if r.app.snap.root {
+        r.press(E);
+        return;
     }
-    r.press(E);
+    let on_home = |r: &mut Rig, area: A| {
+        let at = r.app.home_areas().iter().position(|a| *a == area).unwrap();
+        for _ in 0..at {
+            r.press(Key::Down);
+        }
+        r.press(E);
+    };
+    match index {
+        0 => on_home(r, A::Agents),
+        1 => on_home(r, A::ThisComputer),
+        2 | 3 => {
+            // the overview page lists the company, then the fleet
+            r.press(Key::Home);
+            r.press(E);
+            if index == 3 {
+                r.press(Key::Down);
+            }
+            r.press(E);
+        }
+        4 => on_home(r, A::Account),
+        5 => r.app.stack.push(Screen::Tool { cursor: 0 }),
+        _ => {
+            r.press(Key::Char('q'));
+        }
+    }
 }
 
 fn doctor_json() -> Vec<String> {
@@ -2090,42 +2114,47 @@ fn root_snap() -> Snapshot {
 }
 
 #[test]
-fn the_start_page_lists_the_six_areas_with_a_summary_each() {
+fn the_home_page_lists_the_areas_with_a_state_each_from_what_the_menu_reads() {
     let mut s = snap();
     let mut a = row("helper");
     a.running = true;
     s.agents = vec![a, row("second")];
     let r = Rig::start(s);
     let screen = r.screen();
-    for text in AREA_NAMES {
+    for text in [
+        "Übersicht",
+        "Konto",
+        "Dieser Computer",
+        "Agenten",
+        "Wave",
+        "Verbindungen",
+    ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
     for text in [
-        "2 verbunden · Station läuft",
-        "dieser Rechner · nicht eingerichtet",
-        "nicht angemeldet",
+        "2 verbunden",
+        "○ nicht eingerichtet",
+        "○ kein Schlüsselbund",
         "Version",
-        "Beenden",
-        "Dein Stonewave-Werkzeug",
+        "q beenden",
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
     assert!(is_start(&r));
 }
-
 #[test]
-fn every_area_opens_and_esc_is_one_step_back_to_the_start_page() {
-    for (i, name) in AREA_NAMES.iter().enumerate() {
+fn every_area_opens_and_esc_is_one_step_back_to_the_home_page() {
+    let n = Rig::start(snap()).app.home_areas().len();
+    for i in 0..n {
         let mut r = Rig::start(snap());
-        open_area(&mut r, i);
+        for _ in 0..i {
+            r.press(Key::Down);
+        }
+        let name = r.app.home_areas()[i].id();
+        r.press(E);
         assert!(!is_start(&r), "{name} opened");
-        assert!(
-            r.screen().contains(name),
-            "the page of {name} says its name: {}",
-            r.screen()
-        );
         r.press(Key::Esc);
-        assert!(is_start(&r), "Esc from {name} is the start page");
+        assert!(is_start(&r), "Esc from {name} is the home page");
         assert!(
             r.calls().is_empty(),
             "{name} started nothing: {:?}",
@@ -2133,17 +2162,19 @@ fn every_area_opens_and_esc_is_one_step_back_to_the_start_page() {
         );
     }
 }
-
 #[test]
-fn q_on_the_start_page_and_the_last_row_end_the_menu() {
+fn q_and_esc_on_the_home_page_end_the_menu_and_only_there() {
+    for key in [Key::Char('q'), Key::Esc] {
+        let mut r = Rig::start(snap());
+        r.press(key);
+        assert!(r.app.quit);
+    }
+    // on a page below, q is one step back
     let mut r = Rig::start(snap());
+    r.press(Key::Down).press(Key::Down).press(E);
     r.press(Key::Char('q'));
-    assert!(r.app.quit);
-    let mut r = Rig::start(snap());
-    open_area(&mut r, 6);
-    assert!(r.app.quit, "Beenden is the seventh row");
+    assert!(is_start(&r) && !r.app.quit);
 }
-
 #[test]
 fn the_agents_page_starts_on_add_agent_and_esc_leads_back() {
     let mut s = snap();
@@ -2568,16 +2599,25 @@ fn revoke_asks_twice_and_enter_on_either_changes_nothing() {
 fn as_root_the_menu_shows_only_the_server_area() {
     let mut r = Rig::start(root_snap());
     let screen = r.screen();
-    assert!(screen.contains("Server") && screen.contains("Du bist als root angemeldet"));
-    for gone in ["Agenten", "Firma", "Flotte", "Anmelden", "Version"] {
-        assert!(!screen.contains(gone), "{gone}: {screen}");
+    assert!(
+        screen.contains("Dieser Computer") && screen.contains("als root gestartet"),
+        "{screen}"
+    );
+    let list_only = screen
+        .lines()
+        .map(|l| l.chars().take(41).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    for gone in ["Agenten", "Konto", "Übersicht", "Wave", "Apps"] {
+        assert!(!list_only.contains(gone), "{gone}: {screen}");
     }
-    // Down only reaches "Beenden"; the one area is the server
     open_area(&mut r, 0);
     assert!(matches!(r.app.top(), Screen::Server { .. }));
     assert!(r.calls().is_empty());
 }
-
 // ------------------------------------------------------------------ "Agent hinzufügen": three ways
 
 #[test]
@@ -2648,7 +2688,7 @@ fn found_programs_come_first_and_enter_alone_gets_to_the_sign_in() {
 
 #[test]
 fn the_ordinary_way_is_six_enters_from_the_start_page_to_a_connected_agent() {
-    let mut r = Rig::start(snap());
+    let mut r = Rig::on_agents(snap());
     r.world.sign_in_makes = Some("ops-bot".into());
     // Agenten, Agent hinzufügen, mitbringen: with exactly one program here the question which one is skipped
     r.keys(&[E, E, E]);
@@ -2682,7 +2722,7 @@ fn the_ordinary_way_is_six_enters_from_the_start_page_to_a_connected_agent() {
 
 #[test]
 fn esc_from_a_skipped_program_question_goes_back_to_the_ways() {
-    let mut r = Rig::start(snap());
+    let mut r = Rig::on_agents(snap());
     r.keys(&[E, E, E]);
     r.press(Key::Esc);
     assert!(matches!(r.app.top(), Screen::Add(a) if a.step == AddStep::Way));
@@ -2690,7 +2730,7 @@ fn esc_from_a_skipped_program_question_goes_back_to_the_ways() {
 
 #[test]
 fn a_sign_in_that_failed_still_waits_for_enter_so_the_message_can_be_read() {
-    let mut r = Rig::start(snap());
+    let mut r = Rig::on_agents(snap());
     r.world.interactive_code = 1;
     r.keys(&[E, E, E, E, E]);
     assert_eq!(r.term.pauses, vec![true]);
@@ -2707,11 +2747,10 @@ fn the_plain_start_page_shows_the_same_areas_in_german_and_in_english() {
         assert!(de.contains(text), "{text}: {de}");
     }
     assert!(de.contains("noch keiner verbunden") && de.contains("nicht angemeldet"));
-    // the full screen reads the same rows
-    let full = Rig::start(s.clone()).screen();
+    // the plain page reads the rows of `start::summary`
     for a in super::start::AREAS {
         let row = super::start::summary(a, &s, None, Lang::De);
-        assert!(de.contains(&row) && full.contains(&row), "{row}");
+        assert!(de.contains(&row), "{row}");
     }
     let en = render_start(&s, None, Lang::En);
     for text in ["Agents", "Server", "Company", "Fleet", "Sign in", "Tool"] {
@@ -2778,8 +2817,8 @@ fn info() -> crate::agent::signin::Info {
     crate::agent::signin::Info {
         account: "https://account.test".into(),
         wave: "https://wave.test".into(),
-        person: "Ada Beispiel".into(),
-        company: "Acme GmbH".into(),
+        person: "Sam".into(),
+        company: "Example Co".into(),
         expires_at: "2099-01-01T00:00:00Z".into(),
         renewable: true,
     }
@@ -2803,7 +2842,7 @@ fn signed_in_snap() -> Snapshot {
 fn nobody_signed_in_the_cursor_waits_on_anmelden_and_one_enter_signs_in() {
     let mut r = Rig::start(signed_out_snap());
     let screen = r.screen();
-    assert!(screen.contains("› Anmelden"), "{screen}");
+    assert!(screen.contains("› Konto"), "{screen}");
     assert!(screen.contains("nicht angemeldet"), "{screen}");
     r.world.login_makes = Some(info());
     // the whole sign-in from the start page: this one key
@@ -2812,7 +2851,7 @@ fn nobody_signed_in_the_cursor_waits_on_anmelden_and_one_enter_signs_in() {
     // a sign-in that worked has nothing to read: the menu comes straight back, with the status line changed
     assert_eq!(r.term.pauses, [false]);
     let screen = r.screen();
-    assert!(screen.contains("angemeldet · Acme GmbH"), "{screen}");
+    assert!(screen.contains("angemeldet · Example Co"), "{screen}");
     assert!(screen.contains("Angemeldet."), "{screen}");
     assert!(is_start(&r));
 }
@@ -2832,11 +2871,10 @@ fn a_sign_in_that_did_not_work_waits_for_enter_and_says_so() {
 fn signed_in_the_start_page_shows_the_company_and_the_company_page_reads_it() {
     let mut r = Rig::start(signed_in_snap());
     let screen = r.screen();
-    assert!(screen.contains("angemeldet · Acme GmbH"), "{screen}");
-    assert!(screen.contains("Ada Beispiel"), "{screen}");
+    assert!(screen.contains("angemeldet · Example Co"), "{screen}");
     // the cursor stays on the first area when somebody is signed in
-    assert!(screen.contains("› Agenten"), "{screen}");
-    r.world.capture_lines = vec!["Firma: Acme GmbH".into(), "Mitglieder: 12".into()];
+    assert!(screen.contains("› Übersicht"), "{screen}");
+    r.world.capture_lines = vec!["Firma: Example Co".into(), "Mitglieder: 12".into()];
     open_area(&mut r, 2);
     assert_eq!(r.calls(), ["capture company show"]);
     assert!(
@@ -2845,6 +2883,9 @@ fn signed_in_the_start_page_shows_the_company_and_the_company_page_reads_it() {
     );
     let screen = r.screen();
     assert!(screen.contains("Mitglieder: 12"), "{screen}");
+    // one step back: the overview page, then the home page
+    r.press(Key::Esc);
+    assert!(!is_start(&r));
     r.press(Key::Esc);
     assert!(is_start(&r));
 }
@@ -2852,8 +2893,8 @@ fn signed_in_the_start_page_shows_the_company_and_the_company_page_reads_it() {
 #[test]
 fn the_company_page_without_a_sign_in_offers_the_sign_in_with_enter() {
     let mut r = Rig::start(signed_out_snap());
-    r.press(Key::Up).press(Key::Up);
-    r.press(E);
+    // the company is the first entry of the overview page
+    r.press(Key::Home).press(E).press(E);
     let screen = r.screen();
     assert!(
         screen.contains("Dafür musst du dich einmal anmelden"),
@@ -2871,8 +2912,8 @@ fn signed_in_the_sign_in_page_offers_signing_in_again_and_a_question_before_sign
     open_area(&mut r, 4);
     let screen = r.screen();
     for t in [
-        "Ada Beispiel",
-        "Acme GmbH",
+        "Sam",
+        "Example Co",
         "2099-01-01",
         "Neu anmelden",
         "Abmelden …",
@@ -2907,7 +2948,7 @@ fn an_expired_sign_in_says_so_and_enter_signs_in_again() {
     let mut r = Rig::start(s);
     let screen = r.screen();
     assert!(screen.contains("Anmeldung abgelaufen"), "{screen}");
-    assert!(screen.contains("› Anmelden"), "{screen}");
+    assert!(screen.contains("› Konto"), "{screen}");
     r.press(E);
     assert_eq!(r.calls(), ["interactive login"]);
 }
@@ -2918,18 +2959,18 @@ fn as_root_the_cursor_stays_where_it_was_and_the_sign_in_is_not_offered() {
         sign_in: crate::agent::signin::State::SignedOut,
         ..root_snap()
     });
-    assert!(r.screen().contains("› Server"), "{}", r.screen());
+    assert!(r.screen().contains("› Dieser Computer"), "{}", r.screen());
 }
 
 #[test]
 fn the_plain_start_page_shows_the_sign_in_state_like_the_full_screen() {
     use crate::agent::menu::{Lang, render_start};
     let signed_in = render_start(&signed_in_snap(), None, Lang::De);
-    assert!(signed_in.contains("angemeldet · Acme GmbH"), "{signed_in}");
-    assert!(signed_in.contains("Ada Beispiel"), "{signed_in}");
+    assert!(signed_in.contains("angemeldet · Example Co"), "{signed_in}");
+    assert!(signed_in.contains("Sam"), "{signed_in}");
     assert!(signed_in.contains("stonewave fleet"), "{signed_in}");
     let en = render_start(&signed_in_snap(), None, Lang::En);
-    assert!(en.contains("signed in · Acme GmbH"), "{en}");
+    assert!(en.contains("signed in · Example Co"), "{en}");
     assert!(!en.contains("angemeldet"), "{en}");
     let out = render_start(&signed_out_snap(), None, Lang::De);
     assert!(out.contains("  nicht angemeldet\n"), "{out}");
@@ -2940,7 +2981,7 @@ fn the_plain_start_page_shows_the_sign_in_state_like_the_full_screen() {
     );
     // what the full screen says on its status line is what the plain page says
     let r = Rig::start(signed_in_snap());
-    assert!(r.screen().contains("angemeldet · Acme GmbH"));
+    assert!(r.screen().contains("angemeldet · Example Co"));
 }
 
 // ------------------------------------------------------------------ the fleet page
@@ -3003,7 +3044,7 @@ fn the_start_page_says_how_the_fleet_is_in_one_line() {
     let fx = r.app.first_effects();
     r.run(fx);
     let s = r.screen();
-    assert!(s.contains("3 Agenten · 1 aktiv · 2 Freigaben offen"), "{s}");
+    assert!(s.contains("3 Agenten · 1 aktiv · 2 Freigaben"), "{s}");
     // the server lacks the routes
     let mut r = fleet_rig(Err(FleetErr::Unavailable));
     let fx = r.app.first_effects();
@@ -3056,7 +3097,9 @@ fn the_fleet_page_lists_agents_and_approvals_and_enter_shows_the_link_and_opens_
         "{:?}",
         r.calls()
     );
-    // one step back at a time
+    // one step back at a time: the overview page, then the home page
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Area { .. }));
     r.press(Key::Esc);
     assert!(is_start(&r));
 }
@@ -3096,7 +3139,7 @@ fn the_fleet_page_on_a_server_without_the_routes_is_one_sentence_and_nothing_to_
     );
     r.press(E);
     assert!(matches!(r.app.top(), Screen::Fleet { .. }));
-    r.press(Key::Esc);
+    r.press(Key::Esc).press(Key::Esc);
     assert!(is_start(&r));
     // any other failure is its own sentence
     let mut r = fleet_rig(Err(FleetErr::Other(
@@ -3112,8 +3155,8 @@ fn the_fleet_page_on_a_server_without_the_routes_is_one_sentence_and_nothing_to_
 #[test]
 fn the_fleet_page_without_a_sign_in_offers_the_sign_in_and_reads_nothing() {
     let mut r = Rig::start(signed_out_snap());
-    r.press(Key::Up);
-    r.press(E);
+    // the fleet is the second entry of the overview page
+    r.press(Key::Home).press(E).press(Key::Down).press(E);
     let s = r.screen();
     assert!(s.contains("Dafür musst du dich einmal anmelden"), "{s}");
     assert!(r.calls().is_empty());
@@ -3144,7 +3187,7 @@ fn a_failed_fleet_read_waits_a_minute_and_a_key_or_opening_the_page_tries_at_onc
     // opening the page again reads at once even in the middle of a wait
     r.press(Key::Esc);
     r.app.fleet_wait = FLEET_RETRY_TICKS;
-    assert!(matches!(r.app.top(), Screen::Start { cursor: 3 }));
+    assert!(matches!(r.app.top(), Screen::Area { .. }));
     r.press(E);
     assert!(matches!(r.app.top(), Screen::Fleet { .. }));
     assert_eq!(r.app.fleet_wait, 0);
@@ -3240,8 +3283,9 @@ fn fleet_calls(r: &Rig) -> usize {
 }
 
 /// Down three times and Enter on the start page: the fleet page.
-const TO_FLEET: [Key; 4] = [Key::Down, Key::Down, Key::Down, Key::Enter];
-const TO_COMPANY: [Key; 3] = [Key::Down, Key::Down, Key::Enter];
+// the company and the fleet are the entries of the overview page: the first area, then the first or the second entry
+const TO_FLEET: [Key; 3] = [Key::Enter, Key::Down, Key::Enter];
+const TO_COMPANY: [Key; 2] = [Key::Enter, Key::Enter];
 
 fn script(at: u64, keys: &[Key]) -> Vec<(u64, Key)> {
     keys.iter()
@@ -3259,6 +3303,8 @@ fn a_wave_that_never_answers_leaves_the_keys_working_says_so_after_the_limit_and
     // after the limit: back to the start page, then q
     keys.push((1000, Key::Esc));
     keys.push((1060, Key::Char('q')));
+    // one level up (the overview page) is not the end: q again
+    keys.push((1075, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     let t0 = Instant::now();
     super::run_loop_timed(
@@ -3295,6 +3341,8 @@ fn a_wave_that_answers_late_shows_the_fleet_afterwards() {
     let mut keys = script(30, &TO_FLEET);
     keys.push((1600, Key::Esc));
     keys.push((1660, Key::Char('q')));
+    // one level up (the overview page) is not the end: q again
+    keys.push((1675, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     // Wave answers well after the limit has passed
     let late = std::thread::spawn(move || {
@@ -3349,10 +3397,12 @@ fn the_company_page_never_freezes_and_esc_stops_the_command() {
     let mut r = Rig::start(signed_in_snap());
     let (release, gate) = std::sync::mpsc::channel();
     r.world.capture_gate = Some(gate);
-    r.world.capture_lines = vec!["Firma: Acme GmbH".into()];
+    r.world.capture_lines = vec!["Firma: Example Co".into()];
     let mut keys = script(30, &TO_COMPANY);
     keys.push((400, Key::Esc)); // gives up waiting
     keys.push((600, Key::Char('q')));
+    // one level up (the overview page) is not the end: q again
+    keys.push((615, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     super::run_loop_timed(
         &mut r.app,
@@ -3364,11 +3414,7 @@ fn the_company_page_never_freezes_and_esc_stops_the_command() {
     );
     assert!(term.said(0, 400, "Die Firma wird gelesen"));
     // Esc ended the wait at once: the page is the start page again, and the command was stopped through its flag
-    assert!(
-        term.said(400, END, "Was möchtest du tun?"),
-        "{:?}",
-        term.frames.last()
-    );
+    assert!(term.said(400, END, "Bereiche"), "{:?}", term.frames.last());
     assert!(r.world.capture_stopped.load(Ordering::SeqCst));
     assert!(r.app.quit);
     drop(release);
@@ -3407,6 +3453,8 @@ fn the_company_page_says_so_after_the_limit_and_stops_the_command() {
     r.world.capture_gate = Some(gate);
     let mut keys = script(30, &TO_COMPANY);
     keys.push((1000, Key::Char('q')));
+    // one level up (the overview page) is not the end: q again
+    keys.push((1015, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     super::run_loop_timed(
         &mut r.app,
@@ -3428,10 +3476,12 @@ fn the_company_answer_arrives_while_the_menu_is_drawing() {
     let mut r = Rig::start(signed_in_snap());
     let (release, gate) = std::sync::mpsc::channel();
     r.world.capture_gate = Some(gate);
-    r.world.capture_lines = vec!["Firma: Acme GmbH".into()];
+    r.world.capture_lines = vec!["Firma: Example Co".into()];
     let mut keys = script(30, &TO_COMPANY);
     keys.push((800, Key::Esc));
     keys.push((850, Key::Char('q')));
+    // one level up (the overview page) is not the end: q again
+    keys.push((865, Key::Char('q')));
     let mut term = TimedTerm::new(&keys);
     let answer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
@@ -3446,7 +3496,7 @@ fn the_company_answer_arrives_while_the_menu_is_drawing() {
         long_clocks(),
     );
     answer.join().unwrap();
-    assert!(term.said(0, END, "Acme GmbH"), "{:?}", term.frames.last());
+    assert!(term.said(0, END, "Example Co"), "{:?}", term.frames.last());
     assert!(!r.world.capture_stopped.load(Ordering::SeqCst));
 }
 
@@ -3550,40 +3600,48 @@ fn snap_on(os: Os, server: super::start::ServerState) -> Snapshot {
 }
 
 #[test]
-fn the_tagline_names_all_of_stonewave_and_not_only_wave() {
-    assert_eq!(crate::agent::words::TAGLINE, "Dein Stonewave-Werkzeug");
-    let r = Rig::start(snap());
-    let screen = page(&r);
-    assert!(screen.contains("Dein Stonewave-Werkzeug"), "{screen}");
-    assert!(!screen.contains("Werkzeug für Wave"), "{screen}");
-}
-
-#[test]
-fn the_server_row_names_the_computer_on_each_platform() {
+fn the_computer_row_names_the_computer_on_each_platform() {
     use super::start::ServerState::NotSetUp;
-    let row = |os| {
+    let detail = |os| {
         let r = Rig::start(snap_on(os, NotSetUp));
         let screen = page(&r);
+        // the line under the title of the right-hand side
         screen
             .lines()
-            .find(|l| l.contains("Server"))
+            .find(|l| l.contains("Linux-Server") || l.contains("Windows-PC") || l.contains("· box"))
             .unwrap_or_else(|| panic!("{screen}"))
-            .trim()
             .to_owned()
     };
-    let windows = row(Os::Windows);
-    assert!(windows.contains("dieser Rechner · Windows-PC"), "{windows}");
-    assert!(!windows.contains("nicht eingerichtet"), "{windows}");
-    let mac = row(Os::Mac);
-    assert!(mac.contains("dieser Rechner · Mac"), "{mac}");
-    assert!(!mac.contains("nicht eingerichtet"), "{mac}");
-    let linux = row(Os::Linux);
+    // (the cursor is on the overview; the computer's own line is on its row of the list)
+    let list = |os| {
+        let r = Rig::start(snap_on(os, NotSetUp));
+        page(&r)
+            .lines()
+            .find(|l| l.contains("Dieser Computer"))
+            .unwrap()
+            .to_owned()
+    };
+    let _ = detail;
     assert!(
-        linux.contains("dieser Rechner · nicht eingerichtet"),
-        "{linux}"
+        list(Os::Windows).contains("○ nicht verbunden"),
+        "{}",
+        list(Os::Windows)
     );
+    assert!(list(Os::Mac).contains("Mac"), "{}", list(Os::Mac));
+    assert!(!list(Os::Mac).contains("nicht eingerichtet"));
+    assert!(
+        list(Os::Linux).contains("○ nicht eingerichtet"),
+        "{}",
+        list(Os::Linux)
+    );
+    // the plain page keeps its words
+    let plain = |os| {
+        crate::agent::menu::render_start(&snap_on(os, NotSetUp), None, crate::agent::menu::Lang::De)
+    };
+    assert!(plain(Os::Windows).contains("dieser Rechner · Windows-PC"));
+    assert!(plain(Os::Mac).contains("dieser Rechner · Mac"));
+    assert!(plain(Os::Linux).contains("dieser Rechner · nicht eingerichtet"));
 }
-
 #[test]
 fn a_set_up_server_keeps_its_state_whatever_the_platform() {
     use super::start::{ServerState, summary};
@@ -3612,14 +3670,18 @@ fn last_line(r: &Rig) -> String {
 
 #[test]
 fn every_page_ends_with_a_key_hint_that_is_true_there() {
-    // the start page: q and Esc leave the menu
+    // the home page: q and Esc leave the menu
     let mut r = Rig::start(snap());
-    assert_eq!(last_line(&r), "↑↓ wählen · Enter öffnen · q beenden");
+    assert_eq!(
+        last_line(&r),
+        "↑↓ wählen   Enter öffnen   / suchen   ? Hilfe   q beenden"
+    );
     r.press(Key::Char('q'));
-    assert!(r.app.quit, "q does leave from the start page");
+    assert!(r.app.quit, "q does leave from the home page");
 
     // every page below it: the hint says Esc or q goes back, and both do
-    for (i, name) in AREA_NAMES.iter().enumerate() {
+    let names = ["agents", "server", "company", "fleet", "sign-in", "tool"];
+    for (i, name) in names.iter().enumerate() {
         for back in [Key::Esc, Key::Char('q')] {
             let mut r = Rig::start(snap());
             open_area(&mut r, i);
@@ -3629,33 +3691,45 @@ fn every_page_ends_with_a_key_hint_that_is_true_there() {
                 "{name}: the hint on its page: {hint}"
             );
             assert!(!hint.contains("beenden"), "{name}: {hint}");
+            // company and fleet lie above the overview page: that is the one level back
             r.press(back);
-            assert!(is_start(&r), "{name}: {back:?} goes back to the start page");
+            if i == 2 || i == 3 {
+                assert!(
+                    matches!(r.app.top(), Screen::Area { .. }),
+                    "{name}: {:?}",
+                    r.app.top()
+                );
+                r.press(back);
+            }
+            assert!(is_start(&r), "{name}: {back:?} goes back to the home page");
             assert!(!r.app.quit);
         }
     }
 }
-
 #[test]
 fn the_selected_row_is_bold_in_the_accent_colour_and_marked() {
     let r = Rig::start(snap());
-    let coloured = view::render(&r.app, 100, 40, ColorMode::TrueColor, 0.0).join("\n");
+    let coloured = view::render(&r.app, 100, 40, ColorMode::TrueColor, 0.0).join(
+        "
+",
+    );
     let first = coloured
         .lines()
-        .find(|l| l.contains("Agenten") && l.contains("›"))
+        .find(|l| l.contains("Übersicht") && l.contains("›"))
         .expect("the selected row");
-    // bold (\x1b[1m) and the accent colour on the label and the summary, not only on the arrow
-    assert!(first.matches("\x1b[1m").count() >= 3, "{first:?}");
+    // bold ([1m) and the accent colour on the name, not only on the arrow
+    assert!(first.matches("[1m").count() >= 2, "{first:?}");
     let other = coloured
         .lines()
-        .find(|l| l.contains("Firma"))
+        .find(|l| l.contains("Agenten") && l.contains('○'))
         .expect("another row");
-    assert!(!other.contains("\x1b[1m"), "{other:?}");
+    // the list column only: the right-hand pane has its own bold
+    let list_part = other.split('│').nth(1).unwrap_or_default();
+    assert!(!list_part.contains("[1m"), "{other:?}");
 }
-
 #[test]
 fn the_agents_page_lists_what_was_found_under_the_nothing_connected_sentence() {
-    let mut r = Rig::start(snap());
+    let mut r = Rig::on_agents(snap());
     r.press(E);
     let screen = page(&r);
     let nothing = screen.find("Noch kein Agent verbunden.").expect(&screen);
@@ -3680,43 +3754,11 @@ fn the_agents_page_without_agents_found_still_says_nothing_is_connected() {
         e.found = false;
         e.version = None;
     }
-    let mut r = Rig::start(s);
+    let mut r = Rig::on_agents(s);
     r.press(E);
     let screen = page(&r);
     assert!(screen.contains("Noch kein Agent verbunden."), "{screen}");
     assert_eq!(screen.matches("nicht gefunden").count(), 3, "{screen}");
-}
-
-#[test]
-fn the_big_banner_is_only_on_the_start_page() {
-    let big = |r: &Rig| {
-        view::render(&r.app, 100, 40, ColorMode::None, 0.0)
-            .iter()
-            .filter(|l| !l.trim().is_empty())
-            .take(7)
-            .count()
-            >= 7
-            && page(r).contains("Dein Stonewave-Werkzeug")
-    };
-    let r = Rig::start(snap());
-    assert!(big(&r), "{}", page(&r));
-    for (i, name) in AREA_NAMES.iter().enumerate() {
-        let mut r = Rig::start(snap());
-        open_area(&mut r, i);
-        let screen = page(&r);
-        assert!(
-            !screen.contains("Dein Stonewave-Werkzeug"),
-            "{name}: {screen}"
-        );
-        let first = screen.lines().next().unwrap_or_default();
-        assert!(
-            first.contains("stonewave") && first.contains(&format!("· {name}")),
-            "{name}: one line header: {first}"
-        );
-    }
-    // the agents page opened first (`stonewave agents`) is a page below the start page too
-    let r = Rig::with(snap());
-    assert!(!page(&r).contains("Dein Stonewave-Werkzeug"));
 }
 
 // ------------------------------------------------------------------ the server area is calm off Linux (M-cli-007 D)
@@ -3816,15 +3858,15 @@ fn the_server_row_of_a_pc_says_whether_it_is_online_in_both_screens_and_language
         ),
     ] {
         let s = pc_snap(brief);
-        // the full screen
+        // the full screen: the row of the computer says the word of the PC's line (read from its files)
         let screen = page(&Rig::start(s.clone()));
         let row = screen
             .lines()
-            .find(|l| l.contains("Server"))
+            .find(|l| l.contains("Dieser Computer"))
             .unwrap_or_else(|| panic!("{screen}"))
-            .trim()
             .to_owned();
-        assert!(row.contains(de), "{row}");
+        let word = super::home::status(&s, crate::actions::Area::ThisComputer, None, Lang::De).word;
+        assert!(row.contains(&word), "{row}");
         assert!(!row.contains("nicht eingerichtet"), "{row}");
         assert!(!screen.contains("Server-Befehle sind für Linux-Server"));
         // the plain page, German and English
@@ -4329,3 +4371,6 @@ fn a_failing_preview_that_is_not_not_here_still_says_so() {
     r.press(E);
     assert!(matches!(r.app.notice, Some((Level::Bad, _))));
 }
+
+#[path = "home_tests.rs"]
+mod home_tests;

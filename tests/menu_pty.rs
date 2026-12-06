@@ -338,7 +338,11 @@ fn rig() -> (Dir, Dir) {
 
 /// From the start page into "Agenten": the cursor is on "Agent hinzufügen", the first entry of that page.
 fn open_agents(t: &mut Pty) {
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
+    // Übersicht, Konto, Dieser Computer, then Agenten
+    for _ in 0..3 {
+        t.send(DOWN);
+    }
     t.send(ENTER);
     t.expect("Agenten auf diesem Computer");
 }
@@ -364,7 +368,7 @@ fn the_menu_opens_on_a_terminal_and_gives_it_back_on_q_and_on_ctrl_c() {
         t.expect("Beenden");
         // Esc goes back to the start page, which is where the menu ends
         t.send(ESC);
-        t.expect("Was möchtest du tun?");
+        t.expect(HOME);
         t.send(quit);
         assert_eq!(t.finish(), Some(0), "{quit:?}");
         let all = t.everything();
@@ -475,7 +479,7 @@ fn the_whole_wizard_for_an_agent_whose_key_lives_in_the_environment() {
     t.send(ENTER);
     t.expect("Agenten auf diesem Computer");
     t.send("q"); // back to the start page
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
     t.send("q");
     assert_eq!(t.finish(), Some(0));
 
@@ -531,8 +535,11 @@ fn the_main_screen_lists_an_agent_the_wizard_made_and_its_page_offers_what_fits(
     )
     .unwrap();
     let mut t = Pty::spawn(menu(&home, &bin, None), 40, 110);
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
     t.expect("1 verbunden");
+    for _ in 0..3 {
+        t.send(DOWN); // Übersicht, Konto, Dieser Computer, Agenten
+    }
     t.send(ENTER);
     t.expect("demo");
     t.expect("Umgebung DEMO_KEY");
@@ -544,7 +551,7 @@ fn the_main_screen_lists_an_agent_the_wizard_made_and_its_page_offers_what_fits(
     t.send(UP);
     t.send(ESC);
     t.send("q"); // back to the start page
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
     t.send("q");
     assert_eq!(t.finish(), Some(0));
 }
@@ -557,7 +564,7 @@ fn a_term_or_hup_signal_gives_the_terminal_back() {
     for sig in [libc::SIGTERM, libc::SIGHUP] {
         let (home, bin) = rig();
         let mut t = Pty::spawn(menu(&home, &bin, None), 40, 100);
-        t.expect("Was möchtest du tun?");
+        t.expect(HOME);
         // SAFETY: a plain kill of the child this test started.
         unsafe {
             libc::kill(t.child.id() as i32, sig);
@@ -651,7 +658,7 @@ fn handle_account(mut stream: TcpStream, url: &str, bodies: Bodies, polls: Arc<M
                 (
                     200,
                     format!(
-                        r#"{{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc","token_type":"Bearer","expires_in":900,"scope":"agent:connect","company":"acme","company_name":"Acme GmbH","team":"ops","team_name":"Ops","agent":"ops-bot","agent_name":"Ops Bot","engine":"claude-code","wave_url":"{url}"}}"#
+                        r#"{{"access_token":"aaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbb.cccccccccccccc","token_type":"Bearer","expires_in":900,"scope":"agent:connect","company":"acme","company_name":"Example Co","team":"ops","team_name":"Ops","agent":"ops-bot","agent_name":"Ops Bot","engine":"claude-code","wave_url":"{url}"}}"#
                     ),
                 )
             }
@@ -721,7 +728,7 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     t.expect("ops-bot");
     t.expect("ops-bot ist verbunden");
     t.send("q"); // back to the start page
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
     t.send("q");
     assert_eq!(t.finish(), Some(0));
 
@@ -743,7 +750,7 @@ fn the_simple_way_opens_the_browser_and_connects_an_agent_without_asking_for_a_n
     assert!(!t.everything().contains(KEY), "the key is never shown");
 }
 
-// ------------------------------------------------------------------ the start page
+// ------------------------------------------------------------------ the home page
 
 /// The screen as it stands, one line per row, without the empty rows at the end.
 fn shown(t: &mut Pty) -> String {
@@ -754,58 +761,202 @@ fn shown(t: &mut Pty) -> String {
     rows.join("\n")
 }
 
+/// THE REAL-TERMINAL PROOF of the home page: the real binary on a real pseudo-terminal, keys typed as bytes (arrows, Enter, Esc, `/`, text, `?`, F1,
+/// `q`), and what is on the screen checked after each step. It is not a run in Windows Terminal or on a real Mac.
 #[test]
-fn the_start_page_opens_each_area_and_esc_comes_back_in_one_step() {
+fn the_home_page_is_driven_with_real_keys_on_a_real_terminal() {
+    if is_root() {
+        eprintln!("skipped: as root the menu shows only the computer's own area");
+        return;
+    }
+    let (home, bin) = rig();
+    let mut t = Pty::spawn(menu(&home, &bin, None), 30, 100);
+    t.expect(HOME);
+    t.expect("q beenden");
+    let start = shown(&mut t);
+    for word in [
+        "Übersicht",
+        "Konto",
+        "Dieser Computer",
+        "Agenten",
+        "Wave",
+        "kommt",
+        "Das kannst du tun",
+    ] {
+        assert!(start.contains(word), "{word} in:\n{start}");
+    }
+    assert!(
+        start.contains("› Übersicht"),
+        "the cursor starts on the overview:\n{start}"
+    );
+    assert!(
+        start.contains("↑↓ wählen   Enter öffnen   / suchen   ? Hilfe   q beenden"),
+        "{start}"
+    );
+    assert!(
+        start.contains("○ nicht angemeldet"),
+        "the state is a symbol and a word:\n{start}"
+    );
+    // a Linux server has no Apps, Elara or Time; a Mac and a PC have
+    if cfg!(target_os = "linux") {
+        assert!(
+            !start.contains("Elara") && !start.contains("Apps"),
+            "{start}"
+        );
+    } else {
+        assert!(start.contains("Elara") && start.contains("Apps"), "{start}");
+    }
+
+    // arrows: two steps down is "Dieser Computer", and the right-hand side follows without a key
+    t.send(DOWN);
+    t.send(DOWN);
+    t.expect("› Dieser Computer");
+    let computer = shown(&mut t);
+    assert!(computer.contains("Als Befehl: stonewave"), "{computer}");
+
+    // Enter opens the area, Esc is one step back
+    t.send(ENTER);
+    t.expect(if cfg!(target_os = "linux") {
+        "Zugang sperren …"
+    } else {
+        "Server-Befehle sind für Linux-Server"
+    });
+    t.send(ESC);
+    t.expect(HOME);
+    assert!(shown(&mut t).contains("› Dieser Computer"));
+    t.send(DOWN);
+    t.send(ENTER);
+    t.expect("Agenten auf diesem Computer");
+    t.send(ESC);
+    t.expect(HOME);
+
+    // the search: `/`, then "upd", and the twin command on the right, over a dimmed page
+    t.send("/");
+    t.expect("Suchen");
+    t.send("upd");
+    t.expect("› upd_");
+    let search = shown(&mut t);
+    assert!(search.contains("stonewave update --check"), "{search}");
+    assert!(search.contains("Nach Programm-Updates suchen"), "{search}");
+    assert!(
+        t.everything().contains("\x1b[2m"),
+        "the page behind the search is dimmed (faint without colour)"
+    );
+    t.send(ESC);
+    t.expect(HOME);
+    assert!(!shown(&mut t).contains("Suchen"), "Esc closed the search");
+
+    // the help: `?`, and F1 as well
+    t.send("?");
+    t.expect("Hilfe · Startseite");
+    let help = shown(&mut t);
+    assert!(
+        help.contains("Menü beenden") && help.contains("Esc schließt die Hilfe"),
+        "{help}"
+    );
+    t.send(ESC);
+    t.expect(HOME);
+    t.send(F1);
+    t.expect("Hilfe · Startseite");
+    t.send(ESC);
+    t.expect(HOME);
+
+    // q quits on the home page, and the terminal is given back
+    t.send("q");
+    assert_eq!(t.finish(), Some(0));
+    let all = t.everything();
+    assert!(
+        all.contains("\x1b[?1049h") && all.contains("\x1b[?1049l"),
+        "the full screen was taken and given back"
+    );
+    assert!(all.contains("\x1b[?25h"), "with the cursor shown again");
+    assert!(!all.contains('\x07'), "never a bell");
+    assert!(
+        !all.contains("\x1b[38;") && !all.contains("\x1b[48;"),
+        "NO_COLOR: no colour code at all"
+    );
+    if std::env::var_os("STONEWAVE_PRINT_SCREENS").is_some() {
+        eprintln!("=== home (100x30) ===\n{start}\n=== search ===\n{search}\n=== help ===\n{help}");
+    }
+}
+
+#[test]
+fn a_narrow_terminal_gets_one_list_and_english_speaks_english() {
+    if is_root() {
+        return;
+    }
+    let (home, bin) = rig();
+    let mut c = menu(&home, &bin, None);
+    c.arg("--lang").arg("en");
+    let mut t = Pty::spawn(c, 16, 60);
+    t.expect("Areas");
+    let list = shown(&mut t);
+    assert!(!list.contains('┬'), "one list, no second pane:\n{list}");
+    assert!(
+        list.contains("signed out") || list.contains("not signed in"),
+        "{list}"
+    );
+    assert!(list.contains("select") && list.contains("quit"), "{list}");
+    assert!(list.lines().all(|l| l.chars().count() <= 60), "{list}");
+    // Enter opens the detail as a page; Esc is one step back
+    t.send(DOWN);
+    t.send(ENTER);
+    t.expect("Esc back");
+    t.send(ESC);
+    t.expect("Areas");
+    // the search and the help speak English too
+    t.send("/");
+    t.expect("Search");
+    t.send(ESC);
+    t.expect("Areas");
+    t.send("?");
+    t.expect("Help · Home");
+    t.send(ESC);
+    t.expect("Areas");
+    t.send("q");
+    assert_eq!(t.finish(), Some(0));
+}
+
+#[test]
+fn the_home_page_opens_each_area_and_esc_comes_back_in_one_step() {
     if is_root() {
         eprintln!("skipped: as root the menu shows only the server area");
         return;
     }
     let (home, bin) = rig();
     let mut t = Pty::spawn(menu(&home, &bin, None), 36, 100);
-    t.expect("Was möchtest du tun?");
-    t.expect("Werkzeug");
-    let start = shown(&mut t);
-    // (the row to move to, a sentence the page shows); off Linux the Server area is one calm page
-    let areas = [
-        "Agenten auf diesem Computer",
-        if cfg!(target_os = "linux") {
+    t.expect(HOME);
+    // (what only the page of the area at that row shows: the right-hand side of the home page says the same sentences, so the keys of the
+    // page are what proves it was opened); Übersicht, Konto, Dieser Computer, Agenten, Wave, then the rest
+    let linux = cfg!(target_os = "linux");
+    let coming = "Esc zurück";
+    let mut areas = vec![
+        "Enter ausführen",
+        "Dieser Computer hat keinen Schlüsselbund",
+        if linux {
             "Zugang sperren …"
         } else {
             "Server-Befehle sind für Linux-Server"
         },
-        "Dieser Computer hat keinen Schlüsselbund",
-        "Dieser Computer hat keinen Schlüsselbund",
-        "Dieser Computer hat keinen Schlüsselbund",
-        "Hilfe anzeigen",
+        "Agenten auf diesem Computer",
+        "In Wave öffnen",
+        coming,
     ];
-    let mut pages = Vec::new();
+    if !linux {
+        areas.extend([coming, coming, coming]);
+    }
     for (i, sentence) in areas.iter().enumerate() {
         if i > 0 {
             t.send(DOWN);
         }
         t.send(ENTER);
         t.expect(sentence);
-        pages.push(shown(&mut t));
         t.send(ESC);
-        t.expect("Was möchtest du tun?");
+        t.expect(HOME);
     }
-    // every area was entered and left; the start page is where it was
+    // every area was entered and left; the home page is where it was
     t.send("q");
     assert_eq!(t.finish(), Some(0));
-    // for the pull request: the screens as a real terminal showed them (printed when asked for)
-    if std::env::var_os("STONEWAVE_PRINT_SCREENS").is_some() {
-        eprintln!(
-            "=== start page (100x36) ===\n{start}\n=== server area ===\n{}",
-            pages[1]
-        );
-    }
-    assert!(start.contains("Agenten") && start.contains("nicht angemeldet"));
-    if cfg!(target_os = "linux") {
-        assert!(pages[1].contains("Prüfen") && pages[1].contains("braucht root"));
-    } else {
-        assert!(!pages[1].contains("Prüfen"), "{}", pages[1]);
-        assert!(pages[1].contains("Esc oder q zurück"), "{}", pages[1]);
-    }
 }
 
 #[test]
@@ -816,9 +967,10 @@ fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
     }
     let (home, bin) = rig();
     let mut t = Pty::spawn(menu(&home, &bin, None), 36, 100);
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
     t.send(DOWN);
-    t.send(ENTER); // Server
+    t.send(DOWN);
+    t.send(ENTER); // Dieser Computer
     // Not on Linux the server commands have nothing to look at: the area is one calm sentence, no list, no command, and Esc goes back.
     if !cfg!(target_os = "linux") {
         t.expect("Server-Befehle sind für Linux-Server");
@@ -835,7 +987,7 @@ fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
             "{again}"
         );
         t.send(ESC);
-        t.expect("Was möchtest du tun?");
+        t.expect(HOME);
         t.send("q");
         assert_eq!(t.finish(), Some(0));
         return;
@@ -870,7 +1022,7 @@ fn the_server_area_shows_updates_and_logs_as_pages_that_only_read() {
     t.send(ESC);
     t.expect("stonewave server logs");
     t.send(ESC);
-    t.expect("Was möchtest du tun?");
+    t.expect(HOME);
     t.send("q");
     assert_eq!(t.finish(), Some(0));
     if std::env::var_os("STONEWAVE_PRINT_SCREENS").is_some() {
