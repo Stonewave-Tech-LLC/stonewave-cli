@@ -35,7 +35,7 @@ use super::dirs::Dirs;
 use super::key::{Key, read_key_file, scrub};
 use super::state::{self, State};
 use super::wave;
-use crate::actions::{ACTIONS, Action, Reason, human_only_reason};
+use crate::actions::{ACTIONS, Action, NOT_ACTIONS, Reason, human_only_reason};
 use crate::connect::{Account, Curl, Http, tame};
 use crate::lang::Lang;
 
@@ -51,12 +51,9 @@ const MAX_ITEMS: usize = 200;
 /// The three read commands that need a person's sign-in and that an agent does with its own key. Everything else the table marks as people-only
 /// is refused. `account.company` has no MCP tool yet: it answers "not available for agents yet".
 ///
-/// These ids are the only place agent mode looks at besides the table; a test checks that each one is in the table.
+/// These ids are the only place agent mode looks at besides the table; a test checks that each one is in the table and needs a sign-in.
+/// (In the table they are people-only because they read with a person's sign-in; they are not released for agents, only answered differently.)
 pub const OWN_KEY_READS: &[&str] = &["account.whoami", "account.company", "agents.fleet"];
-
-/// Words that are commands of this program but not actions in the table (`banner` plays a demo, `daemon` and `agent-shell` are the service part
-/// of a connected machine). Nothing of that is for an agent.
-const NOT_ACTIONS: &[&str] = &["banner", "daemon", "agent-shell"];
 
 /// What stands before the command and is harmless without one: the plain start page, help and the version.
 const SAFE_BARE_FLAGS: &[&str] = &["--plain", "-h", "--help", "-V", "--version", "--no-anim"];

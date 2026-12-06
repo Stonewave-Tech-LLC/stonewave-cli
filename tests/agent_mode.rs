@@ -128,7 +128,7 @@ fn wave(
             let payload = match tool.as_str() {
                 "whoami" => {
                     let mut agent = json!({
-                        "id": "00000000-0000-4000-8000-0000000000aa", "key": "agent-demo", "name": "Grok (test)",
+                        "id": "00000000-0000-4000-8000-0000000000aa", "key": "agent-demo", "name": "Example Agent",
                         "engine": "external", "unit_id": "u-ops", "status": "active", "purpose": null,
                     });
                     agent["owner_member_id"] = owner.map_or(Value::Null, |o| json!(o));
@@ -137,7 +137,7 @@ fn wave(
                         "agent": agent })
                 }
                 "agents" => json!({ "items": [
-                    { "id": "a-1", "name": "Maxwell", "label": "Maxwell", "engine": "managed", "status": "active",
+                    { "id": "a-1", "name": "Helper Agent", "label": "Helper Agent", "engine": "managed", "status": "active",
                       "purpose": null, "owner": null, "team": { "unit_id": "u-ops", "name": "Ops" },
                       "reachable": true, "last_seen_at": null,
                       "shared_rooms": [ { "id": "r-1", "name": "Ops", "kind": "team" } ] } ] }),
@@ -189,7 +189,7 @@ fn whoami_with_the_key_in_the_environment_goes_over_mcp_with_that_key_only() {
     let v = json_of(&out);
     assert_eq!(v["schema"], "stonewave.whoami/2");
     assert_eq!(v["as"], "agent");
-    assert_eq!(v["agent"]["name"], "Grok (test)");
+    assert_eq!(v["agent"]["name"], "Example Agent");
     assert_eq!(v["company"]["slug"], "acme");
     assert!(!stdout(&out).contains("wak_") && !stderr(&out).contains("wak_"));
     let log = server.join().unwrap();
@@ -214,7 +214,7 @@ fn fleet_with_a_named_agent_reads_its_key_file_and_calls_whoami_then_agents() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let v = json_of(&out);
     assert_eq!(v["schema"], "stonewave.fleet/2");
-    assert_eq!(v["agents"][0]["name"], "Maxwell");
+    assert_eq!(v["agents"][0]["name"], "Helper Agent");
     assert_eq!(v["approvals"]["available"], false);
     let log = server.join().unwrap();
     let tools: Vec<String> = log

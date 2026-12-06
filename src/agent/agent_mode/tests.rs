@@ -28,7 +28,7 @@ fn tool_answer(payload: &Value) -> String {
 
 fn me_payload(owner: Option<Value>) -> Value {
     let mut agent = json!({
-        "id": "11111111-2222-4333-8444-555555555555", "key": "agent-demo", "name": "Grok (Mac)",
+        "id": "11111111-2222-4333-8444-555555555555", "key": "agent-demo", "name": "Example Agent",
         "engine": "external", "unit_id": "u-ops", "status": "active", "purpose": "reads the board",
     });
     if let Some(o) = owner {
@@ -43,12 +43,12 @@ fn me_payload(owner: Option<Value>) -> Value {
 
 fn agents_payload() -> Value {
     json!({ "items": [
-        { "id": "a-1", "name": "Maxwell", "label": "Maxwell", "engine": "managed", "status": "active",
+        { "id": "a-1", "name": "Helper Agent", "label": "Helper Agent", "engine": "managed", "status": "active",
           "purpose": null, "owner": null, "team": { "unit_id": "u-ops", "name": "Ops" },
           "reachable": true, "last_seen_at": "2026-12-05T10:00:00Z",
           "shared_rooms": [ { "id": "r-1", "name": "Ops", "kind": "team" } ] },
-        { "id": "a-2", "name": "Grok", "label": "Grok · Neo", "engine": "external", "status": "active",
-          "purpose": "notes", "owner": { "member_id": "m-1", "name": "Neo" },
+        { "id": "a-2", "name": "Example Agent", "label": "Example Agent · Sam", "engine": "external", "status": "active",
+          "purpose": "notes", "owner": { "member_id": "m-1", "name": "Sam" },
           "team": { "unit_id": "u-ops", "name": "Ops" }, "reachable": false, "last_seen_at": null,
           "shared_rooms": [] },
     ] })
@@ -373,7 +373,7 @@ fn whoami_in_agent_mode_asks_the_mcp_tool_with_the_agents_own_key() {
     let v = one_line_json(&out);
     assert_eq!(v["schema"], "stonewave.whoami/2");
     assert_eq!(v["as"], "agent");
-    assert_eq!(v["agent"]["name"], "Grok (Mac)");
+    assert_eq!(v["agent"]["name"], "Example Agent");
     assert_eq!(v["agent"]["kind"], "own");
     assert_eq!(v["company"]["slug"], "acme");
     assert_eq!(v["team"]["id"], "u-ops");
@@ -404,7 +404,7 @@ fn whoami_text_says_it_is_the_agents_view_in_both_languages() {
         let (code, out, _) = done(rig.run(&["whoami"], &Source::Ambient, lang));
         assert_eq!(code, 0);
         assert!(
-            out.contains(want) && out.contains("Grok (Mac)") && out.contains("Acme GmbH"),
+            out.contains(want) && out.contains("Example Agent") && out.contains("Acme GmbH"),
             "{out}"
         );
     }
@@ -427,7 +427,7 @@ fn fleet_in_agent_mode_uses_the_agents_tool_and_says_what_is_narrower() {
     assert_eq!(v["agents"].as_array().unwrap().len(), 2);
     assert_eq!(v["agents"][0]["kind"], "wave");
     assert_eq!(v["agents"][1]["kind"], "own");
-    assert_eq!(v["agents"][1]["owner"]["name"], "Neo");
+    assert_eq!(v["agents"][1]["owner"]["name"], "Sam");
     assert_eq!(v["agents"][0]["shared_rooms"][0]["name"], "Ops");
     assert_eq!(v["approvals"]["available"], false);
     assert!(v["narrower"].as_array().unwrap().len() == 2);
@@ -458,7 +458,7 @@ fn fleet_text_names_the_limits_in_german_and_english() {
         .with_env(KEY_VAR, KEY);
         let (_, out, _) = done(rig.run(&["fleet"], &Source::Ambient, lang));
         assert!(out.contains(want), "{out}");
-        assert!(out.contains("Maxwell") && out.contains("Grok · Neo"));
+        assert!(out.contains("Helper Agent") && out.contains("Example Agent · Sam"));
     }
 }
 
@@ -718,7 +718,9 @@ fn agent_mode_has_no_path_to_the_persons_sign_in() {
 }
 
 #[test]
-fn a_person_signed_in_on_this_machine_is_never_used_and_never_a_fallback() {
+fn requests_carry_only_the_agent_key_whatever_a_fake_keychain_holds() {
+    // This proves little on its own: agent mode cannot even name a vault, so a fake one is only a witness that its content never shows up
+    // in a request or an answer. The real guard is the source scan above and the binary tests in tests/agent_mode.rs.
     use crate::agent::vault::{MemVault, Vault};
     // a whole person's sign-in sits in the keychain (a fake one) ...
     let vault = MemVault::new();
