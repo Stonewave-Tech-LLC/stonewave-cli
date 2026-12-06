@@ -99,7 +99,7 @@ not run on this machine; each one has:
 | `needs` | `none`, `sign_in` (a person signed in with `stonewave login`), `root` (a Linux server) or `agent_key` (an agent connected on this computer) |
 | `human_only` | for people only. **True unless the action was released on purpose, or is `agent_self`.** Agent mode refuses it (see "Agent mode" below) |
 | `human_only_group` | when `human_only`: the group (`sign_in_security`, `mandates`, ...) or `not_released`; `null` otherwise |
-| `agent_self` | `true` for the three reads an agent answers with its own key (`account.whoami`, `account.company`, `agents.fleet`); for these `human_only` is `false` and `human_only_group` is `null` in this list, because agent mode serves them rather than refusing them. `false` for everything else |
+| `agent_self` | `true` for the three reads an agent answers with its own key (`account.whoami`, `account.company`, `agents.fleet`); the `json` column of these entries names the schema a person gets (`/1`), an agent gets `stonewave.whoami/2`, `stonewave.company/2`, `stonewave.fleet/2` (see "Agent mode" below); for these `human_only` is `false` and `human_only_group` is `null` in this list, because agent mode serves them rather than refusing them. `false` for everything else |
 | `risky` | the menu asks before it acts |
 | `state` | `available`, or `coming` for an announced area that has one placeholder and no command |
 | `available_here` | this system can run it now |
@@ -132,8 +132,8 @@ the agent's rights and are narrower than a person's view:
 | command | MCP tool | schema in agent mode | what is narrower |
 |---|---|---|---|
 | `whoami --json` | `whoami` | `stonewave.whoami/2` | an agent and its team, not a person (no role, no `expires_at`) |
-| `fleet --json` | `whoami`, then `agents` | `stonewave.fleet/2` | only agents in rooms the agent shares, not the whole fleet; no list of open approvals (no tool lists them) |
-| `company show --json` | none yet | `stonewave.company/1` with `"applicable": false` | not available for agents yet: Wave offers no tool for the company, its units or its members |
+| `fleet --json` | `whoami`, then `agents`, then `approvals` | `stonewave.fleet/2` | only agents in rooms the agent shares, not the whole fleet; open approvals only when Wave offers the `approvals` tool to agents, else `"approvals": {"available": false}` |
+| `company show --json` | `whoami`, then `company` (and `units`, when `company` has no `units` of its own) | `stonewave.company/2` | what Wave tells an agent: a field Wave does not send is `null` and named in `missing` |
 
 `stonewave.whoami/2` (agent mode only; a person still gets `/1`, unchanged): `schema`, `"as": "agent"`, `agent` {`id`, `key`, `name`, `kind` (`wave`, `own`,
 `hosted`), `status`, `purpose`}, `team` {`id`}, `company` {`id`, `name`, `slug`} and `"personal": false`. A reader that handles both people and agents
@@ -142,8 +142,22 @@ branches on `schema` (or on `as`, which `/1` does not have).
 `stonewave.fleet/2` (agent mode only; a person still gets `/1`): `schema`, `"as": "agent"`, `"scope": "shared_rooms"`, `agents` [{`id`, `name`, `label`
 (`Example Agent · Sam` for a person's own agent), `kind`, `status`, `purpose`, `reachable`, `owner` {`name`} or `null`, `team` {`id`, `name`}, `last_seen_at`,
 `shared_rooms` [{`id`, `name`, `kind`}]}], `approvals` {`"available": false`, `"reason": "no_tool_for_agents"`} and `narrower` (the list of what is narrower
-than a person's fleet: `agents_in_shared_rooms_only`, `approvals_not_listed`). The agent itself is not in the list. The text for people says the same in
+than a person's fleet: `agents_in_shared_rooms_only`, and `approvals_not_listed` while `approvals` is not available). The agent itself is not in the list. The text for people says the same in
 words.
+
+`approvals` is read only (no decide, no token) and has two shapes. The program asks the `approvals` tool once per `fleet`; Wave's answer "unknown tool" means it does not
+offer it (yet) to agents, so this program works before and after Wave has it, without asking `tools/list`:
+
+- `{"available": false, "reason": "no_tool_for_agents"}`: Wave offers no such tool to this agent; `"reason": "refused_by_wave"`: Wave refused the tool (`forbidden` or `not_found`); `"reason": "wave_error"`: Wave reported any other error from the tool (`internal_error`, `result_too_large`, ...): a fault, not a decision, and the text says "Freigaben: Wave hat gerade einen Fehler gemeldet" / "Approvals: Wave reported an error". In all three cases `fleet` still exits `0`, because the agents part stands. A lost connection, a rejected key or a malformed answer from the tool still fail the whole command (`1`).
+- `{"available": true, "open": n, "items": [{"id", "title", "status", "action", "created_at", "url"}]}`: `url` is a web link, or `null` while Wave has no link to a single
+  card. A link that is not `http(s)` or is longer than 400 characters is `null` too: a link is never cut. In the text, an item without a link says "in Wave öffnen" / "open in Wave"; `null` is never printed.
+
+`stonewave.company/2` (agent mode only; a person still gets `/1`): `schema`, `"as": "agent"`, `id`, `name`, `slug` (or `null`), `modules` (the names; Wave's `{module, version}` objects
+are reduced to `module`), `units` [{`id`, `name`, `parent_id`}], `member_count` and `missing`. **A field Wave does not send to agents is never made up:** it is `null` (an empty
+list is a real answer) and its name is in `missing` (`["member_count"]`, `["units"]`, `["modules"]`; `[]` when nothing is missing). The text says "noch nicht für Agenten
+verfügbar" / "not available for agents yet" for it. Only a real refusal of the `company` tool (`forbidden`, `not_found`, or an unknown tool) is exit `4` and, with `--json`, one
+`stonewave.error/1` object with `"reason": "refused_by_wave"`. Any other error Wave reports from `company` or `units` (`internal_error`, `result_too_large`, another JSON-RPC error) is a fault of Wave: exit `1`, and with `--json` a `stonewave.error/1` object with `"error": "wave_error"` and `"reason": "wave_error"` on stdout, one sentence on stderr without `--json`. A key Wave does not accept stays `1`. If only `units` is refused (`forbidden`, `not_found`, unknown tool), the company is answered with `units` missing; any other fault of `units` fails the command, units are never dropped silently. Units the agent cannot see (`"visible": false` in Wave's list) are left out; a unit without the field is kept. The key
+of the agent is the only credential: there is no fallback to a person's sign-in or to the REST routes.
 
 Exit codes in agent mode: `0` done; `1` with nothing on stdout and one sentence on stderr when the key is missing or Wave does not accept it (as for a person);
 `2` a wrong command line; `4` for what is not for this caller (below).

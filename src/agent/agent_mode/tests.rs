@@ -54,6 +54,34 @@ fn agents_payload() -> Value {
     ] })
 }
 
+/// What Wave answers when it does not offer a tool to the caller.
+fn unknown_tool() -> String {
+    r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown tool approvals"}}"#.into()
+}
+
+fn approvals_payload(url: Value) -> Value {
+    json!({ "open": 1, "items": [
+        { "id": "ap-1", "title": "Publish the Example Co newsletter", "status": "open",
+          "action": "publish", "created_at": "2026-12-05T10:00:00Z", "url": url },
+    ] })
+}
+
+fn company_payload() -> Value {
+    json!({
+        "id": "c-1", "slug": "example", "name": "Example Co", "status": "active",
+        "modules": [ { "module": "chat", "version": "1.0.0" }, { "module": "board", "version": "2.1.0" } ],
+        "member_count": 7,
+        "units": [ { "id": "u-ops", "name": "Ops", "parent_id": null } ],
+    })
+}
+
+fn units_payload() -> Value {
+    json!({ "items": [
+        { "id": "u-ops", "key": "ops", "name": "Ops", "parent_id": null },
+        { "id": "u-dev", "key": "dev", "name": "Dev", "parent_id": "u-ops" },
+    ] })
+}
+
 struct Rig {
     _tmp: TempDir,
     dirs: Dirs,
@@ -415,6 +443,7 @@ fn fleet_in_agent_mode_uses_the_agents_tool_and_says_what_is_narrower() {
     let rig = Rig::new(vec![
         reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
         reply(200, &tool_answer(&agents_payload())),
+        reply(200, &unknown_tool()),
     ])
     .with_state("agent-demo")
     .with_env(KEY_VAR, KEY);
@@ -430,6 +459,7 @@ fn fleet_in_agent_mode_uses_the_agents_tool_and_says_what_is_narrower() {
     assert_eq!(v["agents"][1]["owner"]["name"], "Sam");
     assert_eq!(v["agents"][0]["shared_rooms"][0]["name"], "Ops");
     assert_eq!(v["approvals"]["available"], false);
+    assert_eq!(v["approvals"]["reason"], "no_tool_for_agents");
     assert!(v["narrower"].as_array().unwrap().len() == 2);
     let names: Vec<String> = rig
         .http
@@ -441,7 +471,7 @@ fn fleet_in_agent_mode_uses_the_agents_tool_and_says_what_is_narrower() {
             b["params"]["name"].as_str().unwrap().to_owned()
         })
         .collect();
-    assert_eq!(names, ["whoami", "agents"]);
+    assert_eq!(names, ["whoami", "agents", "approvals"]);
 }
 
 #[test]
@@ -453,6 +483,7 @@ fn fleet_text_names_the_limits_in_german_and_english() {
         let rig = Rig::new(vec![
             reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
             reply(200, &tool_answer(&agents_payload())),
+            reply(200, &unknown_tool()),
         ])
         .with_state("agent-demo")
         .with_env(KEY_VAR, KEY);
@@ -462,28 +493,300 @@ fn fleet_text_names_the_limits_in_german_and_english() {
     }
 }
 
+fn tools_asked(rig: &Rig) -> Vec<String> {
+    rig.http
+        .seen()
+        .iter()
+        .map(|s| {
+            let b: Value = serde_json::from_str(s.body.as_ref().unwrap()).unwrap();
+            assert_eq!(s.bearer.as_deref(), Some(KEY));
+            assert_eq!(s.url, MCP);
+            b["params"]["name"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+fn tool_error(code: &str) -> String {
+    json!({"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[
+        {"type":"text","text": json!({"error":{"code":code}}).to_string()}]}})
+    .to_string()
+}
+
 #[test]
-fn company_show_is_not_available_for_agents_yet() {
-    let rig = Rig::new(vec![]);
+fn company_show_reads_the_company_tool_and_needs_no_second_call_when_units_are_in_it() {
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&company_payload())),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
     let (code, out, err) =
         done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
-    assert_eq!(code, 4);
-    assert!(err.is_empty());
+    assert_eq!((code, err.as_str()), (0, ""));
     let v = one_line_json(&out);
-    assert_eq!(v["schema"], "stonewave.company/1");
-    assert_eq!(v["applicable"], false);
-    assert_eq!(v["reason"], "not_available_for_agents");
-    assert!(
-        v["message"].as_str().unwrap().contains("Agenten"),
-        "rule 9: German"
+    assert_eq!(v["schema"], "stonewave.company/2");
+    assert_eq!(v["as"], "agent");
+    assert_eq!(v["id"], "c-1");
+    assert_eq!(v["name"], "Example Co");
+    assert_eq!(v["slug"], "example");
+    assert_eq!(v["modules"], json!(["chat", "board"]), "names, not objects");
+    assert_eq!(v["member_count"], 7);
+    assert_eq!(
+        v["units"],
+        json!([{"id": "u-ops", "name": "Ops", "parent_id": null}])
     );
-    assert!(rig.http.seen().is_empty());
-    let (code, out, err) = done(rig.run(&["company", "show"], &Source::Ambient, Lang::En));
+    assert_eq!(v["missing"], json!([]));
+    assert!(!out.contains("wak_"));
+    assert_eq!(tools_asked(&rig), ["whoami", "company"]);
+}
+
+#[test]
+fn company_show_asks_for_units_and_says_what_wave_did_not_send() {
+    // before Wave's change: no member_count, no units in the company answer
+    let mut co = company_payload();
+    co.as_object_mut().unwrap().remove("member_count");
+    co.as_object_mut().unwrap().remove("units");
+    let replies = || {
+        vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &tool_answer(&co)),
+            reply(200, &tool_answer(&units_payload())),
+        ]
+    };
+    let rig = Rig::new(replies())
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+    let (code, out, _) = done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 0);
+    let v = one_line_json(&out);
+    assert_eq!(v["member_count"], Value::Null);
+    assert_eq!(v["missing"], json!(["member_count"]));
+    assert_eq!(v["units"].as_array().unwrap().len(), 2);
+    assert_eq!(v["units"][1]["parent_id"], "u-ops");
+    assert_eq!(tools_asked(&rig), ["whoami", "company", "units"]);
+
+    for (lang, members, units, under) in [
+        (
+            Lang::De,
+            "Mitglieder: noch nicht für Agenten verfügbar",
+            "Einheiten (2)",
+            "gehört zu Ops",
+        ),
+        (
+            Lang::En,
+            "Members: not available for agents yet",
+            "Units (2)",
+            "under Ops",
+        ),
+    ] {
+        let rig = Rig::new(replies())
+            .with_state("agent-demo")
+            .with_env(KEY_VAR, KEY);
+        let (code, out, _) = done(rig.run(&["company", "show"], &Source::Ambient, lang));
+        assert_eq!(code, 0);
+        for want in [members, units, under, "Example Co", "chat, board"] {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        assert!(!out.contains("null"), "{out}");
+    }
+}
+
+#[test]
+fn company_show_without_units_from_wave_says_so_and_still_answers() {
+    for refusal in [tool_error("forbidden"), unknown_tool()] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(
+                200,
+                &tool_answer(&json!({"id": "c-1", "name": "Example Co", "modules": []})),
+            ),
+            reply(200, &refusal),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, _) =
+            done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 0);
+        let v = one_line_json(&out);
+        assert_eq!(v["units"], Value::Null);
+        assert_eq!(v["slug"], Value::Null);
+        assert_eq!(v["missing"], json!(["units", "member_count"]));
+    }
+}
+
+#[test]
+fn modules_may_be_objects_or_plain_names() {
+    for modules in [
+        json!([{"module": "chat", "version": "1"}, {"module": "board", "version": "2"}]),
+        json!(["chat", "board"]),
+    ] {
+        let mut co = company_payload();
+        co["modules"] = modules;
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &tool_answer(&co)),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (_, out, _) = done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!(one_line_json(&out)["modules"], json!(["chat", "board"]));
+    }
+}
+
+#[test]
+fn company_show_that_wave_refuses_is_exit_4_and_never_leaves_the_agents_key() {
+    for refusal in [
+        tool_error("forbidden"),
+        tool_error("not_found"),
+        unknown_tool(),
+    ] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &refusal.clone()),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, err) =
+            done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 4);
+        assert!(err.is_empty());
+        let v = one_line_json(&out);
+        assert_eq!(v["schema"], "stonewave.error/1");
+        assert_eq!(v["reason"], "refused_by_wave");
+        assert_eq!(v["applicable"], false);
+        assert_eq!(tools_asked(&rig), ["whoami", "company"]);
+
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &refusal),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, err) = done(rig.run(&["company", "show"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 4);
+        assert!(
+            out.is_empty() && err.starts_with("stonewave: Wave"),
+            "{err}"
+        );
+    }
+    // a key Wave does not accept stays exit 1, as everywhere
+    let rig = Rig::new(vec![reply(401, r#"{"error":{"code":"invalid_token"}}"#)])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+    let (code, _, _) = done(rig.run(&["company", "show"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn company_show_of_a_personal_agent_is_refused_like_the_other_reads() {
+    let rig = Rig::new(vec![reply(
+        200,
+        &tool_answer(&me_payload(Some(json!("m-0001")))),
+    )])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (code, _, _) = done(rig.run(&["company", "show"], &Source::Ambient, Lang::En));
     assert_eq!(code, 4);
-    assert!(
-        out.is_empty() && err.contains("Not available for agents yet"),
-        "{err}"
+    assert_eq!(tools_asked(&rig), ["whoami"]);
+}
+
+#[test]
+fn fleet_lists_the_open_approvals_when_wave_offers_the_tool() {
+    for (url, link_de, link_en) in [
+        (
+            json!("https://example.com/a/ap-1"),
+            "https://example.com/a/ap-1",
+            "https://example.com/a/ap-1",
+        ),
+        (Value::Null, "in Wave öffnen", "open in Wave"),
+    ] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &tool_answer(&agents_payload())),
+            reply(200, &tool_answer(&approvals_payload(url.clone()))),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 0);
+        let v = one_line_json(&out);
+        assert_eq!(v["approvals"]["available"], true);
+        assert_eq!(v["approvals"]["open"], 1);
+        assert_eq!(
+            v["approvals"]["items"][0]["title"],
+            "Publish the Example Co newsletter"
+        );
+        assert_eq!(v["approvals"]["items"][0]["url"], url);
+        assert_eq!(v["narrower"], json!(["agents_in_shared_rooms_only"]));
+        assert_eq!(tools_asked(&rig), ["whoami", "agents", "approvals"]);
+        // read only: the approvals tool is asked with no arguments, and nothing else is ever sent
+        let b: Value = serde_json::from_str(rig.http.seen()[2].body.as_ref().unwrap()).unwrap();
+        assert_eq!(b["params"]["arguments"], json!({}));
+
+        for (lang, link, status_word) in [(Lang::De, link_de, "open"), (Lang::En, link_en, "open")]
+        {
+            let rig = Rig::new(vec![
+                reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+                reply(200, &tool_answer(&agents_payload())),
+                reply(200, &tool_answer(&approvals_payload(url.clone()))),
+            ])
+            .with_state("agent-demo")
+            .with_env(KEY_VAR, KEY);
+            let (_, out, _) = done(rig.run(&["fleet"], &Source::Ambient, lang));
+            assert!(
+                out.contains(&format!(
+                    "Publish the Example Co newsletter · {status_word} · {link}"
+                )),
+                "{out}"
+            );
+            assert!(!out.contains("null"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn an_approval_link_that_is_not_a_web_link_is_not_shown_as_one() {
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&agents_payload())),
+        reply(
+            200,
+            &tool_answer(&approvals_payload(json!("javascript:alert(1)"))),
+        ),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (_, out, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(
+        one_line_json(&out)["approvals"]["items"][0]["url"],
+        Value::Null
     );
+}
+
+#[test]
+fn an_approvals_tool_wave_refuses_leaves_the_fleet_standing() {
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&agents_payload())),
+        reply(200, &tool_error("forbidden")),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (code, out, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 0);
+    let v = one_line_json(&out);
+    assert_eq!(v["approvals"]["available"], false);
+    assert_eq!(v["approvals"]["reason"], "refused_by_wave");
+    // but a lost connection is not "not available"
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&agents_payload())),
+        reply(502, "<html>"),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (code, _, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 1);
 }
 
 #[test]
@@ -568,13 +871,13 @@ fn what_wave_refuses_becomes_one_sentence_and_exit_1() {
         assert!(!err.contains("wak_"));
     }
     // a tool Wave does not offer, and a tool that answers an error
-    let rpc = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown tool"}}"#;
+    let rpc = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unknown tool whoami"}}"#;
     let rig = Rig::new(vec![reply(200, rpc)])
         .with_state("agent-demo")
         .with_env(KEY_VAR, KEY);
     let (code, _, err) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
     assert_eq!(code, 1);
-    assert!(err.contains("refused the tool"), "{err}");
+    assert!(err.contains("does not offer this to the agent"), "{err}");
     let nf = json!({"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[{"type":"text","text":"{\"error\":{\"code\":\"not_found\"}}"}]}});
     let rig = Rig::new(vec![reply(200, &nf.to_string())])
         .with_state("agent-demo")
@@ -746,6 +1049,7 @@ fn requests_carry_only_the_agent_key_whatever_a_fake_keychain_holds() {
     let rig = Rig::new(vec![
         reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
         reply(200, &tool_answer(&agents_payload())),
+        reply(200, &unknown_tool()),
     ])
     .with_state("bot")
     .with_env(KEY_VAR, KEY);
@@ -759,4 +1063,198 @@ fn requests_carry_only_the_agent_key_whatever_a_fake_keychain_holds() {
     }
     // the fake keychain was never opened by agent mode: its entries are still the only thing in it
     assert_eq!(vault.get("access").unwrap().as_deref(), Some(token));
+}
+
+// ------------------------------------------------------------------ a fault of Wave is not a refusal
+
+#[test]
+fn a_fault_of_wave_on_company_is_exit_1_and_not_a_refusal() {
+    let rpc_other =
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}"#.to_owned();
+    for fault in [
+        tool_error("internal_error"),
+        tool_error("result_too_large"),
+        rpc_other,
+    ] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &fault),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, err) =
+            done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!((code, err.as_str()), (1, ""));
+        let v = one_line_json(&out);
+        assert_eq!(v["schema"], "stonewave.error/1");
+        assert_eq!(v["reason"], "wave_error");
+        assert_ne!(v["reason"], "refused_by_wave");
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &fault),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, err) = done(rig.run(&["company", "show"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 1);
+        assert!(
+            out.is_empty() && err.contains("Wave answered with an error"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn a_fault_of_wave_on_units_fails_the_command_but_a_refusal_only_drops_the_units() {
+    let mut co = company_payload();
+    co.as_object_mut().unwrap().remove("units");
+    for fault in [tool_error("internal_error"), tool_error("result_too_large")] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &tool_answer(&co)),
+            reply(200, &fault),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, _) =
+            done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 1);
+        assert_eq!(one_line_json(&out)["reason"], "wave_error");
+    }
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&co)),
+        reply(200, &tool_error("not_found")),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (code, out, _) = done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 0);
+    assert_eq!(one_line_json(&out)["missing"], json!(["units"]));
+}
+
+#[test]
+fn an_approvals_fault_of_wave_is_said_as_an_error_and_a_refusal_as_a_refusal() {
+    for (answer, reason) in [
+        (tool_error("internal_error"), "wave_error"),
+        (tool_error("result_too_large"), "wave_error"),
+        (tool_error("forbidden"), "refused_by_wave"),
+        (tool_error("not_found"), "refused_by_wave"),
+        (unknown_tool(), "no_tool_for_agents"),
+    ] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &tool_answer(&agents_payload())),
+            reply(200, &answer),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+        assert_eq!(code, 0, "the agents part stands");
+        let v = one_line_json(&out);
+        assert_eq!(v["approvals"]["available"], false);
+        assert_eq!(v["approvals"]["reason"], reason);
+    }
+    for (lang, want) in [
+        (Lang::De, "Freigaben: Wave hat gerade einen Fehler gemeldet"),
+        (Lang::En, "Approvals: Wave reported an error"),
+    ] {
+        let rig = Rig::new(vec![
+            reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+            reply(200, &tool_answer(&agents_payload())),
+            reply(200, &tool_error("internal_error")),
+        ])
+        .with_state("agent-demo")
+        .with_env(KEY_VAR, KEY);
+        let (code, out, _) = done(rig.run(&["fleet"], &Source::Ambient, lang));
+        assert_eq!(code, 0);
+        assert!(out.contains(want), "{out}");
+        assert!(!out.contains("noch nicht") && !out.contains("yet"), "{out}");
+    }
+}
+
+#[test]
+fn units_the_agent_cannot_see_are_not_listed() {
+    let units = json!({ "items": [
+        { "id": "u-ops", "name": "Ops", "parent_id": null, "visible": true },
+        { "id": "u-hr", "name": "Hidden Unit", "parent_id": null, "visible": false },
+        { "id": "u-dev", "name": "Dev", "parent_id": "u-ops" },
+    ] });
+    let mut co = company_payload();
+    co.as_object_mut().unwrap().remove("units");
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&co)),
+        reply(200, &tool_answer(&units)),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (_, out, _) = done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+    let v = one_line_json(&out);
+    let ids: Vec<&str> = v["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["u-ops", "u-dev"],
+        "visible:false dropped, no field kept"
+    );
+    assert!(!out.contains("Hidden Unit"));
+    // the same when the company answer carries the units itself
+    co["units"] = units["items"].clone();
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&co)),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (_, out, _) = done(rig.run(&["company", "show", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(one_line_json(&out)["units"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_link_longer_than_the_cap_is_no_link_and_never_cut() {
+    let long = format!("https://example.com/{}", "a".repeat(500));
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&agents_payload())),
+        reply(200, &tool_answer(&approvals_payload(json!(long)))),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (_, out, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(
+        one_line_json(&out)["approvals"]["items"][0]["url"],
+        Value::Null
+    );
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&agents_payload())),
+        reply(200, &tool_answer(&approvals_payload(json!(long)))),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (_, out, _) = done(rig.run(&["fleet"], &Source::Ambient, Lang::De));
+    assert!(
+        out.contains("in Wave öffnen") && !out.contains("https://example.com/a"),
+        "{out}"
+    );
+    // one at the cap is whole
+    let fits = format!("https://example.com/{}", "a".repeat(400 - 20));
+    assert_eq!(fits.len(), 400);
+    let rig = Rig::new(vec![
+        reply(200, &tool_answer(&me_payload(Some(Value::Null)))),
+        reply(200, &tool_answer(&agents_payload())),
+        reply(200, &tool_answer(&approvals_payload(json!(fits)))),
+    ])
+    .with_state("agent-demo")
+    .with_env(KEY_VAR, KEY);
+    let (_, out, _) = done(rig.run(&["fleet", "--json"], &Source::Ambient, Lang::En));
+    assert_eq!(
+        one_line_json(&out)["approvals"]["items"][0]["url"],
+        json!(fits)
+    );
 }

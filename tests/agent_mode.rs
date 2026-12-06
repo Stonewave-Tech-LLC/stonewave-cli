@@ -87,11 +87,30 @@ fn stderr(o: &Output) -> String {
 /// (request line, authorization, body) of what the made-up Wave was asked.
 type Logged = Vec<(String, String, String)>;
 
-/// A made-up Wave: answers `count` requests of the MCP endpoint, the tool by its name, and records them.
+/// What the made-up Wave says beyond `whoami` and `agents`; a tool left out is one Wave does not offer ("unknown tool").
+#[derive(Clone, Default)]
+struct Offers {
+    company: Option<Value>,
+    units: Option<Value>,
+    approvals: Option<Value>,
+    /// `company` answers a tool error with this code.
+    company_error: Option<&'static str>,
+}
+
 fn wave(
     count: usize,
     owner: Option<&'static str>,
     status: u16,
+) -> (String, std::thread::JoinHandle<Logged>) {
+    wave_offering(count, owner, status, Offers::default())
+}
+
+/// A made-up Wave: answers `count` requests of the MCP endpoint, the tool by its name, and records them.
+fn wave_offering(
+    count: usize,
+    owner: Option<&'static str>,
+    status: u16,
+    offers: Offers,
 ) -> (String, std::thread::JoinHandle<Logged>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = format!("http://{}", l.local_addr().unwrap());
@@ -125,7 +144,20 @@ fn wave(
                 .ok()
                 .and_then(|v| v["params"]["name"].as_str().map(str::to_owned))
                 .unwrap_or_default();
+            let unknown = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": format!("unknown tool {tool}") } }).to_string();
+            let offered = match tool.as_str() {
+                "company" => offers.company.is_some() || offers.company_error.is_some(),
+                "units" => offers.units.is_some(),
+                "approvals" => offers.approvals.is_some(),
+                _ => true,
+            };
             let payload = match tool.as_str() {
+                "company" if offers.company_error.is_some() => {
+                    json!({ "error": { "code": offers.company_error.unwrap() } })
+                }
+                "company" => offers.company.clone().unwrap_or(json!({})),
+                "units" => offers.units.clone().unwrap_or(json!({})),
+                "approvals" => offers.approvals.clone().unwrap_or(json!({})),
                 "whoami" => {
                     let mut agent = json!({
                         "id": "00000000-0000-4000-8000-0000000000aa", "key": "agent-demo", "name": "Example Agent",
@@ -143,8 +175,11 @@ fn wave(
                       "shared_rooms": [ { "id": "r-1", "name": "Ops", "kind": "team" } ] } ] }),
                 _ => json!({}),
             };
-            let reply = if status == 200 {
-                json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [
+            let reply = if status == 200 && !offered {
+                unknown
+            } else if status == 200 {
+                let is_error = tool == "company" && offers.company_error.is_some();
+                json!({ "jsonrpc": "2.0", "id": 1, "result": { "isError": is_error, "content": [
                     { "type": "text", "text": payload.to_string() } ] } })
                 .to_string()
             } else {
@@ -206,7 +241,7 @@ fn fleet_with_a_named_agent_reads_its_key_file_and_calls_whoami_then_agents() {
     }
     let home = Home::new();
     home.put_key("bot");
-    let (addr, server) = wave(2, None, 200);
+    let (addr, server) = wave(3, None, 200);
     let mut c = home.command();
     c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
         .args(["fleet", "--agent", "bot", "--json"]);
@@ -215,7 +250,10 @@ fn fleet_with_a_named_agent_reads_its_key_file_and_calls_whoami_then_agents() {
     let v = json_of(&out);
     assert_eq!(v["schema"], "stonewave.fleet/2");
     assert_eq!(v["agents"][0]["name"], "Helper Agent");
-    assert_eq!(v["approvals"]["available"], false);
+    assert_eq!(
+        v["approvals"]["available"], false,
+        "Wave offers no approvals tool"
+    );
     let log = server.join().unwrap();
     let tools: Vec<String> = log
         .iter()
@@ -226,7 +264,7 @@ fn fleet_with_a_named_agent_reads_its_key_file_and_calls_whoami_then_agents() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(tools, ["whoami", "agents"]);
+    assert_eq!(tools, ["whoami", "agents", "approvals"]);
     assert!(
         log.iter()
             .all(|l| l.0 == "POST /mcp HTTP/1.1" && l.1 == format!("Bearer {KEY}"))
@@ -377,18 +415,176 @@ fn a_personal_agent_is_refused_with_one_sentence() {
     assert_eq!(server.join().unwrap().len(), 1, "only whoami was asked");
 }
 
+fn tools_of(log: &Logged) -> Vec<String> {
+    log.iter()
+        .map(|l| {
+            serde_json::from_str::<Value>(&l.2).unwrap()["params"]["name"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn company_offers(with_extras: bool) -> Offers {
+    let mut co = json!({ "id": "c-1", "slug": "example", "name": "Example Co",
+        "modules": [ { "module": "chat", "version": "1.0.0" }, { "module": "board", "version": "2.1.0" } ] });
+    if with_extras {
+        co["member_count"] = json!(7);
+        co["units"] = json!([ { "id": "u-ops", "name": "Ops", "parent_id": null } ]);
+    }
+    Offers {
+        company: Some(co),
+        units: Some(json!({ "items": [
+            { "id": "u-ops", "name": "Ops", "parent_id": null },
+            { "id": "u-dev", "name": "Dev", "parent_id": "u-ops" } ] })),
+        ..Offers::default()
+    }
+}
+
 #[test]
-fn company_show_is_not_available_for_agents_yet() {
+fn company_show_with_member_count_and_units_in_the_company_answer() {
+    if !have_curl() {
+        return;
+    }
     let home = Home::new();
+    let (addr, server) = wave_offering(2, None, 200, company_offers(true));
     let mut c = home.command();
-    c.env("WAVE_AGENT_KEY", KEY)
+    c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
+        .env("WAVE_AGENT_KEY", KEY)
         .args(["company", "show", "--json"]);
     let out = c.output().unwrap();
-    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let v = json_of(&out);
-    assert_eq!(v["schema"], "stonewave.company/1");
+    assert_eq!(v["schema"], "stonewave.company/2");
+    assert_eq!(v["as"], "agent");
+    assert_eq!(v["modules"], json!(["chat", "board"]));
+    assert_eq!(v["member_count"], 7);
+    assert_eq!(v["missing"], json!([]));
+    assert!(!stdout(&out).contains("wak_") && !stderr(&out).contains("wak_"));
+    let log = server.join().unwrap();
+    assert_eq!(tools_of(&log), ["whoami", "company"]);
+    assert!(
+        log.iter()
+            .all(|l| l.0 == "POST /mcp HTTP/1.1" && l.1 == format!("Bearer {KEY}"))
+    );
+}
+
+#[test]
+fn company_show_without_them_asks_units_and_says_members_are_missing() {
+    if !have_curl() {
+        return;
+    }
+    let home = Home::new();
+    let (addr, server) = wave_offering(3, None, 200, company_offers(false));
+    let mut c = home.command();
+    c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
+        .env("WAVE_AGENT_KEY", KEY)
+        .args(["company", "show", "--json"]);
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let v = json_of(&out);
+    assert_eq!(v["member_count"], Value::Null);
+    assert_eq!(v["missing"], json!(["member_count"]));
+    assert_eq!(v["units"][1]["parent_id"], "u-ops");
+    assert_eq!(
+        tools_of(&server.join().unwrap()),
+        ["whoami", "company", "units"]
+    );
+
+    // the words, in English and (by default) in German
+    for (lang, want) in [
+        (Some("en"), "Members: not available for agents yet"),
+        (None, "Mitglieder: noch nicht für Agenten verfügbar"),
+    ] {
+        let (addr, server) = wave_offering(3, None, 200, company_offers(false));
+        let mut c = home.command();
+        c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
+            .env("WAVE_AGENT_KEY", KEY);
+        if let Some(l) = lang {
+            c.args(["--lang", l]);
+        }
+        c.args(["company", "show"]);
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(stdout(&out).contains(want), "{}", stdout(&out));
+        assert!(stdout(&out).contains("Example Co") && !stdout(&out).contains("null"));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn company_show_that_wave_refuses_is_exit_4() {
+    if !have_curl() {
+        return;
+    }
+    let home = Home::new();
+    let offers = Offers {
+        company_error: Some("forbidden"),
+        ..Offers::default()
+    };
+    let (addr, server) = wave_offering(2, None, 200, offers);
+    let mut c = home.command();
+    c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
+        .env("WAVE_AGENT_KEY", KEY)
+        .args(["company", "show", "--json"]);
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let v = json_of(&out);
+    assert_eq!(v["schema"], "stonewave.error/1");
     assert_eq!(v["applicable"], false);
-    assert_eq!(v["reason"], "not_available_for_agents");
+    assert_eq!(tools_of(&server.join().unwrap()), ["whoami", "company"]);
+}
+
+#[test]
+fn fleet_shows_open_approvals_with_a_link_or_without() {
+    if !have_curl() {
+        return;
+    }
+    let home = Home::new();
+    for (url, want) in [
+        (
+            json!("https://example.com/a/ap-1"),
+            "https://example.com/a/ap-1",
+        ),
+        (Value::Null, "open in Wave"),
+    ] {
+        let offers = Offers {
+            approvals: Some(json!({ "open": 1, "items": [
+                { "id": "ap-1", "title": "Publish the Example Co newsletter", "status": "open",
+                  "action": "publish", "created_at": "2026-12-05T10:00:00Z", "url": url } ] })),
+            ..Offers::default()
+        };
+        let (addr, server) = wave_offering(3, None, 200, offers.clone());
+        let mut c = home.command();
+        c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
+            .env("WAVE_AGENT_KEY", KEY)
+            .args(["fleet", "--json"]);
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let v = json_of(&out);
+        assert_eq!(v["approvals"]["available"], true);
+        assert_eq!(v["approvals"]["open"], 1);
+        assert_eq!(v["approvals"]["items"][0]["url"], url);
+        server.join().unwrap();
+
+        let (addr, server) = wave_offering(3, None, 200, offers);
+        let mut c = home.command();
+        c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
+            .env("WAVE_AGENT_KEY", KEY)
+            .args(["--lang", "en", "fleet"]);
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let t = stdout(&out);
+        assert!(
+            t.contains(&format!(
+                "Publish the Example Co newsletter · open · {want}"
+            )),
+            "{t}"
+        );
+        assert!(!t.contains("null"), "{t}");
+        server.join().unwrap();
+    }
 }
 
 #[test]
