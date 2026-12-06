@@ -34,7 +34,7 @@ stonewave actions               # every action the menu offers, as a list (also 
  ↑↓ wählen   Enter öffnen   / suchen   ? Hilfe   q beenden
 ```
 
-Left, the areas of this computer, each with a state as a symbol **and** a word (`● angemeldet`, `○ abgemeldet`, `! abgelaufen`; never colour alone).
+Left, the areas of this computer, each with a state as a symbol **and** a word (`● angemeldet`, `○ nicht angemeldet`, `! abgelaufen`; never colour alone).
 Right, what the selected area says (its state, read from the same files and facts the menu always read: the sign-in in the keychain, this computer,
 the agents on it, the last read of the fleet, the version of the program; nothing is made up), **Das kannst du tun** (the actions of that area from
 `stonewave actions` that exist on this computer), **Als Befehl** (the typed command of the selected action) and, when one is clear, a **Nächster

@@ -59,12 +59,17 @@ class Screen:
         self.grid = [[None] * cols for _ in range(rows)]
         self.row = self.col = 0
         self.fg = self.bg = None
-        self.bold = self.underline = False
+        self.bold = self.underline = self.faint = False
         self.max_row = 0
 
     def _put(self, ch):
         if self.col < self.cols:
-            self.grid[self.row][self.col] = (ch, self.fg, self.bg, self.bold, self.underline)
+            fg = self.fg
+            if self.faint:
+                # faint is half intensity: halfway between the text colour and the window, so it is lighter on a light window
+                base = fg or FG
+                fg = tuple((a + b) // 2 for a, b in zip(base, WIN_BG))
+            self.grid[self.row][self.col] = (ch, fg, self.bg, self.bold, self.underline)
             self.max_row = max(self.max_row, self.row)
         self.col += 1
 
@@ -86,11 +91,13 @@ class Screen:
             p = ps[i]
             if p == 0:
                 self.fg = self.bg = None
-                self.bold = self.underline = False
+                self.bold = self.underline = self.faint = False
             elif p == 1:
                 self.bold = True
+            elif p == 2:
+                self.faint = True
             elif p == 22:
-                self.bold = False
+                self.bold = self.faint = False
             elif p == 4:
                 self.underline = True
             elif p == 24:

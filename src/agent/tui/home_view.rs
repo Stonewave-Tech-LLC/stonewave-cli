@@ -40,9 +40,9 @@ fn paint(m: ColorMode, st: St, s: &str) -> String {
         St::Accent => m.fg(pal::CYAN, s),
         St::AccentBold => m.fg_bold(pal::CYAN, s),
         St::Grey => m.fg(pal::GREY, s),
-        // without colour, "faint" is what is left to quiet a page down
-        St::Dim if m == ColorMode::None => faint(s),
-        St::Dim => m.fg(pal::DIM, s),
+        // "faint" is half intensity of the terminal's own text colour, so it is lighter on a light theme and darker on a dark one; a fixed
+        // grey would be right for only one of them
+        St::Dim => faint(s),
         St::Green => m.fg(pal::GREEN, s),
         St::Amber => m.fg(pal::AMBER, s),
         St::Sel if m == ColorMode::None => format!(

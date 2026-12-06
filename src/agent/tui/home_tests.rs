@@ -398,12 +398,15 @@ fn the_search_shows_the_command_and_marks_the_match_over_a_dimmed_page() {
         "the twin command: {plain}"
     );
     // the page behind is dim (the dim grey), the match is the accent: bold cyan
-    assert!(all.contains("\x1b[38;2;77;88;102m"), "the page is dimmed");
+    assert!(
+        all.contains("[2m"),
+        "the page is dimmed with the faint attribute, which follows the terminal's own theme"
+    );
     assert!(
         all.contains("\x1b[1m\x1b[38;2;0;194;238mUpd"),
         "the match is marked: {all:?}"
     );
-    // without colour: faint is what is left
+    // without colour: the same
     let none = view::render(&r.app, 100, 30, ColorMode::None, 0.0).join("\n");
     assert!(none.contains("\x1b[2m"), "faint without colour");
     assert!(!none.contains("\x1b[3"), "no colour code");
@@ -844,4 +847,54 @@ fn write_casts_of_the_real_menu() {
     };
     cast("home.cast", false);
     cast("search.cast", true);
+}
+
+#[test]
+fn signed_out_the_sign_out_is_greyed_and_one_word_names_the_state() {
+    let r = Rig::start(signed_out_snap());
+    let d = home::detail(
+        &r.app.snap,
+        crate::actions::Area::Account,
+        None,
+        crate::lang::Lang::De,
+    );
+    let logout = d
+        .entries
+        .iter()
+        .find(|e| e.action.id == "account.logout")
+        .unwrap();
+    assert_eq!(logout.blocker, Some("nur angemeldet"));
+    let s = shown(&r, 100, 30);
+    assert!(s.contains("(nur angemeldet)"), "{s}");
+    // the header, the row and the pane say the same words
+    assert!(s.matches("nicht angemeldet").count() >= 3, "{s}");
+    assert!(!s.contains("abgemeldet"), "{s}");
+    let d = home::detail(
+        &r.app.snap,
+        crate::actions::Area::Account,
+        None,
+        crate::lang::Lang::En,
+    );
+    let logout = d
+        .entries
+        .iter()
+        .find(|e| e.action.id == "account.logout")
+        .unwrap();
+    assert_eq!(logout.blocker, Some("only when signed in"));
+    // signed in: nothing greyed
+    let r = Rig::start(signed_in_snap());
+    let d = home::detail(
+        &r.app.snap,
+        crate::actions::Area::Account,
+        None,
+        crate::lang::Lang::De,
+    );
+    assert!(
+        d.entries
+            .iter()
+            .find(|e| e.action.id == "account.logout")
+            .unwrap()
+            .blocker
+            .is_none()
+    );
 }

@@ -340,8 +340,8 @@ pub static ACTIONS: &[Action] = &[
     Action::new(
         "account.company",
         A::Account,
-        "Firma und Mitglieder ansehen",
-        "Show company and members",
+        "Firma und Einheiten ansehen",
+        "Show company and units",
         &["company", "show", "--json"],
         Some("stonewave.company/1"),
         ALL,

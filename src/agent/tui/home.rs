@@ -133,7 +133,7 @@ fn pc_status(snap: &Snapshot, lang: Lang) -> Status {
 fn sign_in_status(snap: &Snapshot, lang: Lang) -> Status {
     match &snap.sign_in {
         SignIn::SignedIn(_) => Status::new(Tone::Ok, lang.pick("angemeldet", "signed in")),
-        SignIn::SignedOut => Status::new(Tone::Off, lang.pick("abgemeldet", "signed out")),
+        SignIn::SignedOut => Status::new(Tone::Off, lang.pick("nicht angemeldet", "not signed in")),
         SignIn::Expired(_) => Status::new(Tone::Warn, lang.pick("abgelaufen", "expired")),
         SignIn::NoKeychain => {
             Status::new(Tone::Off, lang.pick("kein Schlüsselbund", "no keychain"))
@@ -209,6 +209,10 @@ pub struct Detail {
 }
 
 fn blocker(a: &Action, snap: &Snapshot, lang: Lang) -> Option<&'static str> {
+    // signing out only means something when somebody is signed in
+    if a.id == "account.logout" && matches!(snap.sign_in, SignIn::SignedOut | SignIn::NoKeychain) {
+        return Some(lang.pick("nur angemeldet", "only when signed in"));
+    }
     match a.needs {
         Needs::SignIn if !matches!(snap.sign_in, SignIn::SignedIn(_)) => {
             Some(lang.pick("nach der Anmeldung", "after signing in"))
