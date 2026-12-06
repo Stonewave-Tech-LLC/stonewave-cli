@@ -389,7 +389,6 @@ const GLOBAL_FLAGS: &[&str] = &[
     "--plain",
     "--agent",
     "--key-env",
-    "--wave",
     "--json",
     "--help",
 ];
