@@ -31,38 +31,30 @@ fn assert_asks_for_yes(o: &Output, command: &str) {
     assert!(o.stdout.is_empty(), "{command}: nothing on stdout");
 }
 
+/// `update` and `logout` never ask on the command line, so `--no-input` changes nothing for them: no `--yes`, no exit 2.
 #[test]
-fn update_needs_yes_but_update_check_still_works() {
-    let o = run(&["update", "--no-input"]);
-    assert_asks_for_yes(&o, "update");
-    // English on request
-    let o = run(&["update", "--no-input", "--lang", "en"]);
-    assert_asks_for_yes(&o, "update");
-    assert!(stderr(&o).contains("never asks"));
-    // looking is not asking: `--check` runs as before (the update folder of the tests does not exist: exit 3, "could not check")
-    let o = run(&["update", "--check", "--no-input"]);
-    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
-}
-
-#[test]
-fn logout_needs_yes_and_stops_before_it_touches_anything() {
-    let o = run(&["logout", "--no-input"]);
-    assert_asks_for_yes(&o, "logout");
-    // the same through the environment, and with the flag after the command or before it
-    let mut c = common::stonewave();
-    c.args(["logout"])
-        .env(STONEWAVE_NO_INPUT, "1")
-        .stdin(std::process::Stdio::null());
-    assert_asks_for_yes(&c.output().unwrap(), "logout");
-    assert_asks_for_yes(&run(&["--no-input", "logout"]), "logout");
-}
-
-#[test]
-fn yes_is_only_for_logout_among_the_sign_in_commands() {
+fn update_and_logout_are_not_changed_by_the_flag() {
+    // `update`: the update folder of the tests does not exist, so it stops at "could not read the manifest" (exit 3) before it replaces anything
     for args in [
-        &["whoami", "--yes"][..],
-        &["login", "--yes"],
-        &["fleet", "--yes"],
+        &["update", "--no-input"][..],
+        &["update", "--check", "--no-input"],
+    ] {
+        let o = run(args);
+        assert_eq!(o.status.code(), Some(3), "{args:?}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("--yes"), "{}", stderr(&o));
+    }
+    assert_eq!(
+        run(&["update", "--no-input"]).stdout,
+        run(&["update"]).stdout
+    );
+    // `logout` would touch the real keychain, so it is not run: the help is, and `--yes` is not an option of it (as before)
+    let o = run(&["logout", "--no-input", "--help"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("--yes"));
+    for args in [
+        &["logout", "--yes"][..],
+        &["update", "--yes"],
+        &["whoami", "--yes"],
     ] {
         assert_eq!(run(args).status.code(), Some(2), "{args:?}");
     }

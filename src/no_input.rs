@@ -1,5 +1,7 @@
 //! `--no-input` (and `STONEWAVE_NO_INPUT=1`): the program never asks a question and never opens the menu.
 //!
+//! `--no-input` only matters where the CLI would otherwise ask: a command that never asks behaves exactly as without it.
+//!
 //! This is for agents and scripts. Where a command would ask, it stops with exit code 2 and one sentence that names the flag that is missing
 //! (`--yes`); with `--json` the same fact is one JSON object (`stonewave.error/1`) on stdout. Nothing is guessed and nothing is done half way:
 //! the check comes before anything changes.

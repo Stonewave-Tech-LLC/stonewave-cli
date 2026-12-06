@@ -112,8 +112,8 @@ works on this machine (German, English with `--lang en`).
 `--no-input` (also `STONEWAVE_NO_INPUT=1`, global like `--lang`) means: never ask a question, never open the menu. Bare `stonewave` prints the
 plain start page, as `--plain` does. A command that would ask stops **before it changes anything**, with exit code `2` and one sentence on stderr
 that names the flag that is missing, mostly `--yes`: `connect`, `setup` and `revoke` (unless `--dry-run` or `--sign-in-only`), `agent connect`
-(unless `--no-station`), `agent disconnect`, `logout` and `update` (the installing, not `--check`). `logout` and `update` do not ask on the command
-line without the flag; the menu asks first, so a run that never asks must say yes itself.
+(unless `--no-station`) and `agent disconnect`. `--no-input` only matters where the CLI would otherwise ask: a command that never asks, such as
+`logout` and `update` on the command line, behaves exactly as without it (only the menu asks for those, and no menu opens).
 The same fact also has a JSON form, for a command that has `--json` and would ask: one object on stdout, `{"schema": "stonewave.error/1",
 "error": "needs_flag", "command", "missing", "message"}` (the message is English in both languages), exit code `2`. None of the commands above
 accepts `--json` today, so no command prints it yet.

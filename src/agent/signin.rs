@@ -911,7 +911,7 @@ const HELP_DE: &str = "\
 Aufruf: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
 
   login             Einmal mit deinem Stonewave-Konto anmelden (der Browser öffnet sich, die vier Wörter bleiben auf dem Bildschirm)
-  logout            Die Anmeldung von diesem Computer löschen und im Konto beenden (mit --no-input und --yes)
+  logout            Die Anmeldung von diesem Computer löschen und im Konto beenden
   whoami            Wer du bist und in welcher Firma: `--json` gibt {schema: \"stonewave.whoami/1\", person, company, expires_at} aus
   company show      Name, Mitglieder, Module und Einheiten deiner Firma: `--json` gibt `stonewave.company/1` aus
   fleet             Die Agenten, die du sehen darfst (Art, wie es ihnen geht, woran sie arbeiten), und die offenen Freigaben, nur lesen: `--json` gibt `stonewave.fleet/1` aus. Freigaben werden in Wave entschieden, nie hier
@@ -925,7 +925,7 @@ const HELP_EN: &str = "\
 Usage: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
 
   login             Sign in once with your Stonewave account (the browser opens, the four words stay on the screen)
-  logout            Delete the sign-in from this computer and end it in the account (with --no-input add --yes)
+  logout            Delete the sign-in from this computer and end it in the account
   whoami            Who you are and which company: `--json` prints {schema: \"stonewave.whoami/1\", person, company, expires_at}
   company show      Name, members, modules and units of your company: `--json` prints `stonewave.company/1`
   fleet             The agents you may see (kind, how they are, what they work on) and the open approvals, read only: `--json` prints `stonewave.fleet/1`. Approvals are decided in Wave, never here
@@ -944,8 +944,6 @@ pub fn help(lang: Lang) -> &'static str {
 struct Args {
     cmd: Cmd,
     json: bool,
-    /// `logout --yes`: with `--no-input`, say yes to the one question the menu asks.
-    yes: bool,
     account: Option<String>,
     wave: Option<String>,
     no_browser: bool,
@@ -971,7 +969,6 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args {
         cmd: Cmd::Help,
         json: false,
-        yes: false,
         account: None,
         wave: None,
         no_browser: false,
@@ -997,7 +994,6 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         match flag {
             "-h" | "--help" | "help" => return Ok(a),
             "--json" => a.json = true,
-            "--yes" => a.yes = true,
             "--no-browser" => a.no_browser = true,
             "--account" => a.account = Some(value("--account")?),
             "--wave" => a.wave = Some(value("--wave")?),
@@ -1033,11 +1029,6 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 .into());
         }
     };
-    if a.yes && a.cmd != Cmd::Logout {
-        return Err(lang
-            .pick("--yes geht nur mit logout", "--yes only works with logout")
-            .into());
-    }
     if a.json && !matches!(a.cmd, Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet) {
         return Err(lang
             .pick(
@@ -1076,10 +1067,6 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
     if args.cmd == Cmd::Help {
         print!("{}", help(lang));
         return ExitCode::SUCCESS;
-    }
-    // `--no-input`: signing out ends the sign-in everywhere; the menu asks first, so a run that never asks must say yes itself
-    if crate::no_input::on() && args.cmd == Cmd::Logout && !args.yes {
-        return crate::no_input::refuse(lang, false, "logout", "--yes");
     }
     if super::running_as_root() {
         eprintln!(
