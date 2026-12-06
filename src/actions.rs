@@ -180,6 +180,9 @@ pub struct Action {
     pub needs: Needs,
     /// For people only. True unless the id is in [`AGENT_FREE`]; see the module comment.
     pub human_only: bool,
+    /// Agent mode answers it with the agent's own key although it reads with a person's sign-in otherwise. Only the three reads in
+    /// `agent::agent_mode::OWN_KEY_READS` have it (a test ties both). `actions --json` does not call these human-only for agents.
+    pub agent_self: bool,
     /// A confirmation comes before it acts. Where the command itself does not ask (`logout`, `update`), the menu asks; the command line does not.
     pub risky: bool,
     pub state: State,
@@ -209,6 +212,7 @@ impl Action {
             platforms,
             needs,
             human_only: true,
+            agent_self: false,
             risky: false,
             state: State::Available,
         }
@@ -230,6 +234,12 @@ impl Action {
     /// Released for agents on purpose: the id must also be in [`AGENT_FREE`] (a test checks it).
     const fn free(mut self) -> Action {
         self.human_only = false;
+        self
+    }
+
+    /// Read with the agent's own key in agent mode; the id must also be in `OWN_KEY_READS` (a test checks it).
+    const fn own_key(mut self) -> Action {
+        self.agent_self = true;
         self
     }
 
@@ -325,7 +335,8 @@ pub static ACTIONS: &[Action] = &[
         Some("stonewave.whoami/1"),
         ALL,
         N::SignIn,
-    ),
+    )
+    .own_key(),
     Action::new(
         "account.company",
         A::Account,
@@ -335,7 +346,8 @@ pub static ACTIONS: &[Action] = &[
         Some("stonewave.company/1"),
         ALL,
         N::SignIn,
-    ),
+    )
+    .own_key(),
     // ---- this computer
     Action::new(
         "this_computer.status",
@@ -490,7 +502,8 @@ pub static ACTIONS: &[Action] = &[
         Some("stonewave.fleet/1"),
         ALL,
         N::SignIn,
-    ),
+    )
+    .own_key(),
     Action::new(
         "agents.connect",
         A::Agents,
@@ -790,8 +803,10 @@ fn action_json(a: &Action, os: &Os) -> Value {
         "json": a.json,
         "platforms": a.platforms.iter().map(|p| p.name()).collect::<Vec<_>>(),
         "needs": a.needs.name(),
-        "human_only": a.human_only,
-        "human_only_group": human_only_reason(a.id).map(Reason::id),
+        // what an agent is told: the reads it answers with its own key are not people-only for it
+        "human_only": a.human_only && !a.agent_self,
+        "human_only_group": if a.agent_self { None } else { human_only_reason(a.id).map(Reason::id) },
+        "agent_self": a.agent_self,
         "risky": a.risky,
         "state": a.state.name(),
         "available_here": why_not.is_none(),
@@ -1392,8 +1407,14 @@ Options:",
                     let r = j["reason"].as_str().unwrap();
                     assert!(matches!(r, "coming" | "not_for_this_system"), "{r}");
                 }
-                assert_eq!(j["human_only"], a.human_only);
-                assert_eq!(j["human_only_group"].is_null(), !a.human_only, "{}", a.id);
+                assert_eq!(j["human_only"], a.human_only && !a.agent_self);
+                assert_eq!(j["agent_self"], a.agent_self);
+                assert_eq!(
+                    j["human_only_group"].is_null(),
+                    !a.human_only || a.agent_self,
+                    "{}",
+                    a.id
+                );
                 assert_eq!(j["command"].is_null(), a.argv.is_empty());
             }
             assert_eq!(v["human_only_groups"].as_array().unwrap().len(), 6);
@@ -1489,5 +1510,23 @@ Options:",
         assert!(p(&["--area", "x"]).is_err());
         assert!(p(&["--bogus"]).is_err());
         assert!(p(&["extra"]).is_err());
+    }
+
+    #[test]
+    fn the_own_key_marker_and_agent_modes_list_are_the_same_three_ids() {
+        let marked: Vec<&str> = ACTIONS
+            .iter()
+            .filter(|a| a.agent_self)
+            .map(|a| a.id)
+            .collect();
+        let mut listed = crate::agent::agent_mode::OWN_KEY_READS.to_vec();
+        listed.sort_unstable();
+        let mut marked_sorted = marked.clone();
+        marked_sorted.sort_unstable();
+        assert_eq!(marked_sorted, listed);
+        for a in ACTIONS.iter().filter(|a| a.agent_self) {
+            // still people-only in the table (agent mode answers them differently), and needs a sign-in
+            assert!(a.human_only && a.needs == Needs::SignIn, "{}", a.id);
+        }
     }
 }

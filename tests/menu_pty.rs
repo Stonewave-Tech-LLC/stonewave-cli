@@ -132,6 +132,9 @@ const ENTER: &str = "\r";
 const ESC: &str = "\x1b";
 const CTRL_U: &str = "\x15";
 const CTRL_C: &str = "\x03";
+const F1: &str = "\x1bOP";
+/// A word only the new home page shows (the frame of the list of areas).
+const HOME: &str = "Bereiche";
 
 fn is_root() -> bool {
     // SAFETY: geteuid has no arguments and cannot fail.

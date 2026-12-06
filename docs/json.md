@@ -97,8 +97,9 @@ not run on this machine; each one has:
 | `json` | the schema name of its `--json` output, or `null` |
 | `platforms` | where it runs: `linux`, `windows`, `macos`; checked by a test against the same gates the commands use |
 | `needs` | `none`, `sign_in` (a person signed in with `stonewave login`), `root` (a Linux server) or `agent_key` (an agent connected on this computer) |
-| `human_only` | for people only. **True unless the action was released on purpose.** Agent mode refuses it (see "Agent mode" below) |
+| `human_only` | for people only. **True unless the action was released on purpose, or is `agent_self`.** Agent mode refuses it (see "Agent mode" below) |
 | `human_only_group` | when `human_only`: the group (`sign_in_security`, `mandates`, ...) or `not_released`; `null` otherwise |
+| `agent_self` | `true` for the three reads an agent answers with its own key (`account.whoami`, `account.company`, `agents.fleet`); for these `human_only` is `false` and `human_only_group` is `null` in this list, because agent mode serves them rather than refusing them. `false` for everything else |
 | `risky` | the menu asks before it acts |
 | `state` | `available`, or `coming` for an announced area that has one placeholder and no command |
 | `available_here` | this system can run it now |

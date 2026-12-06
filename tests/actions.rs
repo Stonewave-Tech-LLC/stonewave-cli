@@ -61,6 +61,7 @@ fn the_json_is_one_object_with_every_action_and_the_schema() {
         assert_eq!(
             keys,
             [
+                "agent_self",
                 "area",
                 "available_here",
                 "command",
@@ -136,6 +137,13 @@ fn sign_in_logout_and_agent_connect_are_for_people_and_the_read_commands_are_fre
         assert_eq!(action(&v, id)["human_only"], false, "{id}");
         assert!(action(&v, id)["human_only_group"].is_null(), "{id}");
     }
+    // the three reads an agent answers with its own key are not shown as people-only
+    for id in ["account.whoami", "account.company", "agents.fleet"] {
+        assert_eq!(action(&v, id)["agent_self"], true, "{id}");
+        assert_eq!(action(&v, id)["human_only"], false, "{id}");
+        assert!(action(&v, id)["human_only_group"].is_null(), "{id}");
+    }
+    assert_eq!(action(&v, "account.logout")["agent_self"], false);
     assert_eq!(action(&v, "account.logout")["risky"], true);
     assert_eq!(
         action(&v, "this_computer.status")["json"],

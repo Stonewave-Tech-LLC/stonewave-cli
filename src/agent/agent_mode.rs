@@ -51,7 +51,7 @@ const MAX_ITEMS: usize = 200;
 /// The three read commands that need a person's sign-in and that an agent does with its own key. Everything else the table marks as people-only
 /// is refused. `account.company` has no MCP tool yet: it answers "not available for agents yet".
 ///
-/// These ids are the only place agent mode looks at besides the table; a test checks that each one is in the table and needs a sign-in.
+/// These ids are the only place agent mode looks at besides the table; the table marks the same ids `agent_self` and a test ties the two lists.
 /// (In the table they are people-only because they read with a person's sign-in; they are not released for agents, only answered differently.)
 pub const OWN_KEY_READS: &[&str] = &["account.whoami", "account.company", "agents.fleet"];
 
