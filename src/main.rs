@@ -704,6 +704,22 @@ fn main() -> ExitCode {
     no_input::set(
         no_input_flag || no_input::env_asks(std::env::var(no_input::ENV).ok().as_deref()),
     );
+    // agent mode: with an agent's own key (`--agent`, `--key-env`, or `WAVE_AGENT_KEY` in the environment) the program never uses a person's sign-in,
+    // answers `whoami` and `fleet` over Wave's MCP tools, and refuses what only a person may do
+    let (raw, explicit) = match agent::agent_mode::take(raw, lang) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!(
+                "stonewave: {e}
+{}",
+                try_help(lang)
+            );
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(code) = agent::agent_mode::main_gate(&raw, &explicit, lang) {
+        return code;
+    }
     // `stonewave agent ...` has its own words and options
     let raw = match expand_server(raw, lang) {
         Ok(r) => r,

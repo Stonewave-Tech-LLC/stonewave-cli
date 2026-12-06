@@ -16,7 +16,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
 5. **An exit code that means something.** `0` when the command did its job and the report could be made. Say in the command's help what `1` means
    (a finding to act on, as `doctor --health` does for `high` and `critical`; or that the command itself failed). `2` is a wrong command line. `4` is "not for this
    machine" (the server commands on a Windows PC or a Mac, except `doctor`, `status`, `connect`, `revoke`, `server logs` and `server updates` on a Windows PC, which run there; `doctor --health`, `setup`, `agent-shell` and `revoke --device` stay `4` there): the object then says `"applicable": false`, `"reason"`, `"os"` and a `"message"`; on Linux
-   the server commands' objects say `"applicable": true`. A
+   the server commands' objects say `"applicable": true`. `4` is also what an agent key gets for a command that is not for it (see "Agent mode" below): the object then says `"applicable": false` and a `"reason"`. A
    command never exits `0` after printing something that is not the object described here.
 6. **Breaking changes get a new number.** Adding a field is not breaking: readers must ignore fields they do not know. Removing or renaming a field,
    changing a type or a meaning, or changing what an exit code says is breaking: the schema becomes `stonewave.<area>/2`. While a reader may still
@@ -106,6 +106,62 @@ not run on this machine; each one has:
 
 `--area <area>` keeps one area. The same bytes come out in German and in English. Without `--json` the command prints a grouped text of what
 works on this machine (German, English with `--lang en`).
+
+## Agent mode: the same commands with an agent's own key
+
+An agent uses this program with **its own agent key** (`wak_...`), never with a person's sign-in. The program is in agent mode when
+
+- `--agent <name>` is given (the key from the private key file `agent connect` wrote), or
+- `--key-env <NAME>` is given (the key from that environment variable; the name goes on the command line, never the key), or
+- `WAVE_AGENT_KEY` is in the environment: `stonewave agent run -- <program>` puts it there, so a program started that way is in agent mode on its
+  own.
+
+`--agent` and `--key-env` are global (before or after the command), except behind `stonewave agent`, where `--agent` already names the agent of that
+command. Agent mode switches `--no-input` on: no menu opens and nothing is asked.
+
+**It never falls back to a person's sign-in.** The code of agent mode has no path to the keychain, and a test reads its source to keep it so. A
+person who is signed in on the same machine changes nothing for the agent.
+
+**Reads go over Wave's MCP endpoint** (`POST /mcp`, JSON-RPC, `Authorization: Bearer <agent key>`), the tools the agent has anyway, so they have exactly
+the agent's rights and are narrower than a person's view:
+
+| command | MCP tool | schema in agent mode | what is narrower |
+|---|---|---|---|
+| `whoami --json` | `whoami` | `stonewave.whoami/2` | an agent and its team, not a person (no role, no `expires_at`) |
+| `fleet --json` | `whoami`, then `agents` | `stonewave.fleet/2` | only agents in rooms the agent shares, not the whole fleet; no list of open approvals (no tool lists them) |
+| `company show --json` | none yet | `stonewave.company/1` with `"applicable": false` | not available for agents yet: Wave offers no tool for the company, its units or its members |
+
+`stonewave.whoami/2` (agent mode only; a person still gets `/1`, unchanged): `schema`, `"as": "agent"`, `agent` {`id`, `key`, `name`, `kind` (`wave`, `own`,
+`hosted`), `status`, `purpose`}, `team` {`id`}, `company` {`id`, `name`, `slug`} and `"personal": false`. A reader that handles both people and agents
+branches on `schema` (or on `as`, which `/1` does not have).
+
+`stonewave.fleet/2` (agent mode only; a person still gets `/1`): `schema`, `"as": "agent"`, `"scope": "shared_rooms"`, `agents` [{`id`, `name`, `label`
+(`Grok · Neo` for a person's own agent), `kind`, `status`, `purpose`, `reachable`, `owner` {`name`} or `null`, `team` {`id`, `name`}, `last_seen_at`,
+`shared_rooms` [{`id`, `name`, `kind`}]}], `approvals` {`"available": false`, `"reason": "no_tool_for_agents"`} and `narrower` (the list of what is narrower
+than a person's fleet: `agents_in_shared_rooms_only`, `approvals_not_listed`). The agent itself is not in the list. The text for people says the same in
+words.
+
+Exit codes in agent mode: `0` done; `1` with nothing on stdout and one sentence on stderr when the key is missing or Wave does not accept it (as for a person);
+`2` a wrong command line; `4` for what is not for this caller (below).
+
+**What only a person may do is refused before anything happens.** `src/actions.rs` is the one list: an action that is `human_only` there answers, in
+agent mode, with exit code `4` and one sentence ("Das darf nur ein Mensch." / "Only a person may do this."); with `--json` it is one object on stdout:
+
+```json
+{"schema": "stonewave.error/1", "error": "not_allowed", "reason": "human_only", "applicable": false, "action": "account.logout", "group": "sign_in_security", "as": "agent", "message": "Only a person may do this."}
+```
+
+`action` is the id in the list (`null` for a command that is not in the list at all: an unknown or unlisted command is never released by accident), `group`
+the group of `human_only_groups` (or `not_released`). The `message` is English in both languages (rule 9). The three commands that read with a
+person's sign-in in the list (`whoami`, `company show`, `fleet`) are the exception: in agent mode they read with the agent's own key as above.
+
+**Personal agents are refused for now.** If `whoami` shows an owner (`owner_member_id` is set), or does not say whether there is one, `whoami` and `fleet`
+answer with exit code `4`, one sentence ("Persönliche Agenten können die CLI nutzen, sobald Wave sie auf die Rechte ihres Besitzers begrenzt." / "Personal agents
+can use the CLI once Wave limits them to their owner's rights.") and, with `--json`, `{"schema": "stonewave.error/1", "error": "not_allowed", "reason":
+"personal_agent" | "owner_unknown", "applicable": false, "as": "agent", "message": ...}`. Nothing else is asked of Wave after that.
+
+Where Wave is: the address `agent connect` recorded for this agent, else `--wave <url>`, else `STONEWAVE_WAVE_URL`. The recorded address wins over the
+environment, so a variable cannot send the key somewhere else.
 
 ## `--no-input`: never ask
 
