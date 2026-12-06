@@ -49,6 +49,9 @@ pub const EXIT_NOT_FOR_YOU: u8 = 4;
 /// More agents than this are cut (a broken answer must not flood the screen).
 const MAX_ITEMS: usize = 200;
 
+/// A link longer than this is not shown (never cut).
+const MAX_LINK: usize = 400;
+
 /// The three read commands that need a person's sign-in and that an agent does with its own key. Everything else the table marks as people-only
 /// is refused. `account.company` is the MCP tools `company` and `units`.
 ///
@@ -533,7 +536,8 @@ fn serve(id: &str, raw: &[String], src: &Source, json: bool, m: &Machine<'_>) ->
             Err(f) => return Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
         },
         Err(McpFail::NoTool) => Approvals::Unavailable("no_tool_for_agents"),
-        Err(McpFail::Forbidden(_) | McpFail::Tool(_)) => Approvals::Unavailable("refused_by_wave"),
+        Err(f) if f.is_refusal() => Approvals::Unavailable("refused_by_wave"),
+        Err(f) if f.is_wave_error() => Approvals::Unavailable("wave_error"),
         Err(f) => return Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
     };
     Entered::out(
@@ -605,6 +609,8 @@ fn parse_units(v: &Value) -> Option<Vec<Unit>> {
         items
             .iter()
             .take(MAX_ITEMS)
+            // Wave lists units the agent cannot see too, marked `visible: false`: those are not shown
+            .filter(|u| u.get("visible").and_then(Value::as_bool) != Some(false))
             .filter_map(|u| {
                 Some(Unit {
                     id: tame(u.get("id")?.as_str()?, 80),
@@ -630,11 +636,14 @@ fn parse_company(v: &Value, units: Option<Vec<Unit>>) -> Result<Company, McpFail
 /// `company show` with the agent's key: the tools `company` and, when `company` has no units of its own, `units`.
 fn company(mcp: &Mcp<'_>, json: bool, lang: Lang) -> Entered {
     // what Wave refuses is "not for you" (4); a broken key, a lost connection or a strange answer stay what they are everywhere (1)
-    let fail = |f: McpFail| match f {
-        McpFail::Forbidden(_) | McpFail::Tool(_) | McpFail::NoTool => {
-            company_refused(&f, json, lang)
+    let fail = |f: McpFail| {
+        if f.is_refusal() {
+            company_refused(&f, "refused_by_wave", 4, json, lang)
+        } else if f.is_wave_error() {
+            company_refused(&f, "wave_error", 1, json, lang)
+        } else {
+            Entered::err(1, format!("stonewave: {}\n", f.sentence(lang)))
         }
-        f => Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
     };
     let answer = match mcp.call("company") {
         Ok(v) => v,
@@ -645,7 +654,8 @@ fn company(mcp: &Mcp<'_>, json: bool, lang: Lang) -> Entered {
         match mcp.call("units") {
             Ok(v) => units = parse_units(&v),
             // the company is shown without its units, and says so
-            Err(McpFail::Forbidden(_) | McpFail::Tool(_) | McpFail::NoTool) => {}
+            Err(f) if f.is_refusal() => {}
+            // any other fault of Wave is not "no units": the command fails
             Err(f) => return fail(f),
         }
     }
@@ -663,16 +673,17 @@ fn company(mcp: &Mcp<'_>, json: bool, lang: Lang) -> Entered {
     )
 }
 
-fn company_refused(f: &McpFail, json: bool, lang: Lang) -> Entered {
+/// A `company show` Wave did not answer: `refused_by_wave` (exit 4) or `wave_error` (exit 1); with `--json` the object is on stdout either way.
+fn company_refused(f: &McpFail, reason: &str, code: u8, json: bool, lang: Lang) -> Entered {
     if json {
         Entered::out(
-            EXIT_NOT_FOR_YOU,
+            code,
             format!(
                 "{}\n",
                 json!({
                     "schema": "stonewave.error/1",
-                    "error": "not_allowed",
-                    "reason": "refused_by_wave",
+                    "error": if code == EXIT_NOT_FOR_YOU { "not_allowed" } else { "wave_error" },
+                    "reason": reason,
                     "applicable": false,
                     "as": "agent",
                     "message": f.sentence(Lang::En),
@@ -680,10 +691,7 @@ fn company_refused(f: &McpFail, json: bool, lang: Lang) -> Entered {
             ),
         )
     } else {
-        Entered::err(
-            EXIT_NOT_FOR_YOU,
-            format!("stonewave: {}\n", f.sentence(lang)),
-        )
+        Entered::err(code, format!("stonewave: {}\n", f.sentence(lang)))
     }
 }
 
@@ -785,6 +793,13 @@ enum Approvals {
     },
 }
 
+/// A web link as Wave sent it, whole: one that is not http(s) or longer than the cap is no link (a cut link would point somewhere else).
+fn link(v: Option<&Value>) -> Option<String> {
+    let u = v?.as_str()?;
+    let web = u.starts_with("https://") || u.starts_with("http://");
+    (web && u.len() <= MAX_LINK).then(|| tame(u, MAX_LINK))
+}
+
 fn parse_approvals(v: &Value) -> Result<Approvals, McpFail> {
     let items = v
         .get("items")
@@ -801,8 +816,7 @@ fn parse_approvals(v: &Value) -> Result<Approvals, McpFail> {
                 action: opt(a, "action", 80),
                 created_at: opt(a, "created_at", 40),
                 // only a web link is shown as one
-                url: opt(a, "url", 400)
-                    .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+                url: link(a.get("url")),
             })
         })
         .collect::<Result<_, McpFail>>()?;
@@ -1042,6 +1056,20 @@ enum McpFail {
 }
 
 impl McpFail {
+    /// Wave said no (not for this agent, or not offered to it). Any other error of a tool is a fault of Wave, not a decision.
+    fn is_refusal(&self) -> bool {
+        match self {
+            McpFail::Forbidden(_) | McpFail::NoTool => true,
+            McpFail::Tool(c) => c == "forbidden" || c == "not_found",
+            _ => false,
+        }
+    }
+
+    /// An error Wave reported from a tool that is neither a refusal nor a broken key or connection.
+    fn is_wave_error(&self) -> bool {
+        matches!(self, McpFail::Tool(_)) && !self.is_refusal()
+    }
+
     fn sentence(&self, lang: Lang) -> String {
         match self {
             McpFail::Network => lang.pick("Wave ist gerade nicht erreichbar. Prüfe deine Verbindung und versuche es noch einmal.", "Wave cannot be reached right now. Check your connection and try again.").into(),
@@ -1055,8 +1083,8 @@ impl McpFail {
             McpFail::NoTool => lang.pick("Wave bietet dem Agenten das nicht an (das Werkzeug ist unbekannt).", "Wave does not offer this to the agent (the tool is unknown).").into(),
             McpFail::Tool(c) if c == "not_found" => lang.pick("Wave bietet dem Agenten das nicht an (Wave antwortet: nicht gefunden).", "Wave does not offer this to the agent (Wave answers: not found).").into(),
             McpFail::Tool(c) => lang.pick(
-                format!("Wave hat das Werkzeug abgelehnt ({})", tame(c, 40)),
-                format!("Wave refused the tool ({})", tame(c, 40)),
+                format!("Wave hat mit einem Fehler geantwortet ({})", tame(c, 40)),
+                format!("Wave answered with an error ({})", tame(c, 40)),
             ),
             McpFail::Other(s) => lang.pick(
                 format!("Wave hat unerwartet geantwortet (HTTP {s}). Versuche es später noch einmal."),
@@ -1415,6 +1443,22 @@ fn fleet_text(me: &AgentMe, f: &[Colleague], approvals: &Approvals, lang: Lang) 
             o.push_str(lang.pick(
                 "\nDas ist die Sicht des Agenten und enger als die einer Person: nur Agenten aus gemeinsamen Räumen. Freigaben werden in Wave entschieden, nie hier.\n",
                 "\nThis is the agent's view and narrower than a person's: only agents from shared rooms. Approvals are decided in Wave, never here.\n",
+            ));
+        }
+        Approvals::Unavailable("wave_error") => {
+            o.push_str(lang.pick(
+                "Freigaben: Wave hat gerade einen Fehler gemeldet
+",
+                "Approvals: Wave reported an error
+",
+            ));
+            o.push_str(lang.pick(
+                "
+Das ist die Sicht des Agenten und enger als die einer Person: nur Agenten aus gemeinsamen Räumen.
+",
+                "
+This is the agent's view and narrower than a person's: only agents from shared rooms.
+",
             ));
         }
         Approvals::Unavailable(_) => o.push_str(lang.pick(

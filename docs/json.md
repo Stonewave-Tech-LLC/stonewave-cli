@@ -148,15 +148,15 @@ words.
 `approvals` is read only (no decide, no token) and has two shapes. The program asks the `approvals` tool once per `fleet`; Wave's answer "unknown tool" means it does not
 offer it (yet) to agents, so this program works before and after Wave has it, without asking `tools/list`:
 
-- `{"available": false, "reason": "no_tool_for_agents"}`: Wave offers no such tool to this agent; `"reason": "refused_by_wave"`: the tool exists and Wave refused it.
+- `{"available": false, "reason": "no_tool_for_agents"}`: Wave offers no such tool to this agent; `"reason": "refused_by_wave"`: Wave refused the tool (`forbidden` or `not_found`); `"reason": "wave_error"`: Wave reported any other error from the tool (`internal_error`, `result_too_large`, ...): a fault, not a decision, and the text says "Freigaben: Wave hat gerade einen Fehler gemeldet" / "Approvals: Wave reported an error". In all three cases `fleet` still exits `0`, because the agents part stands. A lost connection, a rejected key or a malformed answer from the tool still fail the whole command (`1`).
 - `{"available": true, "open": n, "items": [{"id", "title", "status", "action", "created_at", "url"}]}`: `url` is a web link, or `null` while Wave has no link to a single
-  card. In the text, an item without a link says "in Wave öffnen" / "open in Wave"; `null` is never printed.
+  card. A link that is not `http(s)` or is longer than 400 characters is `null` too: a link is never cut. In the text, an item without a link says "in Wave öffnen" / "open in Wave"; `null` is never printed.
 
 `stonewave.company/2` (agent mode only; a person still gets `/1`): `schema`, `"as": "agent"`, `id`, `name`, `slug` (or `null`), `modules` (the names; Wave's `{module, version}` objects
 are reduced to `module`), `units` [{`id`, `name`, `parent_id`}], `member_count` and `missing`. **A field Wave does not send to agents is never made up:** it is `null` (an empty
 list is a real answer) and its name is in `missing` (`["member_count"]`, `["units"]`, `["modules"]`; `[]` when nothing is missing). The text says "noch nicht für Agenten
-verfügbar" / "not available for agents yet" for it. If Wave refuses the `company` tool (`forbidden`, `not_found`, or an unknown tool) the exit code is `4` and, with `--json`, one
-`stonewave.error/1` object with `"reason": "refused_by_wave"`; a key Wave does not accept stays `1`. If only `units` is refused, the company is answered with `units` missing. The key
+verfügbar" / "not available for agents yet" for it. Only a real refusal of the `company` tool (`forbidden`, `not_found`, or an unknown tool) is exit `4` and, with `--json`, one
+`stonewave.error/1` object with `"reason": "refused_by_wave"`. Any other error Wave reports from `company` or `units` (`internal_error`, `result_too_large`, another JSON-RPC error) is a fault of Wave: exit `1`, and with `--json` a `stonewave.error/1` object with `"error": "wave_error"` and `"reason": "wave_error"` on stdout, one sentence on stderr without `--json`. A key Wave does not accept stays `1`. If only `units` is refused (`forbidden`, `not_found`, unknown tool), the company is answered with `units` missing; any other fault of `units` fails the command, units are never dropped silently. Units the agent cannot see (`"visible": false` in Wave's list) are left out; a unit without the field is kept. The key
 of the agent is the only credential: there is no fallback to a person's sign-in or to the REST routes.
 
 Exit codes in agent mode: `0` done; `1` with nothing on stdout and one sentence on stderr when the key is missing or Wave does not accept it (as for a person);
