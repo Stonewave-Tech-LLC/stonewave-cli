@@ -1,0 +1,398 @@
+# Using `stonewave` as an agent
+
+This is the one file an AI agent needs to use the `stonewave` command line correctly. It is for Claude Code, other coding agents, and hosted
+agents. Every command, flag, schema and example in it is checked against the real program by `tests/agent_docs.rs`. The short version is
+`SKILL.md` at the root of this repository. The rule for every `--json` output is in [json.md](json.md).
+
+## Two ways to use the CLI
+
+**(a) On a person's machine, with the person's sign-in.** A person ran `stonewave login`. You run the read commands with `--json`. You see what
+the person sees. Anything that changes something, or that asks the person to confirm, waits for the person: you do not run it, you tell them.
+
+**(b) With your own agent key.** You are an agent connected to Wave. You have a key (`wak_...`). The CLI is in agent mode when:
+
+- `--agent NAME` is given: the key comes from the private key file `stonewave agent connect` wrote for that agent; or
+- `--key-env NAME` is given: the key comes from that environment variable (you pass the name, never the key); or
+- `WAVE_AGENT_KEY` is in the environment. `stonewave agent run -- <program>` sets it, so a program started that way is in agent mode on its own.
+
+An empty or blank `WAVE_AGENT_KEY` is **not** agent mode. The CLI then runs as for a person. If you must never run as a person, pass `--agent NAME`
+or `--key-env NAME`. They fail closed: exit `1` when the key is missing, no fallback.
+
+In agent mode the CLI uses only your key. It never opens a person's sign-in, even if a person is signed in on the same machine. It never asks a
+question and never opens a menu: agent mode switches `--no-input` on.
+
+## Discover what is possible
+
+```sh
+stonewave actions --json --no-input
+```
+
+This prints one object, `stonewave.actions/1`. It lists every action, including ones that do not run on this machine. Read these fields:
+
+| field | meaning |
+|---|---|
+| `id` | stable name, `<area>.<name>` |
+| `command` | the words after `stonewave`. It already holds `--json` when the action has JSON output |
+| `json` | the schema of the output, or `null` |
+| `platforms`, `available_here`, `reason` | where it runs. `reason` is `not_for_this_system` or `coming` when `available_here` is false |
+| `needs` | `none`, `sign_in` (a person), `root` (a Linux server) or `agent_key` |
+| `human_only` | **if true, the CLI refuses it for you** (exit 4) |
+| `human_only_group` | why: see below |
+| `agent_self` | true for `whoami`, `company show` and `fleet`: with your key you get the `/2` schema instead of the `/1` one in this list |
+| `risky` | a person is asked to confirm before it acts |
+| `state` | `available`, or `coming` for an announced area with nothing to run yet |
+
+`human_only_groups` at the top of the object explains the groups. Before you run anything, find its `id` and check `human_only`. If it is true, stop.
+
+## The rules
+
+1. **Always `--json` and `--no-input`.** One JSON object on one line on stdout. Nothing else on stdout.
+2. **Never parse the human text.** It is German by default, English with `--lang en`, and it changes between releases. The JSON does not
+   change with the language.
+3. **Read `schema` first.** It looks like `stonewave.<area>/<n>`. Ignore fields you do not know. A new number means a breaking change.
+4. **Read the exit code.**
+
+| exit | meaning |
+|---|---|
+| `0` | The command did its job. Stdout is the answer. |
+| `1` | A finding or a failure. For `doctor --health` and `server updates`: a high finding. For agent mode: no key found, or Wave does not accept it, or Wave reported a fault. Usually nothing on stdout and one sentence on stderr. |
+| `2` | A wrong command line, or the command would have asked a question. The sentence on stderr names the flag that is missing. Nothing was changed. |
+| `3` | Only `update`: it could not check, or it refused. Nothing was installed. |
+| `4` | Not for this caller. Read `reason` in the object (below). |
+| `78` | Only the background daemon: Wave cut this computer off and the daemon must not restart. No read command returns it. |
+
+5. **Exit 4 comes with a `reason`.** With `--json` it is one object:
+
+<!-- example: human-only -->
+```json
+{
+  "action": "account.logout",
+  "applicable": false,
+  "as": "agent",
+  "error": "not_allowed",
+  "group": "sign_in_security",
+  "message": "Only a person may do this.",
+  "reason": "human_only",
+  "schema": "stonewave.error/1"
+}
+```
+
+`stonewave.error/1` always has `schema`, `error`, `reason` and `message` (English in both languages). The reasons you can meet:
+
+| `reason` | meaning |
+|---|---|
+| `human_only` | the action is for people only. `action` is its id (`null` when the command is not in the table at all), `group` says why |
+| `personal_agent`, `owner_unknown` | you are a personal agent, see below |
+| `refused_by_wave` | Wave refused the read for your key (`company show`) |
+| `not_linux` | the command is for a Linux server; this machine is not one |
+
+A `stonewave.error/1` object with `"error": "needs_flag"` and exit 2 is the JSON form of "this command would ask a question". Add the flag it names in `missing`
+only when a person told you to.
+
+6. **Never retry a refusal.** Exit 4 does not go away when you try again.
+
+## What only a person may do
+
+The table in `src/actions.rs` is the one list. A new action is for people only unless someone releases it on purpose. In agent mode the CLI
+checks the table before anything happens. A command that is not in the table is refused too.
+
+The groups, in plain words:
+
+- **Approvals and decisions.** A person approves, never an agent.
+- **Approval modes, mandates and the kill switch.** What an agent may do alone, and stopping or cutting off agents.
+- **Signing in and own security.** Login, logout, keys, mailbox and OAuth connections.
+- **Team, roles, company settings and billing.** Invitations, roles, the company's settings, payment.
+- **Data protection.** Deletion and access requests, lifting an opt-out.
+- **Own profile.** One's own name and picture.
+
+Some groups have no CLI command today. They are listed so that a new command is put in the right group and is not released by accident.
+Some commands are human-only only because nobody has decided an agent may do them (`not_released`), for example replacing the program itself.
+
+The commands that are for people only today are these. The test compares the list with the table:
+
+<!-- human-only:start -->
+- Sign-in and own security: `account.login`, `account.logout`, `this_computer.connect_server`, `this_computer.connect_pc`, `agents.connect`, `agents.rotate`, `agents.run`
+- Mandates and the kill switch: `this_computer.setup_server`, `this_computer.revoke_server`, `this_computer.disconnect_pc`, `agents.disconnect`, `agents.station_run`, `agents.station_pause`, `agents.station_resume`
+- Not released: `this_computer.update_install`
+<!-- human-only:end -->
+
+In words: `login`, `logout`, `connect`, `setup`, `revoke`, `update` (without `--check`), `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
+and `agent station run|pause|resume`. Everything else the table lists reads only.
+
+## Company agents and personal agents
+
+A **company agent** belongs to a company's team. It may use the CLI in agent mode.
+
+A **personal agent** has an owner (a person). **Personal agents are refused for now**: the CLI cannot yet limit them to their owner's rights.
+`whoami` and `fleet` answer exit 4, one sentence, and nothing else is asked of Wave. If Wave does not say whether you have an owner, you are refused
+too (`owner_unknown`).
+
+<!-- example: personal-agent -->
+```json
+{
+  "applicable": false,
+  "as": "agent",
+  "error": "not_allowed",
+  "message": "Personal agents can use the CLI once Wave limits them to their owner's rights.",
+  "reason": "personal_agent",
+  "schema": "stonewave.error/1"
+}
+```
+
+## The commands for agent mode
+
+These three read with your own key, over Wave's MCP endpoint. They have exactly your rights. Their answers are **narrower** than a person's, and
+say so.
+
+```sh
+stonewave whoami --json --no-input   # stonewave.whoami/2
+stonewave fleet --json --no-input   # stonewave.fleet/2
+stonewave company show --json --no-input   # stonewave.company/2
+stonewave fleet --json --no-input --key-env WAVE_AGENT_KEY   # stonewave.fleet/2
+```
+
+A person who runs the same commands gets the `/1` schemas. Branch on `schema` (or on `"as": "agent"`, which `/1` does not have).
+
+### `stonewave.whoami/2`
+
+Fields: `schema`, `as` (`"agent"`), `agent` (`id`, `key`, `name`, `kind` = `wave`, `own` or `hosted`, `status`, `purpose`), `team` (`id`),
+`company` (`id`, `name`, `slug`), `personal` (always `false` here, a personal agent is refused). No role, no expiry date.
+
+<!-- example: whoami -->
+```json
+{
+  "agent": {
+    "id": "00000000-0000-4000-8000-0000000000aa",
+    "key": "example-agent",
+    "kind": "own",
+    "name": "Example Agent",
+    "purpose": null,
+    "status": "active"
+  },
+  "as": "agent",
+  "company": {
+    "id": "c-1",
+    "name": "Example Co",
+    "slug": "example"
+  },
+  "personal": false,
+  "schema": "stonewave.whoami/2",
+  "team": {
+    "id": "u-ops"
+  }
+}
+```
+
+### `stonewave.fleet/2`
+
+Fields: `schema`, `as`, `scope` (`"shared_rooms"`), `agents`, `approvals` and `narrower`.
+
+- `agents`: only agents in rooms you share, not the whole fleet, and not you. Each has `id`, `name`, `label`, `kind`, `status`, `purpose`,
+  `reachable`, `owner` (`{name}` or `null`), `team`, `last_seen_at` and `shared_rooms`.
+- `narrower` lists what is less than a person sees: `agents_in_shared_rooms_only`, and `approvals_not_listed` while approvals are not available.
+- `approvals` has two shapes. Check `available` first.
+
+When Wave offers no approvals list to agents (the common case today):
+
+<!-- example: fleet -->
+```json
+{
+  "agents": [
+    {
+      "id": "a-1",
+      "kind": "wave",
+      "label": "Example Helper",
+      "last_seen_at": null,
+      "name": "Example Helper",
+      "owner": null,
+      "purpose": null,
+      "reachable": true,
+      "shared_rooms": [
+        {
+          "id": "r-1",
+          "kind": "team",
+          "name": "Ops"
+        }
+      ],
+      "status": "active",
+      "team": {
+        "id": "u-ops",
+        "name": "Ops"
+      }
+    }
+  ],
+  "approvals": {
+    "available": false,
+    "reason": "no_tool_for_agents"
+  },
+  "as": "agent",
+  "narrower": [
+    "agents_in_shared_rooms_only",
+    "approvals_not_listed"
+  ],
+  "schema": "stonewave.fleet/2",
+  "scope": "shared_rooms"
+}
+```
+
+`"available": false` has three reasons: `no_tool_for_agents` (Wave does not offer the list to agents yet), `refused_by_wave`, and `wave_error` (Wave
+reported a fault). In all three `fleet` still exits `0`. Unavailable is not the same as "no open approvals": do not read it as zero.
+
+When the list is available, `approvals` is `{"available": true, "open": n, "items": [...]}` and `narrower` has no `approvals_not_listed`. An
+item has `id`, `title`, `status`, `action`, `created_at` and `url`. **`url` is `null` while Wave has no link to a single card.** A link that is not
+`http` or `https`, or is longer than 400 characters, is `null` too. Never invent a link.
+
+<!-- example: fleet-approvals -->
+```json
+{
+  "agents": [
+    {
+      "id": "a-1",
+      "kind": "wave",
+      "label": "Example Helper",
+      "last_seen_at": null,
+      "name": "Example Helper",
+      "owner": null,
+      "purpose": null,
+      "reachable": true,
+      "shared_rooms": [
+        {
+          "id": "r-1",
+          "kind": "team",
+          "name": "Ops"
+        }
+      ],
+      "status": "active",
+      "team": {
+        "id": "u-ops",
+        "name": "Ops"
+      }
+    }
+  ],
+  "approvals": {
+    "available": true,
+    "items": [
+      {
+        "action": "publish",
+        "created_at": "2026-12-05T10:00:00Z",
+        "id": "ap-1",
+        "status": "open",
+        "title": "Publish the Example Co newsletter",
+        "url": null
+      }
+    ],
+    "open": 1
+  },
+  "as": "agent",
+  "narrower": [
+    "agents_in_shared_rooms_only"
+  ],
+  "schema": "stonewave.fleet/2",
+  "scope": "shared_rooms"
+}
+```
+
+Approvals are read only. You cannot decide one, and the CLI has no command that does.
+
+### `stonewave.company/2`
+
+Fields: `schema`, `as`, `id`, `name`, `slug`, `modules` (names only), `units` (`id`, `name`, `parent_id`), `member_count` and `missing`.
+
+**A field that Wave does not send to agents is never made up.** It is `null`, and its name is in `missing` (`member_count`, `units` or `modules`). An empty list is
+a real answer. `missing` is `[]` when nothing is missing. Units you cannot see are left out.
+
+<!-- example: company-missing -->
+```json
+{
+  "as": "agent",
+  "id": "c-1",
+  "member_count": null,
+  "missing": [
+    "member_count"
+  ],
+  "modules": [
+    "chat",
+    "board"
+  ],
+  "name": "Example Co",
+  "schema": "stonewave.company/2",
+  "slug": "example",
+  "units": [
+    {
+      "id": "u-ops",
+      "name": "Ops",
+      "parent_id": null
+    },
+    {
+      "id": "u-dev",
+      "name": "Dev",
+      "parent_id": "u-ops"
+    }
+  ]
+}
+```
+
+When Wave sends everything, `missing` is `[]` and `member_count` is a number:
+
+<!-- example: company -->
+```json
+{
+  "as": "agent",
+  "id": "c-1",
+  "member_count": 7,
+  "missing": [],
+  "modules": [
+    "chat",
+    "board"
+  ],
+  "name": "Example Co",
+  "schema": "stonewave.company/2",
+  "slug": "example",
+  "units": [
+    {
+      "id": "u-ops",
+      "name": "Ops",
+      "parent_id": null
+    }
+  ]
+}
+```
+
+Errors of `company show`: a refusal of Wave for your key (`forbidden`, `not_found`, or the tool is unknown) is exit `4` with `"reason": "refused_by_wave"`.
+Any other fault Wave reports is exit `1` with `"error": "wave_error"`. A key Wave does not accept is exit `1` with one sentence on stderr.
+
+### Where Wave is
+
+`--wave URL` wins. Otherwise the address `agent connect` recorded for this agent. Otherwise `STONEWAVE_WAVE_URL`. The recorded address wins over the
+environment, so a variable cannot send your key somewhere else.
+
+## What the CLI will not do
+
+- **It will not decide approvals.** `fleet` lists them, read only. A person decides them in Wave.
+- **It will not use your key for anything else.** There is no REST workaround. If a read has no MCP tool for agents, the CLI says so (`missing`,
+  `available: false`). It does not fall back to a person's sign-in or to Wave's REST routes. You must not do that by hand either.
+- **It will not run human-only actions for you**, and it will not run an unknown command. Exit 4.
+- **It will not show a secret.** No key, token or device code is ever in the output.
+- **It will not ask you a question.** If it would, it stops with exit 2 before it changes anything.
+- **It will not guess.** What could not be read is `null`, `"readable": false` or listed as not collected.
+
+If a task needs something on the list above, tell the person what you need and why.
+
+## Other read commands
+
+These are free for agents. They read this computer, or the public release list. They change nothing.
+
+```sh
+stonewave status --json --no-input
+stonewave doctor --json --no-input
+stonewave doctor --health --json --no-input
+stonewave server updates --json --no-input
+stonewave server logs --json --no-input
+stonewave update --check --json --no-input
+stonewave agent status --json --no-input
+stonewave agent station status
+stonewave agents --plain
+```
+
+Each prints the schema named in `actions --json`. On a system they are not for, they exit `4` with `"applicable": false`. See [json.md](json.md) for
+their fields and for the exit codes of each.

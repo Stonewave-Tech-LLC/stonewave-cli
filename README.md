@@ -537,6 +537,7 @@ keeps the local health report.
 
 - `stonewave actions --json` lists everything this program does as one JSON object (`stonewave.actions/1`): the stable id, the area, the command to type, the schema of its `--json` output, where it runs, what it needs, and whether it is for people only. Each action says `available_here`, and why not when it is false. Without `--json` the same list is printed as text for this machine; `--area <area>` keeps one area.
 - `--no-input` (or `STONEWAVE_NO_INPUT=1`) means the program never asks and never opens the menu. Bare `stonewave` prints the plain start page. A command that would ask stops before it changes anything, with exit code 2 and one sentence that names the missing flag, mostly `--yes`.
+- An AI agent that finds `stonewave` on a machine: start with [SKILL.md](SKILL.md) and [docs/agents.md](docs/agents.md) (agent mode, what an agent may and may not do).
 - The rules for every `--json` output (one line, a `schema` field, no secrets, an exit code that means something) are in [docs/json.md](docs/json.md).
 - **Human-only actions stay with people.** Signing in and out, connecting a machine or an agent, replacing an agent key, stopping or disconnecting agents and cutting a machine's agent access are marked `human_only: true`. A new action is for people only unless it is released on purpose. Today the list only says so; it does not yet refuse anything at run time.
 
