@@ -764,6 +764,23 @@ fn shown(t: &mut Pty) -> String {
     rows.join("\n")
 }
 
+/// Waits until the home page is on the screen and `gone` is not: the overlay's frame also holds the page's words, so the words alone do not
+/// say that a key was handled.
+fn home_without(t: &mut Pty, gone: &str) {
+    for _ in 0..100 {
+        let s = shown(t);
+        if s.contains(HOME) && !s.contains(gone) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!(
+        "`{gone}` is still on the screen:
+{}",
+        shown(t)
+    );
+}
+
 /// THE REAL-TERMINAL PROOF of the home page: the real binary on a real pseudo-terminal, keys typed as bytes (arrows, Enter, Esc, `/`, text, `?`, F1,
 /// `q`), and what is on the screen checked after each step. It is not a run in Windows Terminal or on a real Mac.
 #[test]
@@ -847,8 +864,7 @@ fn the_home_page_is_driven_with_real_keys_on_a_real_terminal() {
         "the page behind the search is dimmed (faint without colour)"
     );
     t.send(ESC);
-    t.expect(HOME);
-    assert!(!shown(&mut t).contains("Suchen"), "Esc closed the search");
+    home_without(&mut t, "Suchen");
 
     // the help: `?`, and F1 as well
     t.send("?");
@@ -859,11 +875,11 @@ fn the_home_page_is_driven_with_real_keys_on_a_real_terminal() {
         "{help}"
     );
     t.send(ESC);
-    t.expect(HOME);
+    home_without(&mut t, "Hilfe · Startseite");
     t.send(F1);
     t.expect("Hilfe · Startseite");
     t.send(ESC);
-    t.expect(HOME);
+    home_without(&mut t, "Hilfe · Startseite");
 
     // q quits on the home page, and the terminal is given back
     t.send("q");
