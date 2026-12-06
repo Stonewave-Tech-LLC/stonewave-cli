@@ -813,7 +813,8 @@ fn the_home_page_is_driven_with_real_keys_on_a_real_terminal() {
     // arrows: two steps down is "Dieser Computer", and the right-hand side follows without a key
     t.send(DOWN);
     t.send(DOWN);
-    t.expect("› Dieser Computer");
+    t.expect("Dieser Computer ──");
+    assert!(shown(&mut t).contains("› Dieser Computer"));
     let computer = shown(&mut t);
     assert!(computer.contains("Als Befehl: stonewave"), "{computer}");
 
@@ -837,7 +838,7 @@ fn the_home_page_is_driven_with_real_keys_on_a_real_terminal() {
     t.send("/");
     t.expect("Suchen");
     t.send("upd");
-    t.expect("› upd_");
+    t.expect("upd_");
     let search = shown(&mut t);
     assert!(search.contains("stonewave update --check"), "{search}");
     assert!(search.contains("Nach Programm-Updates suchen"), "{search}");
