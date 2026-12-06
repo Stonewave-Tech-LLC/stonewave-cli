@@ -41,7 +41,9 @@ fn root() -> PathBuf {
 }
 
 fn read(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    std::fs::read_to_string(root().join(rel))
+        .unwrap_or_else(|e| panic!("{rel}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 const DOCS: [&str; 2] = ["SKILL.md", "docs/agents.md"];
