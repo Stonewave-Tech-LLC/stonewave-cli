@@ -16,6 +16,7 @@ use crate::flow::{Host, Outcome};
 use crate::lang::Lang;
 use crate::term;
 
+pub mod agent_mode;
 pub mod claude;
 pub mod cli;
 pub mod codex;

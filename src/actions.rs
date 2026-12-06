@@ -5,8 +5,8 @@
 //! output, the systems it runs on, what it needs, whether it is for people only, whether it asks before it acts, and whether it exists yet.
 //!
 //! `stonewave actions [--json] [--area <area>]` prints it. The text shows what this machine can do; the JSON lists everything, each entry with
-//! `available_here` and, when it is false, a `reason`. Nothing here runs a command, and nothing here enforces `human_only` yet: the list only says
-//! it. The part that refuses is a later change.
+//! `available_here` and, when it is false, a `reason`. Nothing here runs a command. `human_only` is enforced by agent mode (`agent::agent_mode`): with an agent's
+//! own key, every action marked here as for people only is refused before anything happens.
 //!
 //! The systems an action runs on are not a second opinion: a test asks the real gates (`server_gate_in`, `logs_gate_in`, [`platform`]) for every
 //! action, so a command that learns to run on another system makes the test fail until this list says so.
@@ -625,12 +625,11 @@ pub static ACTIONS: &[Action] = &[
 
 /// Commands that are not in the table on purpose: `banner` plays a demo, `daemon` is the service part of a connected machine and `agent-shell`
 /// is the forced command of the agent's ssh; none is something a user does. (`connect --demo` and `status --demo` are demos of listed commands.)
-#[cfg(test)]
-const NOT_ACTIONS: &[&str] = &["banner", "daemon", "agent-shell"];
+pub const NOT_ACTIONS: &[&str] = &["banner", "daemon", "agent-shell"];
 
 /// The actions that are released for agents, on purpose. Everything not in this list is for people only. These only read: this computer's
 /// own state, or (`update --check`) the public release list, which is the one that contacts a server. None changes anything or shows a secret.
-// Read by the tests that check the rule; nothing at run time looks at it until the part that refuses exists.
+// Read by the tests that check the rule. At run time agent mode reads `human_only` of each action, which is `true` unless the id is in this list.
 #[cfg_attr(not(test), allow(dead_code))]
 pub const AGENT_FREE: &[&str] = &[
     "overview.start",
@@ -904,7 +903,7 @@ Listet alles, was dieses Programm kann: Bereich, Aktion, der Befehl dazu, ob es 
 Ohne --json: ein gruppierter Text mit dem, was auf diesem Computer geht.
 Mit --json: ein JSON-Objekt (Schema stonewave.actions/1) mit ALLEN Aktionen, jede mit `available_here` und, wenn es nicht geht, `reason`.
 Der Befehl in der Liste ist genau der, den du tippst; hat die Aktion eine JSON-Ausgabe, steht --json schon darin.
-Die Liste ändert nichts und fragt nichts. `human_only: true` heißt: Das soll ein Mensch tun, kein Agent (noch erzwingt das hier nichts).
+Die Liste ändert nichts und fragt nichts. `human_only: true` heißt: Das soll ein Mensch tun, kein Agent (der Agenten-Modus lehnt es ab, wenn ein Agenten-Schlüssel benutzt wird).
 
 Optionen:
   --json           ein JSON-Objekt statt des Textes
@@ -920,7 +919,7 @@ Lists everything this program does: area, action, the command for it, and whethe
 Without --json: a grouped text with what works on this computer.
 With --json: one JSON object (schema stonewave.actions/1) with ALL actions, each with `available_here` and, when it does not work here, `reason`.
 The command in the list is exactly what you type; when the action has a JSON output, --json is already in it.
-The list changes nothing and asks nothing. `human_only: true` means a person should do it, not an agent (nothing enforces this here yet).
+The list changes nothing and asks nothing. `human_only: true` means a person should do it, not an agent (agent mode refuses it when an agent key is in use).
 
 Options:
   --json           one JSON object instead of the text

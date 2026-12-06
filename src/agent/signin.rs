@@ -919,6 +919,11 @@ Aufruf: stonewave login | logout | whoami [--json] | company show [--json] | fle
 Die Anmeldung liegt nur im Schlüsselbund dieses Computers (nie in einer Datei oder der Umgebung). Ohne Schlüsselbund wird nichts gemerkt,
 und du meldest dich bei jedem Aufruf neu an. Optionen: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet), --lang <de|en>.
 Exit-Codes: 0 erledigt, 1 nicht angemeldet oder Wave hat nein gesagt (ein Satz auf stderr), 2 falscher Aufruf.
+
+Agenten-Modus: Mit `--agent <Name>`, `--key-env <NAME>` oder WAVE_AGENT_KEY in der Umgebung (so startet `stonewave agent run` ein Programm) benutzt die CLI
+nur den eigenen Schlüssel des Agenten, nie die Anmeldung einer Person. `whoami` und `fleet` fragen dann Wave über dessen MCP-Werkzeuge und sind enger als die Sicht
+einer Person (`stonewave.whoami/2`, `stonewave.fleet/2`: nur Agenten aus gemeinsamen Räumen, keine Freigaben-Liste); `company show` gibt es für Agenten noch nicht;
+persönliche Agenten sind vorerst ausgeschlossen. Alles, was nur ein Mensch darf, antwortet dort mit Exit-Code 4.
 ";
 
 const HELP_EN: &str = "\
@@ -933,6 +938,11 @@ Usage: stonewave login | logout | whoami [--json] | company show [--json] | flee
 The sign-in lives only in the keychain of this computer (never in a file or the environment). Without a keychain nothing is kept and
 you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet), --lang <de|en>.
 Exit codes: 0 done, 1 not signed in or Wave said no (one sentence on stderr), 2 wrong command line.
+
+Agent mode: with `--agent <name>`, `--key-env <NAME>` or WAVE_AGENT_KEY in the environment (which is how `stonewave agent run` starts a program) the CLI uses only
+the agent's own key, never a person's sign-in. `whoami` and `fleet` then ask Wave through its MCP tools and are narrower than a person's view (`stonewave.whoami/2`,
+`stonewave.fleet/2`: only agents from shared rooms, no list of approvals); `company show` is not there for agents yet; personal agents are left out for now.
+Everything only a person may do answers with exit code 4 there.
 ";
 
 /// The help of `login`, `logout`, `whoami`, `company` and `fleet`, in the language of the text for people (German unless `--lang en`).
@@ -1246,7 +1256,6 @@ fn with_screen(lang: Lang, f: impl FnOnce(&mut dyn Ui) -> term::Result<Outcome>)
     }
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod inline_tests {
     use super::may_sign_in_inline;
