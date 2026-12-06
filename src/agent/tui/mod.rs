@@ -921,9 +921,7 @@ pub fn main(at_agents: bool, lang: crate::lang::Lang) -> ExitCode {
         restore_terminal();
         previous(info);
     }));
-    // the home page has no banner to play any more; the wave is only in the pages that still draw the banner
-    let animate = false;
-    run_loop(&mut app, &mut world, &mut screen, mode, animate);
+    run_loop(&mut app, &mut world, &mut screen, mode, false);
     drop(screen);
     ExitCode::SUCCESS
 }

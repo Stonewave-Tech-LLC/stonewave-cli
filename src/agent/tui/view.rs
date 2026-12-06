@@ -23,8 +23,6 @@ use crate::agent::signin::{FleetState, State, agent_line};
 /// Below this the menu does not draw (it says so instead).
 pub const MIN_WIDTH: usize = 50;
 pub const MIN_HEIGHT: usize = 16;
-/// The big banner needs this many rows on top of the content.
-const BIG_BANNER_MIN_HEIGHT: usize = 30;
 
 // ------------------------------------------------------------------ small helpers
 
@@ -280,8 +278,20 @@ pub fn too_small(w: usize, h: usize) -> bool {
 pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String> {
     if too_small(w, h) {
         return vec![
-            format!("{MARGIN}Das Terminal ist zu klein für das Menü."),
-            format!("{MARGIN}Mindestens {MIN_WIDTH}×{MIN_HEIGHT} Zeichen; q beendet."),
+            format!(
+                "{MARGIN}{}",
+                app.lang.pick(
+                    "Das Terminal ist zu klein für das Menü.",
+                    "The terminal is too small for the menu."
+                )
+            ),
+            format!(
+                "{MARGIN}{}",
+                app.lang.pick(
+                    &format!("Mindestens {MIN_WIDTH}×{MIN_HEIGHT} Zeichen; q beendet."),
+                    &format!("At least {MIN_WIDTH}×{MIN_HEIGHT} characters; q quits.")
+                )
+            ),
         ];
     }
     let page = if app.busy.is_none() && super::home_view::draws(app) {
@@ -304,24 +314,8 @@ fn render_page(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<Strin
     let mut lines: Vec<String> = Vec::new();
 
     // header
-    // the big banner belongs to the start page only; every page below it has one quiet line
-    let big = false && h >= BIG_BANNER_MIN_HEIGHT && w >= MARGIN.len() + banner::WIDTH + 2;
-    if big {
-        for l in banner::frame(m, app.crest) {
-            lines.push(format!("{MARGIN}{l}"));
-        }
-        let left = words::TAGLINE;
-        let right = format!("v{}", crate::VERSION);
-        let gap = banner::WIDTH
-            .saturating_sub(left.chars().count() + right.chars().count())
-            .max(1);
-        lines.push(format!(
-            "{MARGIN}{}",
-            m.fg(pal::GREY, &format!("{left}{}{right}", " ".repeat(gap)))
-        ));
-    } else {
-        lines.push(banner::compact(m, &page_name(app.top())));
-    }
+    // every page below the home page has one quiet line
+    lines.push(banner::compact(m, &page_name(app.top())));
     lines.push(String::new());
     let header = lines.len();
 

@@ -898,3 +898,34 @@ fn signed_out_the_sign_out_is_greyed_and_one_word_names_the_state() {
             .is_none()
     );
 }
+
+#[test]
+fn a_long_search_query_never_overdraws_the_frame_and_the_english_notices_are_english() {
+    let mut r = rig_on(Os::Linux);
+    r.press(Key::Char('/'));
+    r.text(&"x".repeat(120));
+    for width in [100, 60] {
+        let s = shown(&r, width, 24);
+        assert!(s.lines().all(|l| l.chars().count() <= width), "{s}");
+        // the box keeps its right border on every row of it
+        let rows: Vec<&str> = s.lines().filter(|l| l.contains("xxx")).collect();
+        assert!(!rows.is_empty());
+        for l in rows {
+            assert!(l.trim_end().ends_with('│') || l.contains("_"), "{l}");
+        }
+    }
+    // the too-small notice and a refused sign-out speak English under --lang en
+    let mut r = Rig::start(signed_out_snap());
+    r.app = r.app.clone().with_lang(crate::lang::Lang::En);
+    let small = view::render(&r.app, 40, 10, ColorMode::None, 0.0).join("\n");
+    assert!(small.contains("too small"), "{small}");
+    r.app.cols = 100;
+    r.press(Key::Esc);
+    r.press(Key::Char('/'));
+    r.text("sign out");
+    r.press(E);
+    assert_eq!(
+        r.app.notice.as_ref().map(|n| n.1.as_str()),
+        Some("You are not signed in.")
+    );
+}

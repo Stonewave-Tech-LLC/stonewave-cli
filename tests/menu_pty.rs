@@ -859,8 +859,13 @@ fn the_home_page_is_driven_with_real_keys_on_a_real_terminal() {
     let search = shown(&mut t);
     assert!(search.contains("stonewave update --check"), "{search}");
     assert!(search.contains("Nach Programm-Updates suchen"), "{search}");
+    // "Übersicht" is plain on the home page, so a faint run that holds it is a page cell dimmed by the overlay
+    let all = t.everything();
     assert!(
-        t.everything().contains("\x1b[2m"),
+        all.split("\x1b[2m").skip(1).any(|run| run
+            .split("\x1b[22m")
+            .next()
+            .is_some_and(|r| r.contains("Übersicht"))),
         "the page behind the search is dimmed (faint without colour)"
     );
     t.send(ESC);

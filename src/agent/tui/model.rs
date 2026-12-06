@@ -1296,7 +1296,11 @@ impl App {
             Some(AreaItem::Action(a)) => self.run_action(a),
             Some(AreaItem::OpenWave) => {
                 let url = home::wave_url(&self.snap);
-                self.say(Level::Ok, &format!("Wave wird im Browser geöffnet: {url}"));
+                let text = self.lang.pick(
+                    "Wave wird im Browser geöffnet",
+                    "Opening Wave in the browser",
+                );
+                self.say(Level::Ok, &format!("{text}: {url}"));
                 vec![Effect::OpenLink { url }]
             }
             None => vec![],
@@ -1376,7 +1380,11 @@ impl App {
                 if matches!(self.snap.sign_in, State::SignedIn(_)) {
                     self.logout_confirm();
                 } else {
-                    self.say(Level::Warn, "Du bist nicht angemeldet.");
+                    self.say(
+                        Level::Warn,
+                        self.lang
+                            .pick("Du bist nicht angemeldet.", "You are not signed in."),
+                    );
                 }
                 vec![]
             }
@@ -1384,7 +1392,11 @@ impl App {
                 match self.snap.sign_in {
                     State::SignedIn(_) => self.stack.push(Screen::Account { cursor: 0 }),
                     State::NoKeychain => self.stack.push(Screen::Info(Area::SignIn)),
-                    _ => self.say(Level::Warn, "Du bist nicht angemeldet."),
+                    _ => self.say(
+                        Level::Warn,
+                        self.lang
+                            .pick("Du bist nicht angemeldet.", "You are not signed in."),
+                    ),
                 }
                 vec![]
             }
@@ -1415,7 +1427,13 @@ impl App {
             id if id.starts_with("agents.") => {
                 self.stack.push(Screen::Main { cursor: 0 });
                 if self.snap.agents.is_empty() {
-                    self.say(Level::Warn, "Es ist noch kein Agent verbunden.");
+                    self.say(
+                        Level::Warn,
+                        self.lang.pick(
+                            "Es ist noch kein Agent verbunden.",
+                            "No agent is connected yet.",
+                        ),
+                    );
                 } else {
                     self.say(
                         Level::Ok,
@@ -2115,7 +2133,7 @@ impl App {
                     &title,
                     args,
                     Await::Show(title.clone()),
-                    "Wave wird gefragt …",
+                    self.lang.pick("Wave wird gefragt …", "Asking Wave …"),
                 )
             }
             AgentAction::SetUpStation => {

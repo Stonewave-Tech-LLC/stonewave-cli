@@ -701,13 +701,28 @@ fn draw_search(c: &mut Canvas, app: &App, query: &str, cursor: usize) {
     let h_box = chrome + shown * per + usize::from(hits.len() > cap);
     c.clear_rect(x, y, bw, h_box);
     c.frame(x, y, bw, h_box, lang.pick("Suchen", "Search"));
+    // a long query shows its end (where the typing goes on), never past the frame
+    let room = inner.saturating_sub(3).max(1);
+    let typed: String = if query.chars().count() > room {
+        let tail: String = query
+            .chars()
+            .rev()
+            .take(room - 1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    } else {
+        query.to_owned()
+    };
     c.runs(
         x + 2,
         y + 1,
         &[
             ("›", St::AccentBold),
             (" ", St::Plain),
-            (query, St::AccentBold),
+            (&typed, St::AccentBold),
             ("_", St::Accent),
         ],
     );
