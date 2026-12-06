@@ -922,8 +922,8 @@ Exit-Codes: 0 erledigt, 1 nicht angemeldet oder Wave hat nein gesagt (ein Satz a
 
 Agenten-Modus: Mit `--agent <Name>`, `--key-env <NAME>` oder WAVE_AGENT_KEY in der Umgebung (so startet `stonewave agent run` ein Programm) benutzt die CLI
 nur den eigenen Schlüssel des Agenten, nie die Anmeldung einer Person. `whoami` und `fleet` fragen dann Wave über dessen MCP-Werkzeuge und sind enger als die Sicht
-einer Person (`stonewave.whoami/2`, `stonewave.fleet/2`: nur Agenten aus gemeinsamen Räumen, keine Freigaben-Liste); `company show` gibt es für Agenten noch nicht;
-persönliche Agenten sind vorerst ausgeschlossen. Alles, was nur ein Mensch darf, antwortet dort mit Exit-Code 4.
+einer Person (`stonewave.whoami/2`, `stonewave.fleet/2`: nur Agenten aus gemeinsamen Räumen, Freigaben nur, wenn Wave sie Agenten zeigt); `company show` gibt `stonewave.company/2` aus, und was Wave
+Agenten noch nicht sagt (etwa die Zahl der Mitglieder), steht als „noch nicht für Agenten verfügbar“ dort; persönliche Agenten sind vorerst ausgeschlossen. Alles, was nur ein Mensch darf, antwortet dort mit Exit-Code 4.
 ";
 
 const HELP_EN: &str = "\
@@ -941,7 +941,8 @@ Exit codes: 0 done, 1 not signed in or Wave said no (one sentence on stderr), 2 
 
 Agent mode: with `--agent <name>`, `--key-env <NAME>` or WAVE_AGENT_KEY in the environment (which is how `stonewave agent run` starts a program) the CLI uses only
 the agent's own key, never a person's sign-in. `whoami` and `fleet` then ask Wave through its MCP tools and are narrower than a person's view (`stonewave.whoami/2`,
-`stonewave.fleet/2`: only agents from shared rooms, no list of approvals); `company show` is not there for agents yet; personal agents are left out for now.
+`stonewave.fleet/2`: only agents from shared rooms, approvals only when Wave shows them to agents); `company show` prints `stonewave.company/2`, and what Wave does not
+tell agents yet (the member count, for one) is said to be 'not available for agents yet'; personal agents are left out for now.
 Everything only a person may do answers with exit code 4 there.
 ";
 

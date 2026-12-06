@@ -19,7 +19,8 @@
 //!
 //! - **Reads** go over Wave's MCP endpoint (`POST /mcp`, JSON-RPC, `Authorization: Bearer <agent key>`), the same tools the agent has
 //!   anyway, through the same curl as every other call. A tool has exactly the agent's rights. `whoami` is the tool `whoami`; `fleet` is the
-//!   tool `agents`. Their answers are narrower than a person's and say so (`stonewave.whoami/2`, `stonewave.fleet/2`, see `docs/json.md`).
+//!   tool `agents` (and `approvals`, when Wave offers it); `company show` is the tool `company` (and `units`). Their answers are narrower than a
+//!   person's and say so (`stonewave.whoami/2`, `stonewave.fleet/2`, `stonewave.company/2`, see `docs/json.md`).
 //! - **People-only actions** are refused before anything happens: the table in [`crate::actions`] says which ones, and this file reads that
 //!   table instead of keeping a second list. Exit code 4, `{"schema":"stonewave.error/1", "reason":"human_only", ...}` with `--json`.
 //! - **Personal agents** (an agent with an owner) are refused for now: Wave does not yet limit them to their owner's rights.
@@ -49,7 +50,7 @@ pub const EXIT_NOT_FOR_YOU: u8 = 4;
 const MAX_ITEMS: usize = 200;
 
 /// The three read commands that need a person's sign-in and that an agent does with its own key. Everything else the table marks as people-only
-/// is refused. `account.company` has no MCP tool yet: it answers "not available for agents yet".
+/// is refused. `account.company` is the MCP tools `company` and `units`.
 ///
 /// These ids are the only place agent mode looks at besides the table; the table marks the same ids `agent_self` and a test ties the two lists.
 /// (In the table they are people-only because they read with a person's sign-in; they are not released for agents, only answered differently.)
@@ -490,9 +491,6 @@ fn serve(id: &str, raw: &[String], src: &Source, json: bool, m: &Machine<'_>) ->
             return Entered::err(2, format!("stonewave: {e}\n"));
         }
     };
-    if id == "account.company" {
-        return company_not_available(json, lang);
-    }
     let reach = match resolve(src, opts.wave.as_deref(), m) {
         Ok(r) => r,
         Err(p) => return Entered::err(1, format!("stonewave: {}\n", p.text(lang))),
@@ -521,43 +519,311 @@ fn serve(id: &str, raw: &[String], src: &Source, json: bool, m: &Machine<'_>) ->
             },
         );
     }
+    if id == "account.company" {
+        return company(&mcp, json, lang);
+    }
     let fleet = match mcp.call("agents").and_then(|v| parse_agents(&v)) {
         Ok(f) => f,
+        Err(f) => return Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
+    };
+    // Wave may not offer the approvals tool (yet): "unknown tool" is then the whole answer, not an error of the fleet
+    let approvals = match mcp.call("approvals") {
+        Ok(v) => match parse_approvals(&v) {
+            Ok(a) => a,
+            Err(f) => return Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
+        },
+        Err(McpFail::NoTool) => Approvals::Unavailable("no_tool_for_agents"),
+        Err(McpFail::Forbidden(_) | McpFail::Tool(_)) => Approvals::Unavailable("refused_by_wave"),
         Err(f) => return Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
     };
     Entered::out(
         0,
         if json {
-            format!("{}\n", fleet_json(&fleet))
+            format!("{}\n", fleet_json(&fleet, &approvals))
         } else {
-            fleet_text(&me, &fleet, lang)
+            fleet_text(&me, &fleet, &approvals, lang)
         },
     )
 }
 
-/// `company show` has no MCP tool: company, units and members are not offered to agents yet.
-fn company_not_available(json: bool, lang: Lang) -> Entered {
-    let de = "Für Agenten noch nicht verfügbar: Wave bietet Agenten die Firmenansicht (Einheiten, Mitglieder) noch nicht an.";
-    let en = "Not available for agents yet: Wave does not offer agents the company view (units, members) yet.";
+// ------------------------------------------------------------------ company
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unit {
+    id: String,
+    name: String,
+    parent_id: Option<String>,
+}
+
+/// What Wave said about the company. A field Wave did not send is `None` and named in [`Company::missing`]; it is never made up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Company {
+    id: String,
+    name: String,
+    slug: Option<String>,
+    modules: Option<Vec<String>>,
+    units: Option<Vec<Unit>>,
+    member_count: Option<u64>,
+}
+
+impl Company {
+    fn missing(&self) -> Vec<&'static str> {
+        let mut m = vec![];
+        if self.modules.is_none() {
+            m.push("modules");
+        }
+        if self.units.is_none() {
+            m.push("units");
+        }
+        if self.member_count.is_none() {
+            m.push("member_count");
+        }
+        m
+    }
+}
+
+/// Modules come as `{module, version}` objects (or, tolerated, as plain names); the answer is the names.
+fn parse_modules(v: &Value) -> Option<Vec<String>> {
+    let items = v.as_array()?;
+    Some(
+        items
+            .iter()
+            .take(MAX_ITEMS)
+            .filter_map(|m| match m {
+                Value::String(s) if !s.is_empty() => Some(tame(s, 60)),
+                Value::Object(_) => opt(m, "module", 60),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// Units come as a list, or (as the `units` tool answers) as `{items: [...]}`.
+fn parse_units(v: &Value) -> Option<Vec<Unit>> {
+    let items = v.as_array().or_else(|| v.get("items")?.as_array())?;
+    Some(
+        items
+            .iter()
+            .take(MAX_ITEMS)
+            .filter_map(|u| {
+                Some(Unit {
+                    id: tame(u.get("id")?.as_str()?, 80),
+                    name: tame(u.get("name")?.as_str()?, 120),
+                    parent_id: opt(u, "parent_id", 80),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn parse_company(v: &Value, units: Option<Vec<Unit>>) -> Result<Company, McpFail> {
+    Ok(Company {
+        id: tame(text(v, "id")?, 80),
+        name: tame(text(v, "name")?, 120),
+        slug: opt(v, "slug", 60),
+        modules: v.get("modules").and_then(parse_modules),
+        units,
+        member_count: v.get("member_count").and_then(Value::as_u64),
+    })
+}
+
+/// `company show` with the agent's key: the tools `company` and, when `company` has no units of its own, `units`.
+fn company(mcp: &Mcp<'_>, json: bool, lang: Lang) -> Entered {
+    // what Wave refuses is "not for you" (4); a broken key, a lost connection or a strange answer stay what they are everywhere (1)
+    let fail = |f: McpFail| match f {
+        McpFail::Forbidden(_) | McpFail::Tool(_) | McpFail::NoTool => {
+            company_refused(&f, json, lang)
+        }
+        f => Entered::err(1, format!("stonewave: {}\n", f.sentence(lang))),
+    };
+    let answer = match mcp.call("company") {
+        Ok(v) => v,
+        Err(f) => return fail(f),
+    };
+    let mut units = answer.get("units").and_then(parse_units);
+    if units.is_none() {
+        match mcp.call("units") {
+            Ok(v) => units = parse_units(&v),
+            // the company is shown without its units, and says so
+            Err(McpFail::Forbidden(_) | McpFail::Tool(_) | McpFail::NoTool) => {}
+            Err(f) => return fail(f),
+        }
+    }
+    let co = match parse_company(&answer, units) {
+        Ok(c) => c,
+        Err(f) => return fail(f),
+    };
+    Entered::out(
+        0,
+        if json {
+            format!("{}\n", company_json(&co))
+        } else {
+            company_text(&co, lang)
+        },
+    )
+}
+
+fn company_refused(f: &McpFail, json: bool, lang: Lang) -> Entered {
     if json {
         Entered::out(
             EXIT_NOT_FOR_YOU,
             format!(
                 "{}\n",
                 json!({
-                    "schema": "stonewave.company/1",
+                    "schema": "stonewave.error/1",
+                    "error": "not_allowed",
+                    "reason": "refused_by_wave",
                     "applicable": false,
-                    "reason": "not_available_for_agents",
                     "as": "agent",
-                    "message": de,
+                    "message": f.sentence(Lang::En),
                 })
             ),
         )
     } else {
         Entered::err(
             EXIT_NOT_FOR_YOU,
-            format!("stonewave: {}\n", lang.pick(de, en)),
+            format!("stonewave: {}\n", f.sentence(lang)),
         )
+    }
+}
+
+fn company_json(c: &Company) -> Value {
+    json!({
+        "schema": "stonewave.company/2",
+        "as": "agent",
+        "id": c.id,
+        "name": c.name,
+        "slug": c.slug,
+        "modules": c.modules,
+        "units": c.units.as_ref().map(|us| us.iter().map(|u| json!({
+            "id": u.id, "name": u.name, "parent_id": u.parent_id,
+        })).collect::<Vec<_>>()),
+        "member_count": c.member_count,
+        "missing": c.missing(),
+    })
+}
+
+fn company_text(c: &Company, lang: Lang) -> String {
+    let slug = c
+        .slug
+        .as_ref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    let nope = lang.pick(
+        "noch nicht für Agenten verfügbar",
+        "not available for agents yet",
+    );
+    let mut o = lang.pick(
+        format!("Firma „{}“{slug}, wie ein Agent sie sieht:\n", c.name),
+        format!("Company “{}”{slug}, as an agent sees it:\n", c.name),
+    );
+    let modules = match &c.modules {
+        None => nope.to_owned(),
+        Some(m) if m.is_empty() => lang.pick("keine", "none").to_owned(),
+        Some(m) => m.join(", "),
+    };
+    o.push_str(&format!("{}: {modules}\n", lang.pick("Module", "Modules")));
+    let members = c
+        .member_count
+        .map_or_else(|| nope.to_owned(), |n| n.to_string());
+    o.push_str(&format!(
+        "{}: {members}\n",
+        lang.pick("Mitglieder", "Members")
+    ));
+    let head = lang.pick("Einheiten", "Units");
+    match &c.units {
+        None => o.push_str(&format!("{head}: {nope}\n")),
+        Some(us) if us.is_empty() => {
+            o.push_str(&format!("{head}: {}\n", lang.pick("keine", "none")));
+        }
+        Some(us) => {
+            o.push_str(&format!("{head} ({}):\n", us.len()));
+            for u in us {
+                let under = u.parent_id.as_ref().map(|p| {
+                    let name = us
+                        .iter()
+                        .find(|x| &x.id == p)
+                        .map_or(p.as_str(), |x| x.name.as_str());
+                    format!(" · {} {name}", lang.pick("gehört zu", "under"))
+                });
+                o.push_str(&format!(
+                    "  {} ({}){}\n",
+                    u.name,
+                    u.id,
+                    under.unwrap_or_default()
+                ));
+            }
+        }
+    }
+    o.push_str(lang.pick(
+        "Das ist die Sicht des Agenten und enger als die einer Person: Er sieht nur, was sein Schlüssel in Wave erlaubt.\n",
+        "This is the agent's view and narrower than a person's: it sees only what its key allows in Wave.\n",
+    ));
+    o
+}
+
+// ------------------------------------------------------------------ approvals
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Approval {
+    id: String,
+    title: String,
+    status: String,
+    action: Option<String>,
+    created_at: Option<String>,
+    /// A link to the card, when Wave has one (it has none for single cards yet).
+    url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Approvals {
+    /// Wave does not offer the list to agents (or refused it): the reason as a word.
+    Unavailable(&'static str),
+    Open {
+        open: u64,
+        items: Vec<Approval>,
+    },
+}
+
+fn parse_approvals(v: &Value) -> Result<Approvals, McpFail> {
+    let items = v
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or(McpFail::Shape)?;
+    let items: Vec<Approval> = items
+        .iter()
+        .take(MAX_ITEMS)
+        .map(|a| {
+            Ok(Approval {
+                id: tame(text(a, "id")?, 80),
+                title: tame(text(a, "title")?, 200),
+                status: tame(text(a, "status")?, 20),
+                action: opt(a, "action", 80),
+                created_at: opt(a, "created_at", 40),
+                // only a web link is shown as one
+                url: opt(a, "url", 400)
+                    .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+            })
+        })
+        .collect::<Result<_, McpFail>>()?;
+    let open = v
+        .get("open")
+        .and_then(Value::as_u64)
+        .unwrap_or(items.len() as u64);
+    Ok(Approvals::Open { open, items })
+}
+
+fn approvals_json(a: &Approvals) -> Value {
+    match a {
+        Approvals::Unavailable(reason) => json!({ "available": false, "reason": reason }),
+        Approvals::Open { open, items } => json!({
+            "available": true,
+            "open": open,
+            "items": items.iter().map(|i| json!({
+                "id": i.id, "title": i.title, "status": i.status, "action": i.action,
+                "created_at": i.created_at, "url": i.url,
+            })).collect::<Vec<_>>(),
+        }),
     }
 }
 
@@ -767,7 +1033,9 @@ enum McpFail {
     /// 403 with Wave's code (`not_external`: Wave runs this agent itself).
     Forbidden(String),
     RateLimited,
-    /// The tool answered with an error (`not_found`, `forbidden`, ...), or Wave does not offer it.
+    /// Wave does not offer this tool to the caller (JSON-RPC "unknown tool"): it is not there, or not for this agent.
+    NoTool,
+    /// The tool answered with an error (`not_found`, `forbidden`, ...).
     Tool(String),
     Other(u16),
     Shape,
@@ -784,6 +1052,7 @@ impl McpFail {
                 format!("Wave does not allow the agent to do this ({})", tame(c, 40)),
             ),
             McpFail::RateLimited => lang.pick("Wave bittet, einen Moment zu warten (zu viele Anfragen).", "Wave asks you to wait a moment (too many requests).").into(),
+            McpFail::NoTool => lang.pick("Wave bietet dem Agenten das nicht an (das Werkzeug ist unbekannt).", "Wave does not offer this to the agent (the tool is unknown).").into(),
             McpFail::Tool(c) if c == "not_found" => lang.pick("Wave bietet dem Agenten das nicht an (Wave antwortet: nicht gefunden).", "Wave does not offer this to the agent (Wave answers: not found).").into(),
             McpFail::Tool(c) => lang.pick(
                 format!("Wave hat das Werkzeug abgelehnt ({})", tame(c, 40)),
@@ -830,6 +1099,13 @@ impl Mcp<'_> {
         if let Some(e) = v.get("error") {
             // a JSON-RPC error: the tool is unknown (not offered), or the call was wrong
             let code = e.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let unknown = e
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.starts_with("unknown tool"));
+            if code == -32602 && unknown {
+                return Err(McpFail::NoTool);
+            }
             return Err(McpFail::Tool(format!("rpc {code}")));
         }
         let result = v.get("result").ok_or(McpFail::Shape)?;
@@ -1060,7 +1336,7 @@ fn parse_agents(v: &Value) -> Result<Vec<Colleague>, McpFail> {
     Ok(out)
 }
 
-fn fleet_json(f: &[Colleague]) -> Value {
+fn fleet_json(f: &[Colleague], approvals: &Approvals) -> Value {
     json!({
         "schema": "stonewave.fleet/2",
         "as": "agent",
@@ -1073,12 +1349,15 @@ fn fleet_json(f: &[Colleague]) -> Value {
             "last_seen_at": a.last_seen_at,
             "shared_rooms": a.rooms.iter().map(|r| json!({"id": r.id, "name": r.name, "kind": r.kind})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "approvals": { "available": false, "reason": "no_tool_for_agents" },
-        "narrower": ["agents_in_shared_rooms_only", "approvals_not_listed"],
+        "approvals": approvals_json(approvals),
+        "narrower": match approvals {
+            Approvals::Open { .. } => vec!["agents_in_shared_rooms_only"],
+            Approvals::Unavailable(_) => vec!["agents_in_shared_rooms_only", "approvals_not_listed"],
+        },
     })
 }
 
-fn fleet_text(me: &AgentMe, f: &[Colleague], lang: Lang) -> String {
+fn fleet_text(me: &AgentMe, f: &[Colleague], approvals: &Approvals, lang: Lang) -> String {
     let mut o = lang.pick(
         format!(
             "Flotte, wie der Agent „{}“ sie sieht: {}\n",
@@ -1120,10 +1399,29 @@ fn fleet_text(me: &AgentMe, f: &[Colleague], lang: Lang) -> String {
         o.push('\n');
     }
     o.push('\n');
-    o.push_str(lang.pick(
-        "Das ist die Sicht des Agenten und enger als die einer Person: nur Agenten aus gemeinsamen Räumen, und offene Freigaben zeigt Wave Agenten hier noch nicht.\n",
-        "This is the agent's view and narrower than a person's: only agents from shared rooms, and Wave does not show agents the open approvals here yet.\n",
-    ));
+    match approvals {
+        Approvals::Open { open, items } => {
+            o.push_str(&lang.pick(
+                format!("Offene Freigaben: {open}\n"),
+                format!("Open approvals: {open}\n"),
+            ));
+            for i in items {
+                let link = i
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| lang.pick("in Wave öffnen", "open in Wave").to_owned());
+                o.push_str(&format!("  {} · {} · {link}\n", i.title, i.status));
+            }
+            o.push_str(lang.pick(
+                "\nDas ist die Sicht des Agenten und enger als die einer Person: nur Agenten aus gemeinsamen Räumen. Freigaben werden in Wave entschieden, nie hier.\n",
+                "\nThis is the agent's view and narrower than a person's: only agents from shared rooms. Approvals are decided in Wave, never here.\n",
+            ));
+        }
+        Approvals::Unavailable(_) => o.push_str(lang.pick(
+            "Das ist die Sicht des Agenten und enger als die einer Person: nur Agenten aus gemeinsamen Räumen, und offene Freigaben zeigt Wave Agenten hier noch nicht.\n",
+            "This is the agent's view and narrower than a person's: only agents from shared rooms, and Wave does not show agents the open approvals here yet.\n",
+        )),
+    }
     o
 }
 
