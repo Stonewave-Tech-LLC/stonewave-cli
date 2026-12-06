@@ -1011,6 +1011,9 @@ pub fn to_json_pc(host: &str, checks: &[Check]) -> String {
     json_with(host, checks, r#","os":"windows""#)
 }
 
+/// The schema name of `doctor --json` (`doctor --health --json` is `stonewave.health/1`, a different report).
+pub const SCHEMA: &str = "stonewave.doctor/1";
+
 fn json_with(host: &str, checks: &[Check], tail: &str) -> String {
     let items: Vec<String> = checks
         .iter()
@@ -1024,7 +1027,7 @@ fn json_with(host: &str, checks: &[Check], tail: &str) -> String {
         })
         .collect();
     format!(
-        r#"{{"host":"{}","passed":{},"checks":[{}],"applicable":true{tail}}}"#,
+        r#"{{"schema":"{SCHEMA}","host":"{}","passed":{},"checks":[{}],"applicable":true{tail}}}"#,
         json_escape(host),
         passed(checks),
         items.join(",")
@@ -1468,11 +1471,22 @@ mod tests {
     }
 
     #[test]
+    fn the_schema_is_the_same_for_a_server_and_a_pc_and_not_the_health_schema() {
+        let checks = run_all(&good_server());
+        for j in [to_json("h", &checks), to_json_pc("h", &checks)] {
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            assert_eq!(v["schema"], "stonewave.doctor/1");
+        }
+        assert_eq!(SCHEMA, "stonewave.doctor/1");
+        assert_ne!(SCHEMA, crate::health_checks::SCHEMA);
+    }
+
+    #[test]
     fn json_is_one_object() {
         let checks = run_all(&good_server());
         let j = to_json("srv \"1\"", &checks);
         assert!(
-            j.starts_with(r#"{"host":"srv \"1\"","passed":true,"checks":[{"id":"os","level":"ok""#),
+            j.starts_with(r#"{"schema":"stonewave.doctor/1","host":"srv \"1\"","passed":true,"checks":[{"id":"os","level":"ok""#),
             "{j}"
         );
         assert_eq!(j.matches(r#""id":"#).count(), CHECKS.len());

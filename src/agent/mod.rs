@@ -130,6 +130,17 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
         print!("{}", cli::help(lang));
         return ExitCode::SUCCESS;
     }
+    // `--no-input`: what would ask needs `--yes` (connect: or `--no-station`, which answers the one question with no)
+    if crate::no_input::on() {
+        let missing = match args.sub {
+            cli::Sub::Connect if !args.yes && !args.no_station => Some(("agent connect", "--yes")),
+            cli::Sub::Disconnect if !args.yes => Some(("agent disconnect", "--yes")),
+            _ => None,
+        };
+        if let Some((name, flag)) = missing {
+            return crate::no_input::refuse(lang, false, name, flag);
+        }
+    }
     if running_as_root() {
         eprintln!(
             "stonewave agent: {}",

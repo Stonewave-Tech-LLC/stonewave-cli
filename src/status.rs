@@ -13,6 +13,9 @@ use crate::style::{ColorMode, pal};
 use crate::term::{Result, Term};
 use crate::ui::{DETAIL, INDENT, kv};
 
+/// The schema name of `status --json` (on a Linux server and, with `"os": "windows"`, on a PC).
+pub const SCHEMA: &str = "stonewave.status/1";
+
 /// What reading the state file said. `/var/lib/stonewave` is private to the daemon user, so a person without sudo gets
 /// `Denied`, which is not the same as "not set up".
 #[derive(Debug, Clone, PartialEq)]
@@ -550,6 +553,7 @@ pub(crate) fn health_json(h: &Value, now: u64) -> Value {
 pub fn report_json(i: &Inputs) -> Value {
     let base = |readable: bool, set_up: Value| {
         json!({
+            "schema": SCHEMA,
             "applicable": true,
             "stonewave": crate::VERSION,
             "ts": i.now,
@@ -659,6 +663,19 @@ mod tests {
             trusted_devices: 2,
             agent_ssh: "active".into(),
             daemon: "active".into(),
+        }
+    }
+
+    #[test]
+    fn every_state_carries_the_schema_of_status_and_it_is_not_the_health_schema() {
+        assert_eq!(SCHEMA, "stonewave.status/1");
+        assert_ne!(SCHEMA, crate::health_checks::SCHEMA);
+        let mut missing = inputs();
+        missing.state = Access::Missing;
+        let mut denied = inputs();
+        denied.state = Access::Denied;
+        for i in [inputs(), missing, denied] {
+            assert_eq!(report_json(&i)["schema"], SCHEMA);
         }
     }
 

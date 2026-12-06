@@ -21,6 +21,9 @@ fn one_json_object_no_colour_exit_zero() {
             out.status.code(),
             if cfg!(windows) { Some(0) } else { Some(4) }
         );
+        // the PC's report and the "not here" object of a Mac both carry the schema of `status --json`
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON object");
+        assert_eq!(v["schema"], "stonewave.status/1");
         return;
     }
     let out = common::stonewave()
@@ -38,6 +41,7 @@ fn one_json_object_no_colour_exit_zero() {
     assert_eq!(text.lines().count(), 1, "one line: {text:?}");
     let v: serde_json::Value = serde_json::from_str(text.trim()).expect("one JSON object");
     assert!(v.is_object());
+    assert_eq!(v["schema"], "stonewave.status/1");
     for key in [
         "stonewave",
         "ts",

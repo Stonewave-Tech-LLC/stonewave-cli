@@ -43,7 +43,11 @@ fn doctor_json_has_the_shape_of_the_linux_doctor_plus_os() {
     let obj = v.as_object().unwrap();
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["applicable", "checks", "host", "os", "passed"]);
+    assert_eq!(
+        keys,
+        ["applicable", "checks", "host", "os", "passed", "schema"]
+    );
+    assert_eq!(v["schema"], "stonewave.doctor/1");
     assert_eq!(v["applicable"], true);
     assert_eq!(v["os"], "windows");
     assert!(v["host"].as_str().is_some_and(|h| !h.is_empty()));

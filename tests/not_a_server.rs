@@ -132,10 +132,16 @@ fn json_says_not_applicable_and_keeps_the_usual_schema() {
             Some("stonewave.updates/1"),
         ));
         cases.push((&["server", "logs", "--json"][..], Some("stonewave.logs/1")));
-        cases.push((&["doctor", "--json"][..], None));
-        cases.push((&["server", "check", "--json"][..], None));
-        cases.push((&["status", "--json"][..], None));
-        cases.push((&["server", "status", "--json"][..], None));
+        cases.push((&["doctor", "--json"][..], Some("stonewave.doctor/1")));
+        cases.push((
+            &["server", "check", "--json"][..],
+            Some("stonewave.doctor/1"),
+        ));
+        cases.push((&["status", "--json"][..], Some("stonewave.status/1")));
+        cases.push((
+            &["server", "status", "--json"][..],
+            Some("stonewave.status/1"),
+        ));
     }
     for (args, schema) in cases {
         let o = run(args);

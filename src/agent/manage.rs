@@ -18,6 +18,9 @@ use crate::flow::Outcome;
 use crate::lang::Lang;
 use crate::term::Result;
 
+/// The schema name of `agent status --json`.
+pub const SCHEMA: &str = "stonewave.agent-status/1";
+
 /// A key that runs out within this many days is called out.
 pub const WARN_DAYS: i64 = 14;
 
@@ -322,6 +325,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         .map(|w| lang.pick(w.0.clone(), w.1.clone()))
         .collect();
     let json = json!({
+        "schema": SCHEMA,
         "stonewave": crate::VERSION,
         "connected": true,
         "agent": {"key": st.agent, "name": st.agent_name, "id": st.agent_id},
@@ -422,7 +426,7 @@ pub fn status(
 /// `status --json`: one object on one line. No secrets.
 pub fn status_json(ctx: &Ctx<'_>, agent: Option<&str>, wave: Option<&str>) -> String {
     let none = |why: String| {
-        json!({"stonewave": crate::VERSION, "connected": false, "reason": scrub(&why)}).to_string()
+        json!({"schema": SCHEMA, "stonewave": crate::VERSION, "connected": false, "reason": scrub(&why)}).to_string()
     };
     // the JSON never depends on the language: its `reason` is the English sentence
     let name = match pick_agent(ctx.dirs, agent, false, Lang::En) {

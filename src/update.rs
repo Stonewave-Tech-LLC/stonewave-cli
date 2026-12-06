@@ -70,6 +70,7 @@ Bei einer Server-Installation (root, /usr/local/bin) geht nur --check: Dort erse
 Optionen:
   --check   nur nachsehen: \"aktuell\" oder \"neu: x.y.z\"; nichts wird geladen oder geändert
   --json    mit --check: ein JSON-Objekt (Schema stonewave.update/1)
+  --yes     mit --no-input: ja sagen (ohne --no-input fragt `update` nie; das Menü fragt vorher)
   --lang <de|en>  die Sprache der Texte (Standard: de); JSON ändert sich nicht
   -h, --help  Diese Hilfe
 
@@ -89,6 +90,7 @@ On a server install (root, /usr/local/bin) only --check works: install.sh replac
 Options:
   --check   only look: \"up to date\" or \"new: x.y.z\", nothing is downloaded or changed
   --json    with --check: one JSON object (schema stonewave.update/1)
+  --yes     with --no-input: say yes (without --no-input `update` never asks; the menu asks first)
   --lang <de|en>  the language of the text (default: de); JSON does not change
   -h, --help  This help
 
@@ -791,18 +793,27 @@ fn clean_aside(exe: &Path) {
 struct Opts {
     check: bool,
     json: bool,
+    yes: bool,
+}
+
+/// Whether these words are a command line of `stonewave update` (the list of actions is tested against the parsers).
+#[cfg(test)]
+pub(crate) fn accepts(raw: &[String]) -> bool {
+    parse_args(raw, Lang::En).is_ok()
 }
 
 fn parse_args(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
     let mut o = Opts {
         check: false,
         json: false,
+        yes: false,
     };
     for a in raw {
         match a.as_str() {
             "-h" | "--help" | "help" => return Ok(None),
             "--check" => o.check = true,
             "--json" => o.json = true,
+            "--yes" => o.yes = true,
             s if s.starts_with('-') => {
                 return Err(lang.pick(
                     format!("unbekannte Option {s}"),
@@ -953,6 +964,10 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
             };
         }
     };
+    // `--no-input`: installing replaces this program; the menu asks first, so a run that never asks must say yes itself
+    if crate::no_input::on() && !opts.check && !opts.yes {
+        return crate::no_input::refuse(lang, opts.json, "update", "--yes");
+    }
     let facts = gather(&source, &exe, gather_lang);
     if opts.check {
         return check(&opts, &facts, lang);
