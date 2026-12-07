@@ -122,6 +122,13 @@ pub trait Probe: Sync {
             stderr: String::new(),
         })
     }
+    /// Like `run_checked`, for the read-only probes whose answer decides what an apply does next (`stat`, `systemctl`, `dpkg-query`, `ufw`):
+    /// on a real Linux machine the program is looked up in a fixed list of folders and runs with a cleared environment (a fixed `PATH`,
+    /// `LC_ALL=C`, `LANG=C`), the way the changing commands do, so the caller's `PATH` does not choose the program and its locale does not
+    /// change the wording that is parsed. A made-up server answers `run_checked`.
+    fn run_fixed(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+        self.run_checked(cmd, args)
+    }
     /// `gpg --show-keys --with-colons <file>`: what the keys in a key file are (it does not import them). The real machine runs it with a
     /// throw-away `GNUPGHOME`, so that reading a key never creates or changes `~/.gnupg`; a made-up server answers `run_checked("gpg", ..)`.
     fn key_colons(&self, file: &str) -> Option<Ran> {
@@ -207,6 +214,12 @@ impl Probe for System {
         run_with_timeout_split(cmd, args, SLOW_COMMAND_TIMEOUT)
     }
 
+    #[cfg(unix)]
+    fn run_fixed(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+        let bin = resolve_bin(cmd)?;
+        run_clean(&bin, args, &[("PATH", FIXED_PATH)], SLOW_COMMAND_TIMEOUT)
+    }
+
     fn key_colons(&self, file: &str) -> Option<Ran> {
         key_colons_in_throwaway_home(file)
     }
@@ -274,19 +287,45 @@ impl Probe for System {
     }
 }
 
+/// Where the programs of a module (the changing commands of `apply.rs` and the read-only probes of a check) are looked for: fixed, so the
+/// caller's `PATH` cannot choose the program.
+#[cfg(unix)]
+const BIN_DIRS: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// The `PATH` those programs run with (the folders of [`BIN_DIRS`], in the same order).
+#[cfg(unix)]
+pub(crate) const FIXED_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The full path of `cmd` in the first folder of [`BIN_DIRS`] that has it.
+#[cfg(unix)]
+pub(crate) fn resolve_bin(cmd: &str) -> Option<String> {
+    BIN_DIRS
+        .iter()
+        .map(|d| format!("{d}/{cmd}"))
+        .find(|p| std::path::Path::new(p).is_file())
+}
+
 /// `gpg --show-keys` with a new, empty `GNUPGHOME` (mode 0700, removed afterwards), so that it leaves nothing in the caller's home.
 #[cfg(unix)]
 fn key_colons_in_throwaway_home(file: &str) -> Option<Ran> {
     use std::os::unix::fs::DirBuilderExt;
+    let gpg = resolve_bin("gpg")?;
     let mut rnd = [0u8; 8];
     getrandom::getrandom(&mut rnd).ok()?;
     let name: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
     let home = format!("/tmp/stonewave-gpg-{name}");
     std::fs::DirBuilder::new().mode(0o700).create(&home).ok()?;
-    let out = run_with_env(
-        "gpg",
+    let out = run_clean(
+        &gpg,
         &["--batch", "--no-tty", "--show-keys", "--with-colons", file],
-        &[("GNUPGHOME", home.as_str())],
+        &[("PATH", FIXED_PATH), ("GNUPGHOME", home.as_str())],
         SLOW_COMMAND_TIMEOUT,
     );
     let _ = std::fs::remove_dir_all(&home);
@@ -1341,6 +1380,19 @@ pub(crate) fn plain_screen_kind(host: &str, checks: &[Check], lang: Lang, kind: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fixed_probe_runs_with_a_cleared_environment_and_a_fixed_path() {
+        let r = SYSTEM.run_fixed("env", &[]).expect("env runs");
+        assert_eq!(r.code, Some(0));
+        let mut lines: Vec<&str> = r.stdout.lines().collect();
+        lines.sort_unstable();
+        let path = format!("PATH={FIXED_PATH}");
+        assert_eq!(lines, ["LANG=C", "LC_ALL=C", path.as_str()]);
+        // a program that is in none of the fixed folders is not found, whatever the caller's PATH says
+        assert!(SYSTEM.run_fixed("stonewave-no-such-program", &[]).is_none());
+    }
     use std::collections::HashMap;
 
     #[cfg(windows)]

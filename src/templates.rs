@@ -1264,8 +1264,9 @@ fn first_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or("")
 }
 
+/// A read-only probe whose answer decides what an apply does next: fixed program folders and a cleared environment on a real machine.
 fn ran(p: &dyn Probe, cmd: &str, args: &[&str]) -> Option<Ran> {
-    p.run_checked(cmd, args)
+    p.run_fixed(cmd, args)
 }
 
 /// The primary keys in `gpg --show-keys --with-colons` output: the fingerprint and the validity letter gpg gives (`e` expired, `r` revoked).
@@ -2307,6 +2308,45 @@ mod tests {
         }
         fn env(&self, _: &str) -> Option<String> {
             None
+        }
+    }
+
+    /// A probe that tells the two ways of running a command apart.
+    struct Which;
+
+    impl Probe for Which {
+        fn read(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn run_checked(&self, _: &str, _: &[&str]) -> Option<Ran> {
+            None
+        }
+        fn run_fixed(&self, cmd: &str, _: &[&str]) -> Option<Ran> {
+            Some(Ran {
+                code: Some(0),
+                stdout: format!("fixed {cmd}"),
+                stderr: String::new(),
+            })
+        }
+        fn connect(&self, _: &str, _: u16) -> std::result::Result<Duration, String> {
+            Err("not asked".into())
+        }
+        fn env(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_read_only_probes_of_a_check_run_the_fixed_way() {
+        for cmd in ["stat", "systemctl", "dpkg-query", "ufw"] {
+            let r = ran(&Which, cmd, &[]).expect("answered");
+            assert_eq!(r.stdout, format!("fixed {cmd}"));
         }
     }
 
