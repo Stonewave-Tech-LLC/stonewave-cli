@@ -553,6 +553,28 @@ still has it. `stonewave daemon` keeps the line to Wave (see
 [docs/relay-protocol.md](docs/relay-protocol.md)) and `/var/lib/stonewave/health.json` fresh. Without a server key it only
 keeps the local health report.
 
+## admin: signing agent certificates yourself (interim)
+
+Until Wave signs the short-lived agent certificates itself, an admin can do it on their own PC. These commands are for people: they ask for the key's passphrase on the terminal, so they refuse `--no-input`, a stdin that is not a terminal and agent mode.
+
+```bash
+stonewave admin init                                     # makes the signing key on this PC, prints the PUBLIC key only
+stonewave admin sign --key agent.pub --principal sw.logs --valid 15m --identity "Sam"
+sudo stonewave admin trust admin_signing_key.pub         # on the server: trust that key (the list that setup --trust-file fills)
+sudo stonewave admin list                                # trusted keys by fingerprint
+sudo stonewave admin revoke-cert 1733400000 --key SHA256:...   # refuse one certificate by serial
+sudo stonewave admin untrust SHA256:...                  # refuse every certificate that key signed
+```
+
+- The principals are from a fixed list: `sw.health`, `sw.logs`, `sw.read`, `sw.restart@<id>`, `sw.deploy@<id>`, `sw.rollback@<id>`. `sw.elevate`, `sw.shell` and everything else are refused before the key is touched.
+- A certificate is valid for 15 minutes unless you say otherwise, and for 1 hour at most. The cap is in the program, not a flag.
+- Serials only go up and are never reused. The key is made with the system `ssh-keygen` (no new crates), as a file readable by your user only; on Windows the folder is locked to your user with `icacls`.
+- **The limit, said plainly:** the signing key is a file on your PC. Malware that runs as you can use it if it also gets the passphrase, which is why `sign` asks every time. A hardware key or the system keychain is a later step.
+- The server checks every call again, not only at login: signer still trusted, serial not revoked, no `sw.elevate`/`sw.shell`, valid for 1 hour at most. A refusal exits `126` with one audit line.
+- When the Wave app signs the certificates, nothing else changes on the server: `admin untrust` for this interim key is the whole step.
+
+See [docs/agents.md](docs/agents.md) and [docs/json.md](docs/json.md).
+
 ## For agents and scripts
 
 - `stonewave actions --json` lists everything this program does as one JSON object (`stonewave.actions/1`): the stable id, the area, the command to type, the schema of its `--json` output, where it runs, what it needs, and whether it is for people only. Each action says `available_here`, and why not when it is false. Without `--json` the same list is printed as text for this machine; `--area <area>` keeps one area.
@@ -600,6 +622,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/templates.rs`, `templates/` | `module list|check|plan`: the module format `stonewave.module/1`, strict parameters, the checks per step kind, the plan and its hash; the manifests and file templates embedded into the program |
 | `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`, `services`) |
 | `src/operations.rs` | the catalogue of named server operations (names, classes, arguments, principals, result schemas), the strict parser and the allow list; published as `server_operations` in `actions --json` |
+| `src/admin.rs`, `src/admin_server.rs`, `src/ssh_cert.rs` | `admin`: the interim signer on the admin's PC (key, serials, `ssh-keygen -s`), the trust and revoke commands on the server, and the one reader of OpenSSH user certificates that `agent-shell` uses |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |
 | `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon`; the line to Wave; the server key, signing and frames; the health report |
 | `src/status.rs`, `src/pc_status.rs` | `stonewave status`; on a Windows PC the state of the PC (line, task, last report) |

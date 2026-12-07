@@ -274,8 +274,26 @@ mod auth_file {
         out.extend(s);
     }
 
-    /// The text of `SSH_USER_AUTH`'s file for a made-up ed25519 certificate (only the part up to the principals is real).
+    /// The key that signed the made-up certificates: an ed25519 public key blob of made-up bytes.
+    fn signer_blob() -> Vec<u8> {
+        let mut b = Vec::new();
+        put(&mut b, b"ssh-ed25519");
+        put(&mut b, &[5u8; 32]);
+        b
+    }
+
+    /// The trust list of the made-up server: the signer above.
+    fn trust_text() -> String {
+        format!("ssh-ed25519 {} made-up-ca\n", b64(&signer_blob()))
+    }
+
+    /// The text of `SSH_USER_AUTH`'s file for a made-up ed25519 user certificate, valid now for 15 minutes (the signature is not real: sshd
+    /// checks that, the agent shell does not).
     fn auth_text(principals: &[&str]) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let kind = "ssh-ed25519-cert-v01@openssh.com";
         let mut b = Vec::new();
         put(&mut b, kind.as_bytes());
@@ -289,7 +307,13 @@ mod auth_file {
             put(&mut list, p.as_bytes());
         }
         put(&mut b, &list);
-        b.extend([0u8; 16]);
+        b.extend((now - 60).to_be_bytes());
+        b.extend((now + 840).to_be_bytes());
+        put(&mut b, b"");
+        put(&mut b, b"");
+        put(&mut b, b"");
+        put(&mut b, &signer_blob());
+        put(&mut b, &[1u8; 16]);
         format!("publickey {kind} {}\n", b64(&b))
     }
 
@@ -308,6 +332,11 @@ mod auth_file {
                 "STONEWAVE_TEST_PRINCIPALS_FILE",
                 file(dir, "principals", roles),
             )
+            .env(
+                "STONEWAVE_TEST_TRUST_FILE",
+                file(dir, "trusted", &trust_text()),
+            )
+            .env("STONEWAVE_TEST_REVOKED_FILE", dir.join("no-such-list"))
             .env_remove("SSH_USER_AUTH");
         if let Some(a) = auth {
             c.env("SSH_USER_AUTH", a);

@@ -19,6 +19,17 @@ This tool will give software agents scoped access to servers, so we take reports
   daemon from holding a line, and cannot log in to anything. Details and the plan: [docs/relay-protocol.md](docs/relay-protocol.md)
   ("Known limit").
 
+## The interim signer for agent certificates (`stonewave admin`)
+
+Until Wave signs the short-lived agent certificates itself, an admin can sign them with a key on their own PC. What that is, and what it is not:
+
+- **What `admin sign` can sign.** A user certificate for an agent's public key with principals from a fixed list in the program (`sw.health`, `sw.logs`, `sw.read`, `sw.restart@<id>`, `sw.deploy@<id>`, `sw.rollback@<id>`, the id checked). Never `sw.elevate`, never `sw.shell`, nothing else, no extensions, no critical options. At most 1 hour, 15 minutes by default; the cap is in the program and is not a flag.
+- **The server does not take the signer's word for it.** sshd checks the signature, the time window, one matching principal and its revoked-keys file, once at login. The agent shell checks the certificate again on every call: the window of the certificate itself is at most 1 hour, every principal is on the list (sshd accepts a certificate when one of them matches), the signer is in the trust list now, the serial is not on the list of revoked certificates. A list it cannot read, or a damaged line in the list of revoked certificates, refuses the call. A certificate with a critical option that OpenSSH does not know is refused as well (sshd does the same at login); `force-command`, `source-address`, `verify-required` and any extension (for example one that names the server) are no reason to refuse. The signer may be an ed25519 or an ECDSA P-256 key (the two types the trust list takes). An admin who edits the trust list (`admin untrust`) or revokes a serial (`admin revoke-cert`) therefore cuts sessions that are already open.
+- **The signing key.** A file in a folder of its own on the admin's PC, protected by a passphrase that `ssh-keygen` asks for on the terminal (the program never takes or passes one), readable by the user only (on Windows the folder is locked to the user with `icacls`). `admin init` removes the key again when it turns out to have no passphrase. `init` and `sign` refuse `--no-input`, a stdin that is not a terminal and agent mode.
+- **The honest limit.** A file on a PC can be used by malware that runs as the same user, if it also gets the passphrase. Every `sign` asks for it and the certificates are short, but this is not a hardware or keychain store; that is a later step. Keep the PC clean, and untrust the key (`admin untrust`) if you doubt it.
+- **Revocation.** One certificate: `admin revoke-cert <serial> --key <fingerprint>` (the plain list the agent shell reads, and sshd's own list). All certificates of a key: `admin untrust`. Both write an audit line.
+- **Leaving the interim.** When Wave signs, `admin untrust` for the interim key is the whole step on the server.
+
 ## What the commands do
 
 - `connect --demo` only plays the screens: it changes nothing and talks to no server.
