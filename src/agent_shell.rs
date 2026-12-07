@@ -12,6 +12,12 @@
 //! Nothing the caller writes reaches a command, a path or an option: the line must be a catalogue word, plus at most one service `id` of a
 //! strict shape and a trailing `dry-run`. Anything else (another unit, a path, an option, a shell character) is refused.
 //!
+//! **The certificate that logged in is judged on every call** ([`check_certificate`]). sshd has checked its signature, its time and that one of
+//! its principals is on the agent user's list. The forced command checks the rest, because sshd accepts a certificate when *one* principal
+//! matches and only looks once, at login: the certificate must be a user certificate, valid now and never for more than one hour, carry only
+//! principals an admin may sign (never `sw.elevate` or `sw.shell`, none unknown), be signed by a key that is in the trust list *now*, and not
+//! be on the list of revoked certificates. Each refusal is exit code 126 and one audit line.
+//!
 //! Every call, answered or refused, is one line in the audit log. For `logs` and for every operation of the catalogue that is not a classic
 //! one, the audit line has to be written *before* anything runs or is printed: when it cannot be written, nothing runs.
 
@@ -23,57 +29,160 @@ use serde_json::{Value, json};
 use crate::doctor::{self, Probe};
 use crate::logs::{self, LogFiles};
 use crate::operations::{self, AllowList, Call, Operation};
-use crate::{b64, health, services, setup};
+use crate::{health, services, setup, ssh_cert};
 
 // ---------------------------------------------------------------- who is asking
-
-fn take_string(b: &[u8], at: &mut usize) -> Option<Vec<u8>> {
-    let len = u32::from_be_bytes(b.get(*at..*at + 4)?.try_into().ok()?) as usize;
-    *at += 4;
-    let s = b.get(*at..at.checked_add(len)?)?.to_vec();
-    *at += len;
-    Some(s)
-}
-
-fn skip(b: &[u8], at: &mut usize, n: usize) -> Option<()> {
-    b.get(*at..at.checked_add(n)?)?;
-    *at += n;
-    Some(())
-}
 
 /// The principals of the certificate that logged in, from `SSH_USER_AUTH` (`ExposeAuthInfo`): `publickey <type> <base64 certificate>`.
 /// None when it is not a certificate this build can read (the caller is then refused).
 pub fn principals(auth: &str) -> Option<Vec<String>> {
-    let line = auth.lines().find(|l| l.starts_with("publickey "))?;
-    let mut words = line.split_whitespace().skip(1);
-    let kind = words.next()?;
-    let blob = b64::decode(words.next()?)?;
-    let mut at = 0;
-    let inner_kind = String::from_utf8(take_string(&blob, &mut at)?).ok()?;
-    if inner_kind != kind {
-        return None;
-    }
-    take_string(&blob, &mut at)?; // nonce
-    match kind {
-        "ssh-ed25519-cert-v01@openssh.com" => {
-            take_string(&blob, &mut at)?; // public key
+    ssh_cert::parse_auth(auth).map(|c| c.principals)
+}
+
+// ---------------------------------------------------------------- the certificate itself
+
+/// What the server says about certificates, read fresh for every call: who it trusts as a signer and which certificates were revoked one by one.
+/// `None` means the file is there and could not be read safely: the call is then refused (fail closed).
+pub struct CertPolicy {
+    /// The `SHA256:` fingerprints of the keys in the server's trust list (the certificate authorities sshd takes).
+    pub trusted_signers: Option<Vec<String>>,
+    /// `(serial, fingerprint of the signer)` of every revoked certificate.
+    pub revoked: Option<Vec<(u64, String)>>,
+}
+
+/// The fingerprints of every key in a trust list (one public key per line, `#` starts a comment). A line that is not a key is skipped.
+pub fn trusted_fingerprints(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            w.next()?;
+            ssh_cert::fingerprint_of_key(w.next()?)
+        })
+        .collect()
+}
+
+/// The lines of the list of revoked certificates: `<serial> <fingerprint of the signer>`, then maybe a note. `#` starts a comment.
+pub fn parse_revoked(text: &str) -> Vec<(u64, String)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let serial = w.next()?.parse().ok()?;
+            let fp = w.next()?;
+            ssh_cert::is_fingerprint(fp).then(|| (serial, fp.to_owned()))
+        })
+        .collect()
+}
+
+impl CertPolicy {
+    /// Reads the two files of this server. A missing list of revoked certificates is an empty one; a missing trust list is not.
+    pub fn read() -> CertPolicy {
+        let trusted_signers =
+            read_trusted_file(setup::TRUST, false).map(|t| trusted_fingerprints(&t));
+        let revoked = if std::path::Path::new(setup::REVOKED_SERIALS)
+            .symlink_metadata()
+            .is_ok()
+        {
+            read_trusted_file(setup::REVOKED_SERIALS, false).map(|t| parse_revoked(&t))
+        } else {
+            Some(Vec::new())
+        };
+        CertPolicy {
+            trusted_signers,
+            revoked,
         }
-        "ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
-            take_string(&blob, &mut at)?; // curve
-            take_string(&blob, &mut at)?; // point
+    }
+}
+
+/// The answer of [`check_certificate`]: the certificate (when it could be read, for the audit line) and whether the call may go on.
+pub struct CertCheck {
+    pub cert: Option<ssh_cert::Cert>,
+    pub verdict: Result<(), String>,
+}
+
+/// Looks at the certificate that logged in, as a whole. sshd has checked its signature, its time and that one of its principals is on the
+/// agent user's list; these are the checks sshd does not do, or does only once at login (a session can outlive a revocation):
+///
+/// * it is a user certificate we can read;
+/// * it is valid now and was never valid for more than one hour ([`ssh_cert::MAX_VALID_SECS`]);
+/// * every principal is one an admin may sign: never `sw.elevate` or `sw.shell`, and none we do not know (sshd accepts a certificate when
+///   *one* principal matches, so the rest has to be looked at here);
+/// * the signer is in the server's trust list *now* (an untrusted signer cuts the sessions it opened, too);
+/// * the certificate is not on the list of revoked certificates.
+pub fn check_certificate(auth: &str, now: u64, policy: &CertPolicy) -> CertCheck {
+    let Some(cert) = ssh_cert::parse_auth(auth) else {
+        return CertCheck {
+            cert: None,
+            verdict: Err("the certificate cannot be read".to_owned()),
+        };
+    };
+    let verdict = judge(&cert, now, policy);
+    CertCheck {
+        cert: Some(cert),
+        verdict,
+    }
+}
+
+fn judge(cert: &ssh_cert::Cert, now: u64, policy: &CertPolicy) -> Result<(), String> {
+    if cert.cert_type != 1 {
+        return Err("this is not a user certificate".to_owned());
+    }
+    if now < cert.valid_after {
+        return Err("this certificate is not valid yet".to_owned());
+    }
+    if now >= cert.valid_before {
+        return Err("this certificate has expired".to_owned());
+    }
+    if cert.window() > ssh_cert::MAX_VALID_SECS {
+        return Err("this certificate is valid for more than one hour".to_owned());
+    }
+    for p in &cert.principals {
+        match ssh_cert::principal_allowed(p) {
+            Ok(()) => {}
+            Err(ssh_cert::PrincipalRefusal::Never) => {
+                return Err(format!(
+                    "this certificate carries the principal {p}, which no certificate for this server may carry"
+                ));
+            }
+            Err(ssh_cert::PrincipalRefusal::Unknown) => {
+                return Err(format!(
+                    "this certificate carries a principal this server does not know ({})",
+                    p.chars().take(60).collect::<String>()
+                ));
+            }
         }
-        _ => return None,
     }
-    skip(&blob, &mut at, 8)?; // serial
-    skip(&blob, &mut at, 4)?; // type
-    take_string(&blob, &mut at)?; // key id
-    let list = take_string(&blob, &mut at)?;
-    let mut inner = 0;
-    let mut out = Vec::new();
-    while inner < list.len() {
-        out.push(String::from_utf8(take_string(&list, &mut inner)?).ok()?);
+    let signer = cert.signer_fingerprint();
+    match &policy.trusted_signers {
+        Some(list) if list.contains(&signer) => {}
+        Some(_) => {
+            return Err(
+                "this certificate was signed by a key this server does not trust".to_owned(),
+            );
+        }
+        None => return Err("the server's list of trusted keys cannot be read".to_owned()),
     }
-    Some(out)
+    match &policy.revoked {
+        Some(list) if !list.iter().any(|(s, f)| *s == cert.serial && *f == signer) => Ok(()),
+        Some(_) => Err("this certificate was revoked".to_owned()),
+        None => Err("the server's list of revoked certificates cannot be read".to_owned()),
+    }
+}
+
+/// The fields a call adds to its audit line when the certificate could be read.
+fn cert_fields(cert: &ssh_cert::Cert) -> Vec<(&'static str, Value)> {
+    vec![
+        ("cert_serial", json!(cert.serial)),
+        (
+            "cert_key_id",
+            json!(cert.key_id.chars().take(120).collect::<String>()),
+        ),
+        ("cert_signer", json!(cert.signer_fingerprint())),
+        ("cert_valid_before", json!(cert.valid_before)),
+    ]
 }
 
 // ---------------------------------------------------------------- the executor
@@ -290,6 +399,7 @@ pub fn run_with(
     auth: Option<&str>,
     allowed: Option<&[String]>,
     allow_list: &AllowList,
+    policy: &CertPolicy,
     from: &str,
     exec: &dyn Executor,
     now: u64,
@@ -298,16 +408,31 @@ pub fn run_with(
     err: &mut dyn Write,
 ) -> u8 {
     let certified = auth.is_some();
+    // the certificate as a whole first (time, principals, signer, revocation), every call: a session can outlive a revocation
+    let cert_check = auth.map(|a| check_certificate(a, now, policy));
+    let cert_extra: Vec<(&'static str, Value)> = cert_check
+        .as_ref()
+        .and_then(|c| c.cert.as_ref())
+        .map(cert_fields)
+        .unwrap_or_default();
     let line = |result: &str, extra: &[(&'static str, Value)], call: Option<&Call>| {
-        audit_event(asked, result, extra, call, now, from, certified)
+        let mut all = cert_extra.clone();
+        all.extend_from_slice(extra);
+        audit_event(asked, result, &all, call, now, from, certified)
     };
     let not_written = |err: &mut dyn Write, e: &std::io::Error| {
         let _ = writeln!(err, "stonewave agent-shell: audit log not written: {e}");
     };
     let parsed = operations::parse(asked).map_err(|why| (why, None));
-    let call = match parsed.and_then(|c| match check(&c, auth, allowed, allow_list, exec) {
-        Ok(()) => Ok(c),
-        Err(why) => Err((why, Some(c))),
+    let call = match parsed.and_then(|c| {
+        let refused = cert_check
+            .as_ref()
+            .and_then(|k| k.verdict.clone().err())
+            .or_else(|| check(&c, auth, allowed, allow_list, exec).err());
+        match refused {
+            None => Ok(c),
+            Some(why) => Err((why, Some(c))),
+        }
     }) {
         Ok(c) => c,
         Err((why, call)) => {
@@ -443,6 +568,7 @@ pub fn run() -> ExitCode {
         .and_then(|path| read_trusted_file(&path, true));
     let allowed = allowed_roles();
     let allow_list = AllowList::read();
+    let policy = CertPolicy::read();
     let from = std::env::var("SSH_CONNECTION").unwrap_or_default();
     let files = logs::RealFiles {
         dir: logs::OWN_LOG_DIR.into(),
@@ -452,6 +578,7 @@ pub fn run() -> ExitCode {
         auth.as_deref(),
         allowed.as_deref(),
         &allow_list,
+        &policy,
         &from,
         &Builtin {
             p: &doctor::SYSTEM,
@@ -530,28 +657,17 @@ mod tests {
             .to_vec()
     }
 
-    fn put_string(out: &mut Vec<u8>, s: &[u8]) {
-        out.extend((s.len() as u32).to_be_bytes());
-        out.extend(s);
+    /// `SSH_USER_AUTH` of a made-up certificate with these principals: valid now for 15 minutes, signed by the made-up key 1, serial 7.
+    fn auth_with(principals: &[&str]) -> String {
+        ssh_cert::fake::auth(&ssh_cert::fake::Spec::new(NOW, principals))
     }
 
-    /// `SSH_USER_AUTH` of a made-up ed25519 certificate with these principals (only the part up to the principals is real).
-    fn auth_with(principals: &[&str]) -> String {
-        let kind = "ssh-ed25519-cert-v01@openssh.com";
-        let mut b = Vec::new();
-        put_string(&mut b, kind.as_bytes());
-        put_string(&mut b, &[7u8; 32]);
-        put_string(&mut b, &[9u8; 32]);
-        b.extend(1u64.to_be_bytes());
-        b.extend(1u32.to_be_bytes());
-        put_string(&mut b, b"made-up id");
-        let mut list = Vec::new();
-        for p in principals {
-            put_string(&mut list, p.as_bytes());
+    /// The server's view of the world for the tests: it trusts the made-up key 1 and has revoked nothing.
+    fn policy() -> CertPolicy {
+        CertPolicy {
+            trusted_signers: Some(vec![ssh_cert::fake::signer_fingerprint(1)]),
+            revoked: Some(Vec::new()),
         }
-        put_string(&mut b, &list);
-        b.extend([0u8; 16]);
-        format!("publickey {kind} {}", b64::encode(&b))
     }
 
     const SECRET_LINES: &str = "2026-12-03T10:00:01+0000 h stonewaved[1]: Authorization: Bearer abcDEF123456789xyzTOKEN\n\
@@ -583,6 +699,7 @@ mod tests {
             auth,
             Some(&all_roles()),
             &AllowList::default(),
+            &policy(),
             "127.0.0.1 5000 127.0.0.1 2222",
             &Builtin {
                 p,
@@ -926,7 +1043,6 @@ docker.service loaded active running Example
         for auth in [
             Some(auth_with(&["sw.read", "sw.health"])),
             Some(auth_with(&[])),
-            Some("publickey ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMadeUp".to_owned()),
             None,
         ] {
             let p = fake();
@@ -950,6 +1066,7 @@ docker.service loaded active running Example
             Some(&auth),
             Some(&all_roles()),
             &AllowList::default(),
+            &policy(),
             "",
             &Builtin {
                 p: &p,
@@ -1226,6 +1343,7 @@ docker.service loaded active running Example
             Some(&auth),
             Some(&ceiling),
             &AllowList::parse(allow),
+            &policy(),
             "192.0.2.10 5000 192.0.2.1 2222",
             x,
             NOW,
@@ -1312,6 +1430,7 @@ docker.service loaded active running Example
                 Some(&auth),
                 Some(&ceiling),
                 &AllowList::default(),
+                &policy(),
                 "",
                 &x,
                 NOW,
@@ -1389,6 +1508,7 @@ docker.service loaded active running Example
                 Some(&auth),
                 None,
                 &AllowList::parse(&allow),
+                &policy(),
                 "",
                 &x,
                 NOW,
@@ -1586,6 +1706,7 @@ docker.service loaded active running Example
                 Some(&auth),
                 Some(&ceiling),
                 &allow,
+                &policy(),
                 "",
                 &b,
                 NOW,
@@ -1744,5 +1865,294 @@ docker.service loaded active running Example
             &x,
         );
         assert_eq!(code, 0, "{err}");
+    }
+
+    // ------------------------------------------------ the certificate as a whole
+
+    use crate::b64;
+    use crate::ssh_cert::fake::{self, Spec};
+
+    /// One call with this certificate and this view of the server: (exit code, stdout, stderr, audit lines). The server's ceiling lets
+    /// every role through, so a refusal here is the certificate's.
+    fn cert_call(
+        asked: &str,
+        spec: &Spec,
+        policy: &CertPolicy,
+        x: &FakeExec,
+    ) -> (u8, String, String, Vec<Value>) {
+        let path = temp_audit();
+        *x.audit_path.lock().unwrap() = Some(path.to_str().unwrap().to_owned());
+        let auth = fake::auth(spec);
+        let ceiling = all_roles();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(
+            asked,
+            Some(&auth),
+            Some(&ceiling),
+            &AllowList::parse(&format!("service.restart {ID}\n")),
+            policy,
+            "192.0.2.10 5000 192.0.2.1 2222",
+            x,
+            NOW,
+            path.to_str().unwrap(),
+            &mut out,
+            &mut err,
+        );
+        let audit = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            audit,
+        )
+    }
+
+    /// Every call the framework knows, to try each refusal on all of them.
+    const EVERY_CALL: [&str; 6] = [
+        "health",
+        "services",
+        "logs",
+        "service.status systemd:caddy.service",
+        "service.restart systemd:caddy.service",
+        "service.restart systemd:caddy.service dry-run",
+    ];
+
+    /// The certificate is refused whatever is asked: exit 126, one audit line that says so (and whose certificate it was), nothing run and
+    /// nothing said on stdout.
+    fn assert_refused_everywhere(spec: &Spec, policy: &CertPolicy, reason: &str) {
+        for asked in EVERY_CALL {
+            let x = FakeExec::new(true);
+            let (code, out, err, audit) = cert_call(asked, spec, policy, &x);
+            assert_eq!(code, 126, "{asked}: {err}");
+            assert!(out.is_empty(), "{asked}: {out}");
+            assert!(err.contains(reason), "{asked}: {err}");
+            assert!(x.executed.lock().unwrap().is_empty(), "{asked}");
+            assert_eq!(
+                *x.discovery_calls.lock().unwrap(),
+                0,
+                "{asked}: nothing was looked at"
+            );
+            assert_eq!(audit.len(), 1, "{asked}");
+            assert_eq!(audit[0]["result"], "refused", "{asked}");
+            assert!(
+                audit[0]["reason"].as_str().unwrap().contains(reason),
+                "{asked}"
+            );
+            assert_eq!(audit[0]["certified"], true);
+            assert_eq!(audit[0]["cert_serial"], spec.serial);
+        }
+    }
+
+    #[test]
+    fn a_good_certificate_passes_and_its_serial_and_signer_are_in_the_audit_line() {
+        let x = FakeExec::new(true);
+        let spec = Spec::new(NOW, &["sw.read", &format!("sw.restart@{ID}")]);
+        let (code, _, err, audit) = cert_call("health", &spec, &policy(), &x);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(audit[0]["result"], "ok");
+        assert_eq!(audit[0]["cert_serial"], 7);
+        assert_eq!(audit[0]["cert_key_id"], "made-up id");
+        assert_eq!(audit[0]["cert_signer"], fake::signer_fingerprint(1));
+        assert_eq!(audit[0]["cert_valid_before"], NOW + 840);
+        // exactly one hour is the longest that passes
+        let mut spec = Spec::new(NOW, &["sw.read"]);
+        spec.valid_after = NOW - 10;
+        spec.valid_before = NOW - 10 + 3600;
+        assert_eq!(
+            cert_call("health", &spec, &policy(), &FakeExec::new(true)).0,
+            0
+        );
+    }
+
+    #[test]
+    fn a_certificate_signed_by_a_key_the_server_does_not_trust_is_refused() {
+        let mut spec = Spec::new(NOW, &["sw.read"]);
+        spec.signer = 2; // made-up key 2: not in the trust list
+        assert_refused_everywhere(&spec, &policy(), "does not trust");
+    }
+
+    #[test]
+    fn a_certificate_whose_signer_was_untrusted_afterwards_is_refused_at_its_next_call() {
+        let spec = Spec::new(NOW, &["sw.read"]);
+        // the same certificate: fine while its signer is in the list, refused the moment the list no longer has it
+        assert_eq!(
+            cert_call("health", &spec, &policy(), &FakeExec::new(true)).0,
+            0
+        );
+        let untrusted = CertPolicy {
+            trusted_signers: Some(vec![fake::signer_fingerprint(2)]),
+            revoked: Some(Vec::new()),
+        };
+        assert_refused_everywhere(&spec, &untrusted, "does not trust");
+        let empty = CertPolicy {
+            trusted_signers: Some(Vec::new()),
+            revoked: Some(Vec::new()),
+        };
+        assert_refused_everywhere(&spec, &empty, "does not trust");
+    }
+
+    #[test]
+    fn an_expired_certificate_is_refused() {
+        let mut spec = Spec::new(NOW, &["sw.read"]);
+        spec.valid_after = NOW - 900;
+        spec.valid_before = NOW; // ends this very second: not valid at NOW any more
+        assert_refused_everywhere(&spec, &policy(), "expired");
+        spec.valid_before = NOW - 1;
+        assert_refused_everywhere(&spec, &policy(), "expired");
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_valid_yet_is_refused() {
+        let mut spec = Spec::new(NOW, &["sw.read"]);
+        spec.valid_after = NOW + 1;
+        spec.valid_before = NOW + 900;
+        assert_refused_everywhere(&spec, &policy(), "not valid yet");
+    }
+
+    #[test]
+    fn a_certificate_made_for_more_than_one_hour_is_refused_even_while_it_is_valid() {
+        let mut spec = Spec::new(NOW, &["sw.read"]);
+        spec.valid_after = NOW - 10;
+        spec.valid_before = NOW - 10 + 3601;
+        assert_refused_everywhere(&spec, &policy(), "more than one hour");
+        // a certificate that never ends
+        spec.valid_before = u64::MAX;
+        assert_refused_everywhere(&spec, &policy(), "more than one hour");
+        spec.valid_after = 0;
+        assert_refused_everywhere(&spec, &policy(), "more than one hour");
+    }
+
+    #[test]
+    fn a_certificate_with_elevate_or_shell_is_refused_whatever_else_it_carries() {
+        for never in ["sw.elevate", "sw.shell"] {
+            // the server's own list may even name them: the whole certificate is refused, also for calls that need no right
+            let spec = Spec::new(NOW, &["sw.read", "sw.logs", never]);
+            assert_refused_everywhere(&spec, &policy(), never);
+            let only = Spec::new(NOW, &[never]);
+            assert_refused_everywhere(&only, &policy(), never);
+        }
+    }
+
+    #[test]
+    fn a_certificate_with_an_unknown_principal_is_refused() {
+        for unknown in [
+            "sw.admin",
+            "root",
+            "sw.restart",
+            "sw.restart@../../x",
+            "sw.read@x",
+        ] {
+            let spec = Spec::new(NOW, &["sw.read", unknown]);
+            assert_refused_everywhere(&spec, &policy(), "does not know");
+        }
+    }
+
+    #[test]
+    fn a_revoked_certificate_is_refused_but_only_that_serial_of_that_signer() {
+        let spec = Spec::new(NOW, &["sw.read"]);
+        let signer = fake::signer_fingerprint(1);
+        let revoked = |serial: u64, fp: &str| CertPolicy {
+            trusted_signers: Some(vec![
+                fake::signer_fingerprint(1),
+                fake::signer_fingerprint(2),
+            ]),
+            revoked: Some(vec![(serial, fp.to_owned())]),
+        };
+        assert_refused_everywhere(&spec, &revoked(7, &signer), "revoked");
+        // another serial, or the same serial of another key, is another certificate
+        assert_eq!(
+            cert_call("health", &spec, &revoked(8, &signer), &FakeExec::new(true)).0,
+            0
+        );
+        assert_eq!(
+            cert_call(
+                "health",
+                &spec,
+                &revoked(7, &fake::signer_fingerprint(2)),
+                &FakeExec::new(true)
+            )
+            .0,
+            0
+        );
+    }
+
+    #[test]
+    fn when_a_list_cannot_be_read_the_certificate_is_refused() {
+        let spec = Spec::new(NOW, &["sw.read"]);
+        let no_trust = CertPolicy {
+            trusted_signers: None,
+            revoked: Some(Vec::new()),
+        };
+        assert_refused_everywhere(&spec, &no_trust, "list of trusted keys cannot be read");
+        let no_revoked = CertPolicy {
+            trusted_signers: policy().trusted_signers,
+            revoked: None,
+        };
+        assert_refused_everywhere(
+            &spec,
+            &no_revoked,
+            "list of revoked certificates cannot be read",
+        );
+    }
+
+    #[test]
+    fn a_host_certificate_and_a_certificate_that_cannot_be_read_are_refused() {
+        let mut spec = Spec::new(NOW, &["sw.read"]);
+        spec.cert_type = 2;
+        assert_refused_everywhere(&spec, &policy(), "not a user certificate");
+        // text that is not a certificate: refused, audited, and the audit line has no certificate fields
+        for auth in ["garbage", "publickey ssh-ed25519 AAAA", ""] {
+            let x = FakeExec::new(true);
+            let path = temp_audit();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_with(
+                "health",
+                Some(auth),
+                Some(&all_roles()),
+                &AllowList::default(),
+                &policy(),
+                "",
+                &x,
+                NOW,
+                path.to_str().unwrap(),
+                &mut out,
+                &mut err,
+            );
+            let audit: Vec<Value> = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(code, 126, "{auth:?}");
+            assert!(out.is_empty());
+            assert!(String::from_utf8(err).unwrap().contains("cannot be read"));
+            assert_eq!(audit[0]["result"], "refused");
+            assert!(audit[0].get("cert_serial").is_none());
+        }
+    }
+
+    #[test]
+    fn the_trust_list_and_the_revoked_list_are_read_leniently_but_never_trust_more_than_they_say() {
+        let a = fake::signer_fingerprint(1);
+        let b64key = |n: u8| b64::encode(&fake::signer(n));
+        let text = format!(
+            "# admin keys\n\nssh-ed25519 {} Sam admin\nssh-rsa {} hand-made\nnot a key\nssh-ed25519 !!!notbase64 x\n",
+            b64key(1),
+            b64key(3)
+        );
+        let list = trusted_fingerprints(&text);
+        assert!(list.contains(&a) && list.contains(&fake::signer_fingerprint(3)));
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(trusted_fingerprints("").is_empty());
+        let revoked = parse_revoked(&format!(
+            "# header\n12 {a}\n13 {a} a note\nx {a}\n14 not-a-fingerprint\n15\n"
+        ));
+        assert_eq!(revoked, vec![(12, a.clone()), (13, a)]);
     }
 }

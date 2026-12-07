@@ -27,6 +27,9 @@ pub const TRUST: &str = "/etc/stonewave/ssh/trusted_admin_cas";
 pub const SSHD_CONFIG: &str = "/etc/stonewave/ssh/sshd_config";
 pub const PRINCIPALS_DIR: &str = "/etc/stonewave/ssh/principals";
 pub const KRL: &str = "/etc/stonewave/ssh/revoked_keys";
+/// Certificates revoked one by one, a plain list (`<serial> <fingerprint of the signer>` per line) that the forced command of the agent sshd reads.
+/// `stonewave admin revoke-cert` writes it, and the standard revocation list ([`KRL`]) next to it.
+pub const REVOKED_SERIALS: &str = "/etc/stonewave/ssh/revoked_serials";
 pub const HOST_KEY: &str = "/etc/stonewave/ssh/ssh_host_ed25519_key";
 pub const SSHD_UNIT: &str = "/etc/systemd/system/stonewave-sshd.service";
 pub const DAEMON_UNIT: &str = "/etc/systemd/system/stonewaved.service";
@@ -125,7 +128,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn note(&mut self, what: impl Into<String>) {
+    pub(crate) fn note(&mut self, what: impl Into<String>) {
         self.changes.push(Change(what.into()));
     }
 
@@ -184,7 +187,13 @@ impl<'a> Ctx<'a> {
     }
 
     /// The file has exactly this content, mode and owner. Returns whether it had to change.
-    fn file(&mut self, path: &str, content: &str, mode: u32, owner: (&str, &str)) -> R<bool> {
+    pub(crate) fn file(
+        &mut self,
+        path: &str,
+        content: &str,
+        mode: u32,
+        owner: (&str, &str),
+    ) -> R<bool> {
         let same = self.sys.read(path).as_deref() == Some(content);
         if same && self.matches(path, mode, owner) {
             return Ok(false);
@@ -239,7 +248,7 @@ impl<'a> Ctx<'a> {
         self.file(path, content, mode, owner)
     }
 
-    fn dir(&mut self, path: &str, mode: u32, owner: (&str, &str)) -> R<bool> {
+    pub(crate) fn dir(&mut self, path: &str, mode: u32, owner: (&str, &str)) -> R<bool> {
         if self.sys.exists(path) && self.matches(path, mode, owner) {
             return Ok(false);
         }
@@ -260,11 +269,11 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn first_line(s: &str) -> String {
+pub(crate) fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(200).collect()
 }
 
-fn finish(ctx: Ctx<'_>, kept: &str) -> Outcome {
+pub(crate) fn finish(ctx: Ctx<'_>, kept: &str) -> Outcome {
     if ctx.changes.is_empty() {
         Outcome::Kept(kept.to_owned())
     } else {
@@ -407,7 +416,7 @@ pub fn foreign_lines(text: &str) -> Vec<usize> {
 
 /// The trust file has lines stonewave cannot read. `revoking`: the step is a revoke, which keeps those lines and says that this server
 /// still trusts them.
-fn foreign_message(lines: &[usize], lang: Lang, revoking: bool) -> String {
+pub(crate) fn foreign_message(lines: &[usize], lang: Lang, revoking: bool) -> String {
     let nums = lines
         .iter()
         .map(usize::to_string)
@@ -451,7 +460,7 @@ fn without_our_keys(text: &str) -> String {
     out
 }
 
-fn render_trust(keys: &[TrustKey]) -> String {
+pub(crate) fn render_trust(keys: &[TrustKey]) -> String {
     let mut s = String::from(
         "# Admin devices this server trusts as certificate authorities (one public key per line).\n\
          # Managed by stonewave; `sudo stonewave revoke` empties it.\n",
@@ -1925,10 +1934,25 @@ pub fn needs_a_look(reports: &[StepReport]) -> bool {
 /// Appends one line to the audit log. A revoke must not fail because of the log, so the caller decides what to do with
 /// the error (revoke reports it as a step that needs a look instead of saying "done").
 pub fn audit(sys: &dyn Sys, dry: bool, event: &str, lang: Lang) -> Result<(), String> {
+    audit_value(
+        sys,
+        dry,
+        serde_json::json!({ "event": event, "by": "stonewave-cli" }),
+        lang,
+    )
+}
+
+/// [`audit`] with a line of the caller's own fields (`admin trust` writes the fingerprint and the time).
+pub fn audit_value(
+    sys: &dyn Sys,
+    dry: bool,
+    event: serde_json::Value,
+    lang: Lang,
+) -> Result<(), String> {
     if dry || !sys.exists(AUDIT) {
         return Ok(());
     }
-    let line = serde_json::json!({ "event": event, "by": "stonewave-cli" }).to_string();
+    let line = event.to_string();
     let old = sys.read(AUDIT).unwrap_or_default();
     let mode = sys.stat(AUDIT).map_or(0o640, |s| s.mode);
     sys.write(

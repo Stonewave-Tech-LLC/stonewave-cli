@@ -118,13 +118,13 @@ Some commands are human-only only because nobody has decided an agent may do the
 The commands that are for people only today are these. The test compares the list with the table:
 
 <!-- human-only:start -->
-- Sign-in and own security: `account.login`, `account.logout`, `this_computer.connect_server`, `this_computer.connect_pc`, `agents.connect`, `agents.rotate`, `agents.run`
+- Sign-in and own security: `account.login`, `account.logout`, `this_computer.connect_server`, `this_computer.connect_pc`, `this_computer.admin_init`, `agents.connect`, `agents.rotate`, `agents.run`
 - Team, company and billing: `account.show`
-- Mandates and the kill switch: `this_computer.setup_server`, `this_computer.revoke_server`, `this_computer.disconnect_pc`, `agents.disconnect`, `agents.station_run`, `agents.station_pause`, `agents.station_resume`
+- Mandates and the kill switch: `this_computer.setup_server`, `this_computer.revoke_server`, `this_computer.disconnect_pc`, `this_computer.admin_sign`, `this_computer.admin_trust`, `this_computer.admin_untrust`, `this_computer.admin_list`, `this_computer.admin_revoke_cert`, `agents.disconnect`, `agents.station_run`, `agents.station_pause`, `agents.station_resume`
 - Not released: `this_computer.update_install`, `this_computer.module_apply`, `this_computer.module_remove` (they install software, write files and open ports; a person gives the plan hash)
 <!-- human-only:end -->
 
-In words: `login`, `logout`, `account`, `connect`, `setup`, `revoke`, `update` (without `--check`), `module apply`, `module remove`, `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
+In words: `login`, `logout`, `account`, `connect`, `setup`, `revoke`, `update` (without `--check`), `module apply`, `module remove`, every `admin` command, `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
 and `agent station run|pause|resume`. Everything else the table lists reads only.
 
 ## Company agents and personal agents
@@ -411,6 +411,20 @@ See [json.md](json.md) for their fields and for the exit codes of each.
 ## Template modules
 
 `module list`, `module check` and `module plan` are read-only commands. In `stonewave actions --json` they are CLI actions (`this_computer.module_list`, `this_computer.module_check`, `this_computer.module_plan`), released for agents like the other reads; they are **not** operations of `agent-shell`. `module apply` and `module remove` change the machine (they install software, write files, open ports) and need root and a `--plan-hash` that a person has seen: they are the CLI actions `this_computer.module_apply` and `this_computer.module_remove`, marked `risky: true` and **`human_only: true`**. Agent mode refuses every `module apply` and `module remove` line (exit 4, reason `human_only` or `not_released`, nothing happens), and neither is an operation of `agent-shell`. The argv of `module_check` and `module_plan` in the catalogue (`web`, `domain=example.com`) is only a placeholder that shows the shape: call the read-only ones with the module and parameters you mean (`stonewave module list` shows them). The argv of `module_apply` and `module_remove` is a placeholder that shows the shape (the hash is made of zeros).
+
+## Interim certificate signing (`admin`, people only)
+
+Until Wave signs the short-lived agent certificates itself, an admin can sign them on their own PC with the system `ssh-keygen`. This is a set of commands for people. In `stonewave actions --json` they are CLI actions with `human_only: true` (`this_computer.admin_init`, `admin_sign`, `admin_trust`, `admin_untrust`, `admin_list`, `admin_revoke_cert`). Agent mode refuses every one of them (exit 4), and they refuse `--no-input` and a stdin that is not a terminal (exit 2), because `ssh-keygen` asks for the key's passphrase on the terminal.
+
+- `admin init` makes an Ed25519 signing key in its own directory on the admin's PC and prints only the public half. It never overwrites a key. If the key has no passphrase it is removed again.
+- `admin sign` signs an agent's public key. The principals come from a fixed list (`sw.health`, `sw.logs`, `sw.read`, `sw.restart@<id>`, `sw.deploy@<id>`, `sw.rollback@<id>`); `sw.elevate`, `sw.shell` and anything else are refused before the key is touched. A certificate is valid for 15 minutes by default and for 1 hour at most; that cap is not a flag.
+- `admin trust`, `admin untrust`, `admin list` and `admin revoke-cert` run as root on a Linux server. `trust` adds the admin's public key to the same list that `setup --trust-file` fills; `untrust` takes it out again, and then every certificate that key signed is refused.
+
+**The honest limit.** The signing key is a file on the admin's PC. A person or a program that can read that file and knows the passphrase can sign. The passphrase is the protection against malware on that PC, which is why every `sign` asks for it. A hardware key or the system keychain is a later step.
+
+**Who checks what.** sshd checks the signature against the trusted keys, the time window, one matching principal and its list of revoked keys, and only when a session opens. The agent shell checks the same certificate again on every call: it must be a user certificate, valid now, valid for at most 1 hour, carry only allowed principals (never `sw.elevate` or `sw.shell`, none unknown), be signed by a key that is still trusted, and not be on the list of revoked serials. A list it cannot read refuses the call. Every refusal exits `126` and writes one audit line with the serial, the key id and the signer's fingerprint.
+
+**Leaving the interim.** When Wave signs the certificates, nothing else on the server changes: `admin untrust` for the interim key is the whole step.
 
 ## Named server operations (agent SSH)
 

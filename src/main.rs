@@ -1,6 +1,8 @@
 //! `stonewave`: the Stonewave CLI, early build. `stonewave --help` says which commands are real and which are demos; `README.md` has the details.
 
 mod actions;
+mod admin;
+mod admin_server;
 mod agent;
 mod agent_shell;
 mod apply;
@@ -31,6 +33,7 @@ mod relay;
 mod services;
 mod setup;
 mod setup_flow;
+mod ssh_cert;
 mod status;
 mod style;
 mod templates;
@@ -125,11 +128,11 @@ struct Args {
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
 const HELP_STATUS_EN: &str = "\
-Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, module …, agent …, agents, update, login, logout, whoami, company …, fleet, account
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, module …, admin …, agent …, agents, update, login, logout, whoami, company …, fleet, account
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
 const HELP_STATUS_DE: &str = "\
-Echt (funktioniert auf diesem Computer oder spricht mit Wave): doctor, connect, setup, revoke, status, daemon, server …, module …, agent …, agents, update, login, logout, whoami, company …, fleet, account
+Echt (funktioniert auf diesem Computer oder spricht mit Wave): doctor, connect, setup, revoke, status, daemon, server …, module …, admin …, agent …, agents, update, login, logout, whoami, company …, fleet, account
 Nur Demo (erfundene Bilder, niemand wird kontaktiert, nichts ändert sich): connect --demo, status --demo, banner";
 
 /// The help in German, the language of the program unless `--lang en` is given. Same commands, same options, same order as [`HELP_EN`].
@@ -145,6 +148,7 @@ Befehle:
                  server logs [<Dienst>] [--since 1h] [--errors]: Die letzten Log-Zeilen über journalctl (nur lesen, ohne sudo; bis zu 7d und 200 Zeilen). Auf einem Windows-PC die eigenen Dateien des PCs: `stonewaved` (die Hintergrundaufgabe) und `audit` (das Prüfprotokoll), mit geschwärzten Geheimnissen
                  server services [--json]: Was läuft auf diesem Server? (Stalwart, nginx, Caddy, Kamal-Apps, Forgejo, PostgreSQL, Docker; nur lesen, ändert nichts; was ohne Rechte nicht lesbar ist, steht unter not_collected). Nur auf Linux-Servern
   module         Vorlagen für fehlende Dienste: `module list` zeigt die Module, `module check <modul> [--param name=wert]` sagt je Schritt ok, fehlt, weicht ab oder nicht gelesen, `module plan <modul> --param name=wert` zeigt, was ein Einrichten ändern würde, mit festem plan_hash (beides nur lesen). `module apply <modul> --param name=wert --plan-hash <hash>` richtet es ein, `module remove <modul> --plan-hash <hash>` nimmt zurück, was apply eingerichtet hat (beides braucht sudo; `--dry-run` zeigt nur). Nur auf Linux-Servern
+  admin          Übergangs-Unterzeichner für Agenten-Zertifikate: `admin init` (Schlüssel mit Passphrase, nur der öffentliche Teil wird gezeigt) und `admin sign --key <agent.pub> --principal sw.read --valid 15m` laufen auf dem PC des Admins (nur ein Mensch, Passphrase am Terminal; höchstens 1 Stunde, nie sw.elevate oder sw.shell). `admin trust|untrust <Datei>`, `admin list` und `admin revoke-cert <Seriennummer> --key <Fingerabdruck>` laufen am Server (braucht sudo, nur Linux): `stonewave admin --help`
   connect        Mit deinem Stonewave-Konto anmelden, diesen Server bei Wave eintragen und einrichten (braucht sudo). Auf einem Windows-PC trägt es den PC bei Wave ein, legt den Schlüssel nur für dein Konto ab und startet eine Hintergrundaufgabe deines Benutzers (ohne Administratorrechte): Der PC ist online, solange du in Windows angemeldet bist, meldet jede Minute seinen Zustand und nimmt nichts von Wave an
   setup          Diesen Server einrichten: Agenten-Benutzer, Agenten-SSH, Daemon, Audit-Log (braucht sudo; --dry-run schaut nur)
   revoke         Allen Agenten den Zugang zu diesem Server nehmen, auch ohne Internet (braucht sudo). Auf einem Windows-PC: den PC von Wave trennen (ohne Administratorrechte)
@@ -214,6 +218,7 @@ Commands:
                  server logs [<service>] [--since 1h] [--errors]: the last log lines through journalctl (read only, no sudo; up to 7d and 200 lines). On a Windows PC the own files of the PC: `stonewaved` (the background task) and `audit` (the audit log), with secrets blacked out
                  server services [--json]: what runs on this server? (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; read only, changes nothing; what cannot be read without rights is listed under not_collected). Linux servers only
   module         Templates for missing services: `module list` shows the modules, `module check <module> [--param name=value]` says per step ok, missing, differs or not collected, `module plan <module> --param name=value` shows what a setup would change, with a stable plan_hash (both read only). `module apply <module> --param name=value --plan-hash <hash>` sets it up, `module remove <module> --plan-hash <hash>` undoes what apply set up (both need sudo; `--dry-run` only shows). Linux servers only
+  admin          Interim signer for agent certificates: `admin init` (key with a passphrase, only the public half is shown) and `admin sign --key <agent.pub> --principal sw.read --valid 15m` run on the admin's PC (people only, passphrase on the terminal; 1 hour at most, never sw.elevate or sw.shell). `admin trust|untrust <file>`, `admin list` and `admin revoke-cert <serial> --key <fingerprint>` run on the server (needs sudo, Linux only): `stonewave admin --help`
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo). On a Windows PC it enrols the PC with Wave, keeps the key for your account only and starts a background task of your user (no administrator rights): the PC is online while you are signed in to Windows, reports its state every minute and accepts nothing from Wave
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo). On a Windows PC: disconnect the PC from Wave (no administrator rights)
@@ -968,6 +973,10 @@ fn main() -> ExitCode {
     // `stonewave actions`: the list of everything this program does, for agents and scripts
     if raw.first().map(String::as_str) == Some("actions") {
         return actions::main(&raw[1..], lang);
+    }
+    // `stonewave admin ...`: the interim signer for agent certificates, and the commands that make a server trust it (own words and options)
+    if raw.first().map(String::as_str) == Some("admin") {
+        return admin::main(&raw[1..], lang);
     }
     if raw.first().map(String::as_str) == Some("agent") {
         return agent::main(&raw[1..], lang);

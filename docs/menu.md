@@ -208,6 +208,10 @@ label on the left, what it found on the right, one sentence of verdict below.
   errors of the last hour, newest first (↑↓ scroll); with nothing to show it says "Alles ruhig."; without the right to read the journal it says one sentence and
   the typed command with sudo. Both pages end with the typed command, so the same thing can be done in a terminal.
 
+**`admin` is not in the menu.** The interim signer (`stonewave admin init`, `sign`, `trust`, `untrust`, `list`, `revoke-cert`) has no page: `ssh-keygen` asks
+for the passphrase on the terminal, and a menu page must not stand between a person and that question. The six actions are in `stonewave actions --json`
+(`human_only`), and the menu shows none of them. When Wave signs the certificates, the page that replaces them belongs here.
+
 ## The agents page
 
 What the main screen was before the start page existed. It is unchanged; it opens with the cursor on "Agent hinzufügen". The agents on this computer (name, program, where the key comes from, whether the station runs, is paused, or only has a service), then **Agent

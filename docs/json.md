@@ -224,6 +224,23 @@ release. This page is the rule for **every new** `--json` output, and says hones
 - State: an apply records what it changed in `/var/lib/stonewave-modules/<module>.json` (mode 0600, schema `stonewave.module_state/1`; not an output of the program), in a folder that only root can use (it is not below the service user's `/var/lib/stonewave`). `module remove` reads it and validates every entry first. The state file and the backups it points to are described in [templates/README.md](../templates/README.md).
 - **The remove-plan hash** is the SHA-256, as 64 lower case hex digits, of the canonical JSON (same canonical form as above) of `{"module": <name>, "schema": "stonewave.remove_plan/1", "steps": [<every step in REVERSE manifest order: {"id", "kind", "on_remove", "touches"}>], "version": <module version>}`. It does not depend on parameters, the machine or the state file.
 
+### `stonewave.admin_init/1`, `stonewave.admin_sign/1`, `stonewave.admin_trust/1`, `stonewave.admin_untrust/1`, `stonewave.admin_list/1` and `stonewave.admin_revoke_cert/1`: the interim signer
+
+The `admin` commands (`src/admin.rs`, `src/admin_server.rs`) are for people only: the actions `this_computer.admin_*` carry `human_only: true`, so agent mode refuses them (exit `4`). The ones that make a certificate (`init`, `sign`) ask for the key's passphrase on the terminal, so they also refuse `--no-input` and a stdin that is not a terminal with exit `2` and, under `--json`, `{"schema": "stonewave.error/1", "error": "needs_terminal", "command": ..., "message": ...}`. No output holds a passphrase, a private key or a token.
+
+| Command | `schema` | Fields | Exit code |
+|---|---|---|---|
+| `admin init --json` | `stonewave.admin_init/1` | `public_key` (the one-line public key), `fingerprint` (`SHA256:...`), `key_file`, `public_file` (paths) | `0`; `1` failed (key exists, passphrase left empty, `ssh-keygen` failed); `4` no `ssh-keygen` |
+| `admin sign --json` | `stonewave.admin_sign/1` | `certificate` (path), `serial`, `key_id`, `principals`, `valid_after`, `valid_before` (unix seconds), `valid_after_iso`, `valid_before_iso`, `valid_seconds`, `signer` (the admin key's fingerprint), `agent_key` (the agent key's fingerprint) | `0`; `1` failed; `2` a bad request (a principal that is not allowed, more than 1 hour, no terminal); `4` no `ssh-keygen` |
+| `admin trust --json` | `stonewave.admin_trust/1` | `result` (`trusted`, `would_trust`, `already_trusted`), `dry_run`, `changed`, `fingerprint`, `name`, `notes`, `warning` | `0`; `1` when `warning` is set (the change was made, a follow-up step failed); `2` a bad file; `4` not a Linux server or not root |
+| `admin untrust --json` | `stonewave.admin_untrust/1` | `result` (`untrusted`, `would_untrust`, `not_trusted`), and the fields of `trust` | as for `trust` |
+| `admin list --json` | `stonewave.admin_list/1` | `ts`, `keys` [{`fingerprint`, `type`, `name`}], `unreadable_lines` (line numbers), `revoked_certificates` [{`serial`, `signer`}] | `0`; `4` not a Linux server or not root |
+| `admin revoke-cert --json` | `stonewave.admin_revoke_cert/1` | `result` (`revoked`, `would_revoke`, `already_revoked`), the fields of `trust`, and `serial` | as for `trust` |
+
+Every change of the server's lists (`trust`, `untrust`, `revoke-cert`) writes one line to the audit log (`admin-trust`, `admin-untrust`, `admin-revoke-cert`). With `--dry-run` nothing is written and the result says `would_...`.
+
+In the audit log, every line of `agent-shell` for a call with a certificate also has `cert_serial`, `cert_key_id`, `cert_signer` (the fingerprint of the signing key) and `cert_valid_before`. A refusal because of the certificate has `"result": "refused"` and a `reason`, and exits `126`.
+
 ### The schema of `status`, `doctor` and `agent status`
 
 Each of the three carries a `schema` field. Adding it was not breaking (rule 6): readers ignore fields they do not know.

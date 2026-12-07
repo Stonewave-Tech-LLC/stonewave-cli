@@ -495,6 +495,89 @@ pub static ACTIONS: &[Action] = &[
         N::Root,
     )
     .risky(),
+    // The interim signer for agent certificates (`admin.rs`, `admin_server.rs`). `init` and `sign` run on the admin's own PC and ask for a passphrase on
+    // the terminal; the other four run as root on the server. All six are CLI actions, not operations of the agent shell, and for people only: agent mode
+    // refuses every `admin` line, listed or not. The files and the fingerprint in the argv are placeholders that show the shape.
+    Action::new(
+        "this_computer.admin_init",
+        A::ThisComputer,
+        "Admin-Signierschlüssel jetzt anlegen",
+        "Make the admin key",
+        &["admin", "init", "--json"],
+        Some(crate::admin::INIT_SCHEMA),
+        ALL,
+        N::None,
+    ),
+    Action::new(
+        "this_computer.admin_sign",
+        A::ThisComputer,
+        "Agenten-Zertifikat jetzt unterschreiben",
+        "Sign an agent certificate",
+        &[
+            "admin",
+            "sign",
+            "--key",
+            "agent.pub",
+            "--principal",
+            "sw.read",
+            "--valid",
+            "15m",
+            "--json",
+        ],
+        Some(crate::admin::SIGN_SCHEMA),
+        ALL,
+        N::None,
+    ),
+    Action::new(
+        "this_computer.admin_trust",
+        A::ThisComputer,
+        "Admin-Schlüssel eintragen (sudo)",
+        "Trust an admin key (sudo)",
+        &["admin", "trust", "admin.pub", "--json"],
+        Some(crate::admin_server::TRUST_SCHEMA),
+        LINUX,
+        N::Root,
+    )
+    .risky(),
+    Action::new(
+        "this_computer.admin_untrust",
+        A::ThisComputer,
+        "Admin-Schlüssel austragen (sudo)",
+        "Untrust an admin key (sudo)",
+        &["admin", "untrust", "admin.pub", "--json"],
+        Some(crate::admin_server::UNTRUST_SCHEMA),
+        LINUX,
+        N::Root,
+    )
+    .risky(),
+    Action::new(
+        "this_computer.admin_list",
+        A::ThisComputer,
+        "Vertraute Admin-Schlüssel zeigen (sudo)",
+        "List trusted admin keys (sudo)",
+        &["admin", "list", "--json"],
+        Some(crate::admin_server::LIST_SCHEMA),
+        LINUX,
+        N::Root,
+    ),
+    Action::new(
+        "this_computer.admin_revoke_cert",
+        A::ThisComputer,
+        "Einzelnes Zertifikat sperren (sudo)",
+        "Revoke one certificate (sudo)",
+        &[
+            "admin",
+            "revoke-cert",
+            "1",
+            "--key",
+            "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "--json",
+        ],
+        Some(crate::admin_server::REVOKE_CERT_SCHEMA),
+        LINUX,
+        N::Root,
+    )
+    .risky(),
     Action::new(
         "this_computer.logs",
         A::ThisComputer,
@@ -889,6 +972,14 @@ pub const HUMAN_ONLY: &[(&str, Reason)] = &[
     ("this_computer.module_remove", NotReleased),
     // Replacing the program itself is not one of those groups, and nobody has decided an agent may do it.
     ("this_computer.update_install", NotReleased),
+    // The admin key is the person's own security; what it may sign, who trusts it and which certificates are revoked is a mandate: it decides what an
+    // agent may do on a server. Never an agent's.
+    ("this_computer.admin_init", Group(G::SignInSecurity)),
+    ("this_computer.admin_sign", Group(G::Mandates)),
+    ("this_computer.admin_trust", Group(G::Mandates)),
+    ("this_computer.admin_untrust", Group(G::Mandates)),
+    ("this_computer.admin_list", Group(G::Mandates)),
+    ("this_computer.admin_revoke_cert", Group(G::Mandates)),
     // Announced areas: nothing exists to release.
     ("wave.quick", NotReleased),
     ("apps.overview", NotReleased),
@@ -1167,6 +1258,27 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_actions_are_people_only_cli_actions_and_the_server_ones_need_root() {
+        for (id, root) in [
+            ("this_computer.admin_init", false),
+            ("this_computer.admin_sign", false),
+            ("this_computer.admin_trust", true),
+            ("this_computer.admin_untrust", true),
+            ("this_computer.admin_list", true),
+            ("this_computer.admin_revoke_cert", true),
+        ] {
+            let a = ACTIONS.iter().find(|a| a.id == id).expect(id);
+            assert!(a.human_only, "{id}");
+            assert!(!a.agent_self && !AGENT_FREE.contains(&id), "{id}");
+            assert_eq!(a.needs == Needs::Root, root, "{id}");
+            assert_eq!(a.argv[0], "admin", "{id}");
+            // the server parts are for a Linux server only; the two on the admin's PC for every system
+            assert_eq!(a.platforms.len(), if root { 1 } else { 3 }, "{id}");
+            assert!(human_only_reason(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
     fn ids_are_unique_and_start_with_their_area() {
         let mut seen = HashSet::new();
         for a in ACTIONS {
@@ -1358,6 +1470,7 @@ mod tests {
         matches!(
             first,
             "agent"
+                | "admin"
                 | "update"
                 | "login"
                 | "logout"
@@ -1372,6 +1485,10 @@ mod tests {
     /// Whether the real gates let `argv` run on `os`. A command that is not a server command has no gate and runs anywhere.
     fn gate_allows(os: &Os, argv: &[&str]) -> bool {
         let raw = words(argv);
+        // `admin init|sign` are for every system, the other parts for a Linux server: the parser of `admin` says which
+        if raw.first().map(String::as_str) == Some("admin") {
+            return crate::admin::runs_on(os, &raw[1..]);
+        }
         if raw.first().is_none_or(|f| is_other_parser(f)) {
             return true;
         }
@@ -1501,6 +1618,7 @@ Options:",
                     crate::agent::signin::accepts(&raw)
                 }
                 "actions" => accepts(&raw[1..]),
+                "admin" => crate::admin::accepts(&raw[1..]),
                 // the menu: `--plain`, `agents --plain`
                 "--plain" | "agents" => crate::menu_request(&raw).is_some_and(|r| r.plain),
                 _ => {
