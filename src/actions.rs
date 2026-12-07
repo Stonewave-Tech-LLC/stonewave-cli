@@ -856,6 +856,7 @@ pub fn to_json(os: &Os, area: Option<Area>) -> Value {
         "area": area.map(Area::id),
         "human_only_groups": groups,
         "actions": actions,
+        "server_operations": crate::operations::to_json(),
     })
 }
 
@@ -1450,6 +1451,42 @@ Options:",
                 assert_eq!(j["command"].is_null(), a.argv.is_empty());
             }
             assert_eq!(v["human_only_groups"].as_array().unwrap().len(), 6);
+        }
+    }
+
+    #[test]
+    fn the_json_carries_the_catalogue_of_server_operations_with_its_own_schema() {
+        for os in systems() {
+            let v = to_json(&os, None);
+            assert_eq!(v["schema"], SCHEMA);
+            let s = &v["server_operations"];
+            assert_eq!(s["schema"], "stonewave.server_operations/1");
+            assert_eq!(s["classes"].as_array().unwrap().len(), 4);
+            let names: Vec<&str> = s["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["name"].as_str().unwrap())
+                .collect();
+            for want in [
+                "health",
+                "services",
+                "logs",
+                "logs errors",
+                "service.status",
+                "service.restart",
+                "deploy.status",
+                "deploy.plan",
+                "deploy.deploy",
+                "deploy.rollback",
+                "mail.status",
+                "mail.domains",
+                "mail.dns.expected",
+            ] {
+                assert!(names.contains(&want), "{want}");
+            }
+            // the same on every system and in both languages: it is the catalogue, not a local state
+            assert_eq!(*s, crate::operations::to_json());
         }
     }
 

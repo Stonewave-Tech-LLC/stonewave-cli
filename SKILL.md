@@ -35,6 +35,7 @@ stonewave agent status --json --no-input
 - `actions` lists everything the CLI does and who may do it. Start here when unsure.
 - `whoami`, `fleet`, `company show` use your own key. In agent mode they answer with `/2` schemas.
 - `server services` lists what runs on a Linux server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker) and says under `not_collected` what it could not read; it exits 4 on anything that is not a Linux server.
+- `actions --json` has a `server_operations` list: the named operations the agent SSH of a server accepts (class, arguments, principals). Today only `health`, `services` and `logs` run; the others answer "not available in this build".
 - `status`, `doctor`, `server logs` and `update --check` read this computer. `status`, `doctor` and `server logs` exit 4 on a Mac (their own object with `"applicable": false`).
 
 If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They fail when the key is missing. An empty `WAVE_AGENT_KEY` is not agent mode.

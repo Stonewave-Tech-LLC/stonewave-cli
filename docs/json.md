@@ -144,7 +144,7 @@ Each of the three carries a `schema` field. Adding it was not breaking (rule 6):
 
 `stonewave actions --json` (`src/actions.rs`) prints the one list the menu, the help, the search and the agents are built from, as one object
 `stonewave.actions/1`: `schema`, `stonewave`, `os` (`linux`, `windows`, `macos`, or the system's own name), `area` (the `--area` asked for, or `null`),
-`human_only_groups` (the six groups of people-only things: `id`, `label_de`, `label_en`) and `actions`. It lists **all** actions, also those that do
+`human_only_groups` (the six groups of people-only things: `id`, `label_de`, `label_en`), `server_operations` (the catalogue of named server operations, see below) and `actions`. It lists **all** actions, also those that do
 not run on this machine; each one has:
 
 | field | meaning |
@@ -166,6 +166,31 @@ not run on this machine; each one has:
 
 `--area <area>` keeps one area. The same bytes come out in German and in English. Without `--json` the command prints a grouped text of what
 works on this machine (German, English with `--lang en`).
+
+### `server_operations`: the catalogue of named server operations
+
+`stonewave actions --json` also has the key `server_operations`, its own object with its own version: `stonewave.server_operations/1` (`src/operations.rs`, the single source; the object `stonewave.actions/1` only gained this key, nothing else in it changed). It does not depend on the system, the language or the `--area` filter. It is what `stonewave agent-shell` accepts over the agent SSH, so another system can map the classes to its own approvals without keeping a second list.
+
+| key | meaning |
+|---|---|
+| `schema` | `stonewave.server_operations/1` |
+| `classes` | all classes in the order of weight: `read`, `internal`, `critical`, `lowers` |
+| `operations` | the entries, in a fixed order |
+
+Each entry of `operations` has exactly these keys:
+
+| key | meaning |
+|---|---|
+| `name` | the fixed words, one or two, single spaces (`service.restart`, `logs errors`) |
+| `class` | `read` (reads only), `internal` (reversible, allowed per service by the admin), `critical` (always needs a person's approval; no entry has it yet) or `lowers` (takes rights away or restores an earlier state) |
+| `human_only` | `true` when only a person may start it. No entry sets it yet |
+| `args` | the arguments after the name, in order; `[]` for none. An argument is never free text. Today the only kind is `{"name":"id","kind":"service_id","must_be_discovered":true,"must_be_allow_listed":<bool>}`: an `id` as `server services` names it, which must be in the current discovery and, when `must_be_allow_listed` is `true`, on the admin's allow list |
+| `principals` | the certificate principals that are **all** needed; `<id>` stands for the argument; `[]` when no role is needed |
+| `supports_dry_run` | whether a trailing word `dry-run` is understood: it runs every check, writes the audit line and answers what would happen, and changes nothing |
+| `result_schema` | the schema name and version of the answer (for `health`, `services` and `logs` the schema inside the answer; for the others a name reserved for the day they run) |
+| `runs_in_this_build` | `true` only for `health`, `services`, `logs` and `logs errors`. Every other operation passes the checks and then answers "not available in this build" |
+
+Adding an entry, an argument kind or a class does not change the version and is listed here; removing or renaming one, or changing what a key means, needs `stonewave.server_operations/2`. A reader that maps classes or operations to approvals must treat an unknown class, and any operation it does not know, as the most restrictive (a person decides), never as `read`. The rights, the allow list and the order of the checks are in [agents.md](agents.md#named-server-operations-agent-ssh).
 
 ## Agent mode: the same commands with an agent's own key
 

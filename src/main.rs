@@ -14,6 +14,7 @@ mod health_checks;
 mod lang;
 mod logs;
 mod no_input;
+mod operations;
 mod pc_audit;
 mod pc_doctor;
 mod pc_health;
