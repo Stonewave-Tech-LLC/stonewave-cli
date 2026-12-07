@@ -404,6 +404,17 @@ pub static ACTIONS: &[Action] = &[
     )
     .free(),
     Action::new(
+        "this_computer.services",
+        A::ThisComputer,
+        "Dienste auf diesem Server zeigen",
+        "Show services on this server",
+        &["server", "services", "--json"],
+        Some(crate::services::SCHEMA),
+        LINUX,
+        N::None,
+    )
+    .free(),
+    Action::new(
         "this_computer.logs",
         A::ThisComputer,
         "Letzte Protokollzeilen ansehen",
@@ -661,6 +672,7 @@ pub const AGENT_FREE: &[&str] = &[
     "this_computer.doctor",
     "this_computer.health",
     "this_computer.updates",
+    "this_computer.services",
     "this_computer.logs",
     "this_computer.update_check",
     "agents.list",

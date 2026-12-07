@@ -79,6 +79,7 @@ pub const SRV_STATE_PC: &str = "Zustand";
 pub const SRV_HEALTH: &str = "Gesundheit";
 pub const SRV_UPDATES: &str = "Updates";
 pub const SRV_LOGS: &str = "Logs";
+pub const SRV_SERVICES: &str = "Dienste";
 pub const SRV_STATUS: &str = "Zustand der Leitung";
 pub const SRV_SETUP: &str = "Einrichten …";
 pub const SRV_REVOKE: &str = "Zugang sperren …";

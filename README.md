@@ -50,9 +50,9 @@ anything but Linux they print one calm German line and check nothing (no list, n
 für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
 Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
 (`stonewave update` refused). A wrong command line is still 2 first. With `--json` the same: one object with the command's usual `schema` (where it
-has one: `stonewave.health/1`, `stonewave.updates/1`, `stonewave.logs/1`; `doctor` and `status` have none yet), `"applicable": false`,
+has one: `stonewave.health/1`, `stonewave.updates/1`, `stonewave.logs/1`, `stonewave.services/1`; `doctor` and `status` have none yet), `"applicable": false`,
 `"reason": "not_linux"`, `"os"` (`windows`, `macos`, or the name of the other system) and `"message"` (the sentence). Every JSON output of these
-commands on Linux gains `"applicable": true`; nothing else in them changed. The demos (`status --demo`) and everything about agents work everywhere.
+commands on Linux gains `"applicable": true`; nothing else in them changed (except `server services`, whose object on Linux has exactly the keys `schema`, `ts`, `items` and `not_collected`). The demos (`status --demo`) and everything about agents work everywhere.
 
 **On a Windows PC, `doctor` runs.** Plain `stonewave doctor` (also `stonewave server check`, also with `--json`) does not say exit code 4 on Windows: it shows a short list for this PC, headed "Dieser Rechner · Windows-PC" (`This computer · Windows PC` with `--lang en`). Read only, no administrator rights, no commands run for it: the values come straight from Windows.
 
@@ -94,7 +94,7 @@ After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of yo
 
 The health report of a PC has the shape of the one of a server (`docs/relay-protocol.md`), with what exists on a PC: the metrics `disk_free_mb`, `disk_total_mb`, `mem_available_mb` (`GlobalMemoryStatusEx`), `mem_total_mb`, `uptime_s` (`GetTickCount64`); no `load1` and no `updates` (nothing is faked, an unreadable value is left out); `units` is empty; the checks are the ones of `doctor` on a PC plus `reboot_required` (the two registry keys of a pending restart, opened read only) and `task`. A test builds a real frame and checks it against the rules Wave applies when it rebuilds a frame.
 
-Still exit code 4 on a Windows PC, said honestly: `doctor --health` (a PC has no apt, RAID, SMART or open-port checks of the kind it asks), `setup` (the Linux server setup), `revoke --device` (an admin device of a Linux server) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect`, `daemon`, `server logs` and `server updates` included.
+Still exit code 4 on a Windows PC, said honestly: `server services` (what runs on a Linux server), `doctor --health` (a PC has no apt, RAID, SMART or open-port checks of the kind it asks), `setup` (the Linux server setup), `revoke --device` (an admin device of a Linux server) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect`, `daemon`, `server logs` and `server updates` included.
 
 ### What works on a Windows PC
 
@@ -240,6 +240,14 @@ command runs through a shell.
 - **Not used on purpose:** `pm2 jlist` and every command whose output can hold process environments or secrets
   (a test keeps the list of commands this group may run).
 
+### server services
+
+```bash
+stonewave server services [--json]    # what runs on this server: Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker (read only)
+```
+
+Read only and Linux only (exit code 4 elsewhere, also on a Windows PC). Each service has a `kind`, a stable `id`, a `state` (`running`, `stopped`, `failed`), a version when its own version command gives one, its systemd units or containers, and its ports as `local` or `public`. It reads systemd unit names, `ss -ltnH` (as root `ss -ltnpH`, to name the process behind a port), one fixed version command per product, and, when Docker runs, one `docker ps -a --format` with a fixed template; images are shown without the registry host. It never uses `docker inspect`, environment values, mounts, config contents or log lines. **What it cannot read is listed under `not_collected`** with the reason and what is needed (for example `root or docker group` for Docker, `root` for the ports of services), never reported as "nothing there". The menu shows the same list under Server, *Dienste*. The exit code is 0 whenever the systemd units could be listed, else 1. The fields are in [docs/json.md](docs/json.md#stonewaveservices1-what-runs-on-a-server).
+
 ### server updates and server logs
 
 ```bash
@@ -365,13 +373,13 @@ stonewave                      # on a terminal: the full-screen menu, starting o
 stonewave agents               # the same menu, opened on the page of the coding agents
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
-stonewave server check|health|updates|logs|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check`, `server status`, `server revoke`, `server updates` and `server logs` on a Windows PC, which run)
+stonewave server check|health|updates|logs|services|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check`, `server status`, `server revoke`, `server updates` and `server logs` on a Windows PC, which run)
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
 
 The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
-summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, updates, logs, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
+summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, updates, logs, services, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
 **Flotte** (the agents of the company, how they are, and the open approvals; read only), **Anmelden** (Enter signs you in), and **Werkzeug** (version, where the program lives, help, looking for updates).
 Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
 (and writes one user service file, shown first), so every check they make stays where it is. The text is German. Without a terminal, with
@@ -513,7 +521,7 @@ user in a powerful group) it stops and says why; what ran is in place and runnin
 `revoke` stops the daemon and the agent sshd, ends the agent's sessions (only that user's processes), empties the
 trust list, and locks `stonewave-agent` (no shell, account expired). The audit log stays. `setup` opens it again.
 
-`stonewave agent-shell` is the forced command of the agent sshd. In this build it knows two operations, `health` and
+`stonewave agent-shell` is the forced command of the agent sshd. In this build it knows three operations, `health`, `services` (what runs on this server, schema `stonewave.services/1`; read only like `health`: no extra role, the exact word only) and
 `logs` (`logs` and `logs errors`, for the role `sw.logs`), and refuses everything else (and logs both, every call is one line in the audit log).
 `logs` returns the lines of **our own service only**: the units `stonewaved` and `stonewave-sshd` (through `journalctl`, same shape and limits as
 `server logs`, the last 24 hours) and the plain files in `/var/log/stonewave/`. The caller names nothing: another unit, a path, an option or a shell
@@ -577,7 +585,8 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/pc_service.rs`, `src/pc_health.rs` | the background part of a Windows PC: the scheduled task and its wrapper, the marker, the log; the health report of a PC |
 | `src/pc_logs.rs`, `src/pc_updates.rs` | `server logs` and `server updates` on a Windows PC: the own log files of the PC, and whether a restart is needed |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
-| `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`) |
+| `src/services.rs` | `server services`: what runs on a Linux server (systemd units, ports, fixed version commands, one fixed `docker ps`), schema `stonewave.services/1` |
+| `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`, `services`) |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |
 | `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon`; the line to Wave; the server key, signing and frames; the health report |
 | `src/status.rs`, `src/pc_status.rs` | `stonewave status`; on a Windows PC the state of the PC (line, task, last report) |

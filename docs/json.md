@@ -46,6 +46,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
 |---|---|---|---|---|
 | `doctor --health --json` | `stonewave.health/1` | yes | `1` for `high`/`critical`, else `0` | yes, this is the pattern |
 | `server updates --json` | `stonewave.updates/1` | yes | `1` when a finding is `high` (security updates), else `0`; on a Windows PC always `0` when the report could be made, with `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC | yes |
+| `server services --json` | `stonewave.services/1` | yes: only names, ids, versions, states and ports (no paths, no environment values, no config contents) | `0` when the unit list could be read, also when parts of the report are listed under `not_collected`; `1` when not even the systemd units could be listed; `4` on anything that is not a Linux server (also a Windows PC: there is no PC variant) | yes |
 | `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` and a Windows PC black out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`) or a PC has no log file yet; `2` is a wrong command line (or a service name a PC does not have); `4` on a Mac or any other machine that is not a Linux server or a Windows PC; on a Windows PC the same, with `"os": "windows"` added (see below) | yes |
 | `status --json` | `stonewave.status/1` | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed; on a Windows PC the same, with the state of the PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
 | `doctor --json` | `stonewave.doctor/1` | yes | `0` when no check failed, `1` otherwise; on a Windows PC the same, with the checks of a PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
@@ -71,6 +72,63 @@ release. This page is the rule for **every new** `--json` output, and says hones
 `server logs --json` (`src/logs.rs`): `scope` (`system`, `unit:<name>`, or `own-service` for the agent), `since`, `errors_only`, `max_lines`, `secrets_blacked_out` and `sources[]`, each with `id`, `kind` (`journal` or `file`), `readable`, `reason` (German sentence, when not readable), `note`, `line_count`, `redacted_lines` and `lines`. The agent gets the same object inside `{"ts":…,"logs":{…}}` from `agent-shell logs`.
 
 `server logs --json` on a Windows PC (`src/pc_logs.rs`) is the same object with the same field names, plus `"os": "windows"` (absent on Linux). The sources are `journal` (`kind` `journal`, always `readable: false`, with the German reason that Windows has no journal: rule 7), then `stonewaved.log` and `audit.jsonl` (`kind` `file`; `stonewaved.log` joins `stonewaved.log.old` when the window reaches back that far). With a service name (`stonewaved` or `audit`; any other name is a wrong command line, exit `2`) the scope is `unit:<name>` and only that file is a source. A file that is not there yet is `readable: true`, `line_count: 0` and `note: "Die Datei gibt es noch nicht."`; with no file at all the command still exits `0`. **`secrets_blacked_out` is `true` on a PC**: every line goes through the same redaction as the agent's read on Linux before the window is cut, and `journal_note` names why there is no journal. `--since`, `--errors` and `max_lines` are as on Linux (`--errors` keeps the lines that look like errors and, in `audit.jsonl`, the steps with `"result": "attention"`). A Mac and any other system that is not Linux or Windows still exit `4`. The same bytes come out in German and in English.
+
+### `stonewave.services/1`: what runs on a server
+
+`server services --json` (`src/services.rs`) is read only. It looks at four things: the names and states of systemd units, the listening ports of `ss -ltnH` (as root `ss -ltnpH`, to map a port to its process), one fixed version command per product, and, when Docker runs, one `docker ps -a --format` with a fixed template (container name, image, state and the labels `service`, `role`, `destination`, `com.docker.compose.project`, `com.docker.compose.service`). It never uses `docker inspect`, environment values, mounts, other labels, config contents, log lines, user or mailbox names or the paths of configs. Images are reported without the registry host.
+
+```json
+{
+  "schema": "stonewave.services/1",
+  "ts": 1800000000,
+  "items": [
+    {
+      "kind": "caddy",
+      "id": "systemd:caddy.service",
+      "name": "caddy",
+      "version": "2.7.6",
+      "state": "running",
+      "units": ["caddy.service"],
+      "ports": [{"port": 443, "scope": "public"}, {"port": 2019, "scope": "local"}]
+    },
+    {
+      "kind": "forgejo",
+      "id": "container:git-1",
+      "name": "forgejo/forgejo:7",
+      "version": null,
+      "state": "running",
+      "units": ["compose:example-stack/git", "container:git-1"],
+      "ports": []
+    },
+    {
+      "kind": "kamal_app",
+      "id": "kamal:app-1:web",
+      "name": "app-1",
+      "version": null,
+      "state": "running",
+      "units": ["container:app-1-web-abc123"],
+      "ports": []
+    }
+  ],
+  "not_collected": [
+    {"what": "docker", "reason": "no access to the Docker socket", "needs": "root or docker group"},
+    {"what": "ports of containers", "reason": "the fixed docker ps template reads only name, image, state and labels", "needs": "nothing: not read on purpose"}
+  ]
+}
+```
+
+- `kind` is a fixed list: `stalwart`, `nginx`, `caddy`, `kamal_app`, `deploy_service`, `forgejo`, `postgres`, `docker`. `deploy_service` is reserved: no rule recognises it yet. A unit or container that fits no rule is not listed.
+- `id` is the same from run to run, so two runs can be compared: `systemd:<unit>`, `container:<name>`, or `kamal:<service>:<role>[:<destination>]` for a Kamal app (its container names change with every deploy, so they are only in `units`).
+- `name` is the unit name without `.service`, the image without registry host and digest for a container, or the Kamal service. `version` comes only from the product's own version command and is `null` for containers and apps.
+- `state` is `running`, `stopped` or `failed`. A container that exited is always `stopped` (the fixed template has no exit code).
+- `postgres` has `version: null`: `psql --version` would be the client, not the running server.
+- `ports[].scope` is `local` when the port is bound to loopback only and `public` otherwise (a private address counts as `public`; what a firewall lets through is not seen). Ports are only given for services that run as a systemd unit and only when the process behind a port can be named (as root).
+- Kamal apps are recognised by a `kamal-proxy` container plus the labels `service` and `role`. Forgejo and PostgreSQL are recognised as systemd units and as containers (by their image name); the Debian `postgresql.service` is not a database of its own when `postgresql@<cluster>.service` units exist.
+- Not found, and not reported as a gap: Docker from a snap or a rootless install (its unit is not `docker.service`), and Kamal worker-only hosts that have no `kamal-proxy` container.
+- At most 200 items and 20 `units` per item are listed; the cut is a `not_collected` entry (`services`, `units of services`). Rows that could not be read are counted in an entry too (`units`, `containers`).
+- The entry with `what` `ports of containers` is a **standing** one: it is there whenever containers are listed, because the fixed `docker ps` template has no ports. Readers may whitelist it.
+- The object has no `applicable` key on a Linux server (the key set is fixed); on any other system the command exits `4` with `"applicable": false`, so a missing key means `true`.
+- `not_collected` lists what could not be read, each with `what`, `reason` and `needs`. A part that is listed there is never to be read as "nothing there".
 
 ### The schema of `status`, `doctor` and `agent status`
 

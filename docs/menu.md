@@ -129,7 +129,7 @@ Signed in, **Konto** shows what the account says about you, the same facts as `s
 ## What it never does
 
 The menu **only starts commands that exist**: `stonewave agent connect`, `agent status`, `agent disconnect`, `agent station run|status|pause|resume`,
-and, in the server area, `doctor [--health] --json`, `server updates --json`, `server logs --errors --since 1h --json`, `status --json`, `setup [--dry-run]` and `revoke [--dry-run]`,
+and, in the server area, `doctor [--health] --json`, `server updates --json`, `server logs --errors --since 1h --json`, `server services --json`, `status --json`, `setup [--dry-run]` and `revoke [--dry-run]`,
 as separate processes with separate arguments (never through a shell). It does not bypass what they check: the limits, the folder checks, the lock and
 the restrictions of the wake command are all in `station run`, and the preview is that command's own `--dry-run`.
 

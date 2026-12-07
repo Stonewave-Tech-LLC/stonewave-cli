@@ -217,6 +217,116 @@ pub fn health(lines: &[String]) -> Option<Report> {
     })
 }
 
+/// The German words for what `server services --json` could not read (the JSON carries the English words).
+fn gap_needs_de(needs: &str) -> String {
+    match needs {
+        "root" => "braucht root".to_owned(),
+        n if n.contains("docker group") => "braucht root oder die Gruppe docker".to_owned(),
+        n if n.starts_with("nothing") => "absichtlich nicht gelesen".to_owned(),
+        "systemd" => "braucht systemd".to_owned(),
+        n if n.contains("ss command") => "braucht den Befehl ss (iproute2)".to_owned(),
+        n if n.contains("docker command") => "braucht den Befehl docker im PATH".to_owned(),
+        n if n.contains("--format") => {
+            "braucht ein Docker, das --format mit Tabulatoren versteht".to_owned()
+        }
+        n if n.contains("a look at") => {
+            "ein Blick in die Rohausgabe des Befehls (`stonewave server services`)".to_owned()
+        }
+        n if n.contains("Docker daemon") => {
+            "braucht einen laufenden Docker-Dienst, den dieser Benutzer erreicht".to_owned()
+        }
+        // an unknown English text is never shown in the German menu
+        _ => "mehr dazu im Befehl `stonewave server services`".to_owned(),
+    }
+}
+
+fn gap_what_de(what: &str) -> &str {
+    match what {
+        "docker" => "Docker",
+        "ports of services" => "Ports der Dienste",
+        "ports of containers" => "Ports der Container",
+        "listening ports" => "lauschende Ports",
+        "systemd units" => "systemd-Dienste",
+        "installed but stopped services" => "gestoppte Dienste",
+        "containers" => "Container",
+        "units" => "systemd-Dienste",
+        "services" => "Dienste",
+        "units of services" => "Einheiten der Dienste",
+        other => other,
+    }
+}
+
+/// `stonewave server services --json` (schema `stonewave.services/1`): what runs on this server. Read only; what could not be read is
+/// shown as `○`, never as "nothing there".
+pub fn services(lines: &[String]) -> Option<Report> {
+    let v = object(lines)?;
+    if v["schema"].as_str() != Some("stonewave.services/1") {
+        return None;
+    }
+    let items = v["items"].as_array()?;
+    let gaps = v["not_collected"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut rows: Vec<Row> = items
+        .iter()
+        .map(|i| {
+            let (mark, state) = match i["state"].as_str() {
+                Some("running") => (Mark::Ok, "läuft"),
+                Some("failed") => (Mark::Bad, "fehlerhaft"),
+                _ => (Mark::Info, "gestoppt"),
+            };
+            let mut detail = vec![state.to_owned()];
+            if let Some(version) = i["version"].as_str() {
+                detail.push(text(&Value::from(version)));
+            }
+            let ports: Vec<String> = i["ports"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|p| {
+                    let out = if p["scope"].as_str() == Some("public") {
+                        " (außen)"
+                    } else {
+                        ""
+                    };
+                    format!("{}{out}", p["port"].as_u64().unwrap_or(0))
+                })
+                .collect();
+            if !ports.is_empty() {
+                detail.push(format!("Ports {}", ports.join(", ")));
+            }
+            Row {
+                mark,
+                label: text(&i["name"]),
+                detail: detail.join(" · "),
+            }
+        })
+        .collect();
+    for g in gaps {
+        rows.push(Row {
+            mark: Mark::Open,
+            label: gap_what_de(g["what"].as_str().unwrap_or("?")).to_owned(),
+            detail: format!(
+                "nicht gelesen: {}",
+                gap_needs_de(g["needs"].as_str().unwrap_or(""))
+            ),
+        });
+    }
+    let verdict = match (items.len(), gaps.len()) {
+        (0, 0) => "Keiner der bekannten Dienste wurde gefunden.".to_owned(),
+        (0, _) => {
+            "Nichts erkannt, aber nicht alles war lesbar (○): Das heißt nicht, dass nichts läuft."
+                .to_owned()
+        }
+        (n, 0) => format!("{n} Dienste erkannt."),
+        (n, _) => format!("{n} Dienste erkannt. Was nicht lesbar war (○), steht dabei."),
+    };
+    Some(Report {
+        title: "Dienste auf diesem Server".into(),
+        rows,
+        verdict,
+        scroll: 0,
+    })
+}
+
 /// How long ago, in plain German.
 fn days_ago(days: u64) -> String {
     match days {

@@ -1,6 +1,7 @@
 //! `stonewave agent-shell`: the forced command of the agent sshd. It knows a fixed list of named operations and refuses everything else.
 //!
 //! * `health`: the health report (as before).
+//! * `services`: what runs on this server (see [`crate::services`]). Read only, like `health`: no extra role, the exact word only, one audit line per call.
 //! * `logs` and `logs errors` (role `sw.logs`): the logs of **our own service only**, with secrets blacked out and fixed limits
 //!   (see [`crate::logs::own_service`]). Nothing the caller writes reaches a command, a path or an option: the line must be exactly one of
 //!   these words, anything else (another unit, a path, an option, a shell character) is refused.
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::doctor::{self, Probe};
 use crate::logs::{self, LogFiles};
-use crate::{b64, health, setup};
+use crate::{b64, health, services, setup};
 
 /// The role (principal in the certificate) that may read logs.
 pub const LOGS_ROLE: &str = "sw.logs";
@@ -24,6 +25,7 @@ pub const LOGS_ROLE: &str = "sw.logs";
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Health,
+    Services,
     Logs { errors: bool },
     Refused(&'static str),
 }
@@ -32,13 +34,14 @@ pub enum Request {
 pub fn parse(asked: &str) -> Request {
     match asked.trim() {
         "health" => Request::Health,
+        "services" => Request::Services,
         "logs" => Request::Logs { errors: false },
         "logs errors" => Request::Logs { errors: true },
         w if w == "logs" || w.starts_with("logs ") || w.starts_with("logs\t") => Request::Refused(
             "logs takes no service, no path and no option: only `logs` and `logs errors` exist",
         ),
         _ => Request::Refused(
-            "operation not available (this build knows `health`, `logs` and `logs errors`)",
+            "operation not available (this build knows `health`, `services`, `logs` and `logs errors`)",
         ),
     }
 }
@@ -138,6 +141,22 @@ pub fn handle(
             audit: Vec::new(),
             logs: false,
         },
+        Request::Services => {
+            let report = services::collect(p);
+            Reply {
+                stdout: Some(format!(
+                    r#"{{"ts":{now},"services":{}}}"#,
+                    services::to_json(now, &report)
+                )),
+                stderr: None,
+                ok: true,
+                audit: vec![
+                    ("items", json!(report.items.len())),
+                    ("not_collected", json!(report.gaps.len())),
+                ],
+                logs: false,
+            }
+        }
         Request::Logs { errors } => {
             let has_role = auth
                 .and_then(principals)
@@ -417,7 +436,7 @@ mod tests {
     }
 
     /// Runs one call against a temp audit file; returns (exit code, stdout, stderr, audit lines).
-    fn call(asked: &str, auth: Option<&str>, p: &Fake) -> (u8, String, String, Vec<Value>) {
+    fn call(asked: &str, auth: Option<&str>, p: &dyn Probe) -> (u8, String, String, Vec<Value>) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "sw-audit-{}-{}.jsonl",
@@ -486,6 +505,160 @@ mod tests {
             "logs>x",
         ] {
             assert!(matches!(parse(bad), Request::Refused(_)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn services_is_an_exact_word_and_takes_nothing() {
+        assert_eq!(parse("services"), Request::Services);
+        assert_eq!(parse("  services  "), Request::Services);
+        for bad in [
+            "service",
+            "Services",
+            "services caddy",
+            "services --json",
+            "services;id",
+            "services && id",
+            "services
+id",
+            "services	caddy",
+            "services $(id)",
+            "docker ps",
+            "health services",
+            "services logs",
+        ] {
+            assert!(matches!(parse(bad), Request::Refused(_)), "{bad:?}");
+        }
+        // the refusal names the word
+        let Request::Refused(why) = parse("nope") else {
+            panic!("not refused");
+        };
+        assert!(why.contains("`services`"), "{why}");
+    }
+
+    /// A made-up server for `services`: systemd answers, docker is not reachable; every call is recorded.
+    struct Server {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Probe for Server {
+        fn read(&self, path: &str) -> Option<String> {
+            (path == "/proc/self/status").then(|| {
+                "Uid:	1000	1000	1000	1000
+"
+                .to_owned()
+            })
+        }
+        fn exists(&self, _: &str) -> bool {
+            false
+        }
+        fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
+            let line = format!("{cmd} {}", args.join(" "));
+            self.calls.lock().unwrap().push(line.clone());
+            match line.as_str() {
+                "systemctl list-units --type=service --all --no-legend --plain" => Some(
+                    "caddy.service loaded active running Example
+docker.service loaded active running Example
+"
+                    .to_owned(),
+                ),
+                "systemctl list-unit-files --type=service --no-legend --plain" => {
+                    Some(String::new())
+                }
+                "caddy version" => Some(
+                    "v2.7.6
+"
+                    .to_owned(),
+                ),
+                "ss -ltnH" => Some(String::new()),
+                _ => None,
+            }
+        }
+        fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{cmd} {}", args.join(" ")));
+            Some(Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "permission denied while trying to connect to the Docker daemon socket"
+                    .into(),
+            })
+        }
+        fn connect(&self, _: &str, _: u16) -> std::result::Result<Duration, String> {
+            Err("no".into())
+        }
+        fn env(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn server() -> Server {
+        Server {
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn services_answers_without_a_role_and_says_what_it_could_not_read_and_is_audited() {
+        let p = server();
+        // no certificate at all, no role: like `health`
+        let (code, out, err, audit) = call("services", None, &p);
+        assert_eq!(code, 0, "{err}");
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(v["ts"], NOW);
+        let s = &v["services"];
+        assert_eq!(s["schema"], "stonewave.services/1");
+        let kinds: Vec<&str> = s["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["caddy", "docker"]);
+        let what: Vec<&str> = s["not_collected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["what"].as_str().unwrap())
+            .collect();
+        assert!(
+            what.contains(&"docker") && what.contains(&"ports of services"),
+            "{what:?}"
+        );
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["command"], "services");
+        assert_eq!(audit[0]["result"], "ok");
+        assert_eq!(audit[0]["items"], 2);
+        // nothing but the fixed commands ran
+        assert!(
+            p.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| !c.contains("inspect") && !c.contains("journalctl"))
+        );
+    }
+
+    #[test]
+    fn services_with_a_word_too_many_is_refused_runs_nothing_and_is_audited() {
+        for asked in [
+            "services caddy",
+            "services; cat /etc/shadow",
+            "services --all",
+        ] {
+            let p = server();
+            let (code, out, err, audit) = call(asked, None, &p);
+            assert_eq!(code, 126, "{asked:?}");
+            assert!(out.is_empty());
+            assert!(err.contains("stonewave agent-shell:"), "{err}");
+            assert!(
+                p.calls.lock().unwrap().is_empty(),
+                "{asked:?} ran something"
+            );
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0]["result"], "refused");
         }
     }
 

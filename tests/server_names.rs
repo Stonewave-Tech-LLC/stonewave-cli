@@ -108,7 +108,7 @@ fn a_missing_or_unknown_name_is_a_wrong_command_line() {
         assert_eq!(o.status.code(), Some(2), "{args:?}");
         assert!(
             String::from_utf8_lossy(&o.stderr)
-                .contains("check, health, updates, logs, status, setup, revoke")
+                .contains("check, health, updates, logs, services, status, setup, revoke")
         );
     }
 }
@@ -119,7 +119,7 @@ fn the_help_names_the_server_commands_and_server_help_is_the_help() {
     let text = String::from_utf8_lossy(&help.stdout).into_owned();
     assert!(text.contains("server"), "{text}");
     for sub in [
-        "check", "health", "updates", "logs", "status", "setup", "revoke",
+        "check", "health", "updates", "logs", "services", "status", "setup", "revoke",
     ] {
         let o = run(&["server", sub, "--help"]);
         assert!(o.status.success(), "{sub}");
