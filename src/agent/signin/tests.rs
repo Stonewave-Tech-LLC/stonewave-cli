@@ -70,6 +70,10 @@ struct World {
     long_refresh: Option<usize>,
     /// The renewal answers with a renewal token that is not usable.
     bad_refresh_answer: RefCell<bool>,
+    /// What the account answers at `/v1/me` instead of the slim answer (status, body).
+    me_answer: Option<(u16, Value)>,
+    /// What the account answers at `/v1/billing/subscription` instead of the default (status, body).
+    sub_answer: Option<(u16, Value)>,
 }
 
 type Shared = Rc<World>;
@@ -219,6 +223,33 @@ impl World {
                     } else {
                         reply(401, json!({"error": {"code": "token_invalid"}}))
                     }
+                }
+                ("GET", "/v1/me" | "/v1/billing/subscription") => {
+                    // only the token that is live now passes
+                    if bearer != Some(self.valid.borrow().as_str()) {
+                        return reply(401, json!({"error": {"code": "token_expired"}}));
+                    }
+                    if path == "/v1/me" {
+                        if let Some((st, v)) = &self.me_answer {
+                            return reply(*st, v.clone());
+                        }
+                        return reply(
+                            200,
+                            json!({"name": "Sam", "plan": "team", "company": {"id": "example-co", "name": "Example Co"}}),
+                        );
+                    }
+                    if let Some((st, v)) = &self.sub_answer {
+                        return reply(*st, v.clone());
+                    }
+                    reply(
+                        200,
+                        json!({"subscription": {
+                            "plan_id": "team", "name": {"en": "Example plan", "de": "Beispiel-Tarif"},
+                            "status": "active", "started_at": "2026-01-31T00:00:00.000Z",
+                            "renews_at": "2027-01-31T00:00:00.000Z", "cancel_at_period_end": true,
+                            "grace_until": null, "source": "stripe"
+                        }}),
+                    )
                 }
                 _ => reply(404, json!({"error": "not_found"})),
             };
@@ -397,6 +428,17 @@ impl Rig {
             rig.vault.set(k, &v).unwrap();
         }
         rig
+    }
+
+    fn account(&self) -> Result<AccountView, AccountErr> {
+        self.with(|ctx| {
+            Reader {
+                ctx,
+                vault: &self.vault,
+                opts: &self.opts(),
+            }
+            .account(None)
+        })
     }
 
     fn company(&self) -> Result<CompanyView, String> {
@@ -1566,3 +1608,6 @@ fn the_mistakes_of_the_command_line_are_german_unless_english_is_asked() {
         );
     }
 }
+
+#[path = "account_tests.rs"]
+mod account_tests;

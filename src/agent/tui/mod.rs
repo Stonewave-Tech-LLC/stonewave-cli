@@ -45,7 +45,7 @@ mod tests;
 
 use model::{App, Effect, Event, Key, KeyState, Room, Snapshot};
 use profile::Profile;
-use reads::{CaptureJob, FleetJob, Reads, RoomsJob};
+use reads::{AccountJob, CaptureJob, FleetJob, Reads, RoomsJob};
 
 // ------------------------------------------------------------------ the machine behind the effects
 
@@ -67,6 +67,8 @@ pub trait World {
     fn forget(&mut self, agent: &str) -> Result<(), String>;
     /// Reads the fleet from Wave (read only: two GETs), as a job that runs beside the menu.
     fn fleet_job(&mut self) -> FleetJob;
+    /// Reads the person's account page (two GETs of the account), in the language of the menu, as a job that runs beside the menu.
+    fn account_job(&mut self, lang: crate::lang::Lang) -> AccountJob;
     /// Opens a link in the browser; false when that was not possible (the link is on the screen anyway).
     fn open_link(&mut self, url: &str) -> bool;
 }
@@ -167,6 +169,13 @@ fn run_effects(
                 // never a second read while one runs
                 if reads.fleet_free() {
                     reads.start_fleet(world.fleet_job(), Instant::now());
+                }
+                continue;
+            }
+            Effect::FetchAccount => {
+                // never a second read while one runs
+                if reads.account_free() {
+                    reads.start_account(world.account_job(app.lang), Instant::now());
                 }
                 continue;
             }
@@ -640,6 +649,11 @@ impl World for Real {
     fn fleet_job(&mut self) -> FleetJob {
         let dirs = self.dirs.clone();
         Box::new(move || super::signin::read_fleet(&dirs))
+    }
+
+    fn account_job(&mut self, lang: crate::lang::Lang) -> AccountJob {
+        let dirs = self.dirs.clone();
+        Box::new(move || super::signin::read_account(&dirs, lang))
     }
 
     fn open_link(&mut self, url: &str) -> bool {

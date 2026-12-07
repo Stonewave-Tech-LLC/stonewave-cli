@@ -16,7 +16,7 @@ use super::report::{self, Report};
 use super::service::{self, ServiceState};
 use super::start::{Area, ServerState};
 use crate::actions::{Action, Area as HomeArea, State as ActionState};
-use crate::agent::signin::{FleetErr, FleetState, FleetView, State};
+use crate::agent::signin::{AccountErr, AccountView, FleetErr, FleetState, FleetView, State};
 use crate::lang::Lang;
 
 /// Where Wave is when nothing else is known (the wizard offers it, editable).
@@ -230,6 +230,8 @@ pub enum Effect {
     },
     /// Reads the fleet from Wave (two GETs).
     FetchFleet,
+    /// Reads the person's account page from the account (two GETs).
+    FetchAccount,
     /// Like `Capture`, for a command that asks Wave: it runs in the background and can be stopped (the menu keeps taking keys).
     CaptureRead {
         title: String,
@@ -256,6 +258,9 @@ pub enum Event {
     Fleet(Result<FleetView, FleetErr>),
     /// The fleet read did not answer within the menu's time limit (it may still be running).
     FleetSlow,
+    Account(Result<AccountView, AccountErr>),
+    /// The account read did not answer within the menu's time limit (it may still be running).
+    AccountSlow,
     /// A background command did not answer within the menu's time limit (it has been stopped).
     CaptureSlow,
 }
@@ -463,8 +468,20 @@ pub struct Confirm {
     pub again: Option<Box<Confirm>>,
 }
 
-/// The entries of the page of a signed-in person: sign in again, sign out.
-pub const ACCOUNT_ENTRIES: usize = 2;
+/// The entries of the page of a signed-in person: open the account in the browser, sign in again, sign out.
+pub const ACCOUNT_ENTRIES: usize = 3;
+
+/// What the Konto page knows about the account of the person who is signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AccountState {
+    /// Being read (also before the first answer).
+    #[default]
+    Loading,
+    /// Being read, and it takes longer than usual.
+    Slow,
+    Loaded(AccountView),
+    Failed(AccountErr),
+}
 
 /// How many entries the main screen has besides the agents: add, connect, status, quit.
 pub const MAIN_EXTRAS: usize = 4;
@@ -900,6 +917,8 @@ pub struct App {
     pub quit: bool,
     /// Idle ticks to wait before the fleet is read again after a failed read (a frozen screen is the worst case, so no hammering).
     pub fleet_wait: u32,
+    /// The account page of the person: read each time the page is opened, kept while it stays open.
+    pub account: AccountState,
     /// While the banner plays: where the crest of the wave is.
     pub crest: Option<f32>,
     /// Whether an environment variable is set in the menu's own shell (never its value).
@@ -948,6 +967,7 @@ impl App {
             busy: None,
             reading: None,
             fleet_wait: 0,
+            account: AccountState::Loading,
             quit: false,
             crest: None,
             env_probe: real_env_probe,
@@ -1250,10 +1270,7 @@ impl App {
             }
             HomeArea::Account => match self.snap.sign_in {
                 // signed in: who it is and what can be done; otherwise Enter signs in straight away, no page in between
-                State::SignedIn(_) => {
-                    self.stack.push(Screen::Account { cursor: 0 });
-                    vec![]
-                }
+                State::SignedIn(_) => self.open_account(),
                 State::NoKeychain => {
                     self.stack.push(Screen::Info(Area::SignIn));
                     vec![]
@@ -1304,6 +1321,23 @@ impl App {
                 vec![Effect::OpenLink { url }]
             }
             None => vec![],
+        }
+    }
+
+    /// The Konto page of a signed-in person: the facts of the sign-in at once, the plan and the end date read from the account beside the menu.
+    fn open_account(&mut self) -> Vec<Effect> {
+        self.account = AccountState::Loading;
+        self.stack.push(Screen::Account { cursor: 0 });
+        vec![Effect::FetchAccount]
+    }
+
+    /// The portal of the account that issued the sign-in (the only link the Konto page has).
+    pub fn portal_url(&self) -> Option<String> {
+        match &self.snap.sign_in {
+            State::SignedIn(i) | State::Expired(i) if !i.account.is_empty() => {
+                Some(format!("{}/portal", i.account.trim_end_matches('/')))
+            }
+            _ => None,
         }
     }
 
@@ -1388,9 +1422,9 @@ impl App {
                 }
                 vec![]
             }
-            "account.whoami" => {
+            "account.whoami" | "account.show" => {
                 match self.snap.sign_in {
-                    State::SignedIn(_) => self.stack.push(Screen::Account { cursor: 0 }),
+                    State::SignedIn(_) => return self.open_account(),
                     State::NoKeychain => self.stack.push(Screen::Info(Area::SignIn)),
                     _ => self.say(
                         Level::Warn,
@@ -1678,21 +1712,45 @@ impl App {
         self.fix_cursors();
     }
 
-    /// Signed in: "Neu anmelden" and "Abmelden …" (a question with Nein as the default).
+    /// Signed in: "Im Browser öffnen", "Neu anmelden" and "Abmelden …" (a question with Nein as the default). `r` reads the account again.
     fn key_account(&mut self, cursor: usize, key: Key) -> Vec<Effect> {
         if matches!(key, Key::Esc | Key::Char('q' | 'Q') | Key::Left) {
             return vec![];
         }
         let cursor = App::move_cursor(cursor, ACCOUNT_ENTRIES, key);
         self.stack.push(Screen::Account { cursor });
+        if key == Key::Char('r') && matches!(self.account, AccountState::Failed(_)) {
+            self.account = AccountState::Loading;
+            return vec![Effect::FetchAccount];
+        }
         if key != Key::Enter {
             return vec![];
         }
-        if cursor == 0 {
-            return self.sign_in();
+        match cursor {
+            0 => match self.portal_url() {
+                Some(url) => {
+                    let text = self.lang.pick(
+                        "Das Konto wird im Browser geöffnet",
+                        "Opening the account in the browser",
+                    );
+                    self.say(Level::Ok, &format!("{text}: {url}"));
+                    vec![Effect::OpenLink { url }]
+                }
+                None => vec![],
+            },
+            1 => self.sign_in(),
+            _ => {
+                self.logout_confirm();
+                vec![]
+            }
         }
-        self.logout_confirm();
-        vec![]
+    }
+
+    fn account_read(&mut self, r: Result<AccountView, AccountErr>) {
+        self.account = match r {
+            Ok(a) => AccountState::Loaded(a),
+            Err(e) => AccountState::Failed(e),
+        };
     }
 
     /// The question before signing out: one sentence on what follows, "Nein" is the default.
@@ -2854,6 +2912,16 @@ impl App {
             self.fleet_slow();
             return vec![];
         }
+        if let Event::Account(r) = ev {
+            self.account_read(r);
+            return vec![];
+        }
+        if ev == Event::AccountSlow {
+            if self.account == AccountState::Loading {
+                self.account = AccountState::Slow;
+            }
+            return vec![];
+        }
         let awaiting = std::mem::replace(&mut self.awaiting, Await::Nothing);
         if !matches!(ev, Event::Snapshot(_)) {
             self.busy = None;
@@ -2863,6 +2931,10 @@ impl App {
             Event::Snapshot(s) => {
                 let fleet = std::mem::take(&mut self.snap.fleet);
                 self.snap = *s;
+                // an account read belongs to a sign-in: without one there is nothing to show
+                if !matches!(self.snap.sign_in, State::SignedIn(_)) {
+                    self.account = AccountState::Loading;
+                }
                 // a fleet read belongs to a sign-in: without one there is nothing to show
                 self.snap.fleet = if matches!(self.snap.sign_in, State::SignedIn(_)) {
                     fleet
@@ -3147,7 +3219,7 @@ impl App {
             },
             // read before the awaited result is looked at
             Event::CaptureSlow => self.say(Level::Bad, words::WAVE_SLOW_ASK_AGAIN),
-            Event::Fleet(_) | Event::FleetSlow => {}
+            Event::Fleet(_) | Event::FleetSlow | Event::Account(_) | Event::AccountSlow => {}
         }
         vec![]
     }

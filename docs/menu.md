@@ -43,7 +43,7 @@ Schritt** (for example "Anmelden" before anybody is signed in; when there is non
 | Area | What it is | Enter opens |
 |---|---|---|
 | **Übersicht** | how things stand: account, this computer, agents, fleet, the program | a page that lists the company, the fleet and the program's update |
-| **Konto** | signed in or not, who, which company | the sign-in page below (signed out: Enter signs in at once) |
+| **Konto** | signed in or not, who, which company | the Konto page below (signed out: Enter signs in at once) |
 | **Dieser Computer** | what this computer is (Linux server, Windows PC, Mac) and its state | the server area below (a Mac: one calm sentence) |
 | **Agenten** | the coding agents connected here | the agents page below |
 | **Wave**, **Apps**, **Elara**, **Time**, **Verbindungen** | announced, not built yet: dim, with `kommt` | one honest sentence and Esc; **Wave** also has "In Wave öffnen" (the address of the sign-in, else `STONEWAVE_WAVE_URL`, else the address the wizard proposes) |
@@ -82,10 +82,49 @@ opens the area, ↑ ↓ pick an action). The menu still needs 50×16; below that
 ## Language and colour
 
 The home page, the search, the help and the footers speak the language of `--lang` (German by default, English with `--lang en`). The pages below the
-home page (the agents wizard, the server area, the fleet, ...) are German for now. Colour is the menu's own palette: one cyan accent, green, amber,
+home page (the agents wizard, the server area, the fleet, ...) are German for now; the **Konto** page speaks both languages. Colour is the menu's own palette: one cyan accent, green, amber,
 grey. With `NO_COLOR` there is no colour at all: the states keep their symbol and word, the selected row is reverse video and the dimmed page is the
 "faint" attribute. 256-colour terminals get indexed colours; true colour is used only where the terminal says so (`COLORTERM`, Windows Terminal).
 The menu never rings the bell.
+
+## The Konto page
+
+Signed in, **Konto** shows what the account says about you, the same facts as `stonewave account` (`--json`: `stonewave.account/1`, see [json.md](json.md)):
+
+```
+  ≈ stonewave  v0.7.0 · Konto
+
+  ● Konto
+
+  Person      Sam
+  Firma       Example Co
+  Plan        Example Plan
+  Gültig bis  2027-01-31
+  Anmeldung   bis 2099-01-01
+
+  › Im Browser öffnen
+    Neu anmelden
+    Abmelden …
+
+  https://account.example.com/portal
+
+  ↑↓ wählen · Enter öffnen · Esc oder q zurück
+```
+
+- **The page opens at once.** Person and company come from the sign-in on this computer. Plan and end date are read from the account beside the menu (two
+  `GET`s with the person's own, read-only sign-in; a token that ran out is renewed once). Until the answer is there the page says `Dein Konto wird gelesen …`;
+  after eight seconds it says that the account is slow and keeps reading. Esc works all the time.
+- **Gültig bis** is shown when the subscription has an end: it was cancelled to the end of the period, it was granted by hand, or it is in the grace time after
+  a failed payment. A plan that renews shows **Verlängert am** instead. Without a subscription the page says `kein aktives Abo`.
+- **Im Browser öffnen** opens the portal of the account that issued the sign-in (`<account>/portal`) and shows the link on the page. Buying, changing and
+  cancelling happen there; the CLI has no checkout. The command `stonewave account` only prints the link, it never opens a browser.
+- **When the account says no, the page says it in one calm sentence** and stays usable (the sign-in entries are still there; `r` reads again): you are no longer
+  in this company (`not_member`), please sign in again (`wrong_role`, or a sign-in that is no longer valid), the account cannot be reached, or the account
+  answered in a way this version does not know, so update the CLI. Never a code, never a trace.
+- It keeps working at 80×24 and at 60×16 (the sign-in date and the spare lines go first), without colour (`NO_COLOR`) and with `--lang en`, when the page
+  speaks English (`Account`, `Company`, `Plan`, `Valid until`, `Open in the browser`).
+- Everything that comes from the account is cleaned of control characters before it is shown, and clipped to the line.
+- The search finds the page as **Konto, Plan und Abo zeigen** (`account.show`).
 
 ## What it never does
 
@@ -115,7 +154,7 @@ root. Where a page would need a sign-in it says "nicht angemeldet". The home pag
 | **Server** | on a Windows PC `dieser Rechner · Windows-PC · online` (or `· nicht verbunden`, `· verbindet`, `· angehalten`, `· von Wave getrennt`, `· von dir getrennt`, `· offline`, `· noch keine Meldung`; read from the PC's own files, no program is started), on a Mac `dieser Rechner · Mac` (not a server yet), on Linux `dieser Rechner · nicht eingerichtet` / `eingerichtet` (and, after a check, `· 1 Warnung`) | the server area below |
 | **Firma** | `<Firma>` when signed in, else `nicht angemeldet` | signed in: runs `stonewave company show` and shows name, members, modules and units; not signed in: one sentence and Enter signs in |
 | **Flotte** | `6 Agenten · 2 aktiv · 1 Freigabe offen` (signed in; `stonewave fleet` until it was read, `noch nicht verfügbar` when the Wave server lacks the routes) or `nicht angemeldet` | signed in: the agents (name, kind, how they are as Wave says it, what they work on, last session) and the open approvals below them; the page is read again every few seconds. Up and Down choose an approval, **Enter shows its link** (and opens it in the browser when it is Wave's own); approvals are decided in Wave, never here. Not signed in: one sentence and Enter signs in. A server without the routes: one sentence, nothing to press. Nothing on this page changes anything (only `GET`) |
-| **Anmelden** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: who, which company, until when, and two entries: *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`) |
+| **Konto** | the person's name, or `nicht angemeldet` | not signed in: **Enter signs in at once** (runs `stonewave login`, no page in between). Signed in: the page **Konto** with who, which company, **Plan** and **Gültig bis**, and three entries: *Im Browser öffnen*, *Neu anmelden* and *Abmelden …* (a question with *Nein* as the default, runs `stonewave logout`). See "The Konto page" below |
 | **Werkzeug** | `Version 0.2.0` | version with commit, where the program lives, the help text (`stonewave --help`), and **Nach Updates suchen**: it runs `stonewave update --check` and shows the answer; when there is a newer release it asks *Jetzt aktualisieren?* (*Nein* is the default) and only then starts `stonewave update` with the terminal handed over, so its checks and refusals are seen as they are |
 
 When nobody is signed in (and this computer has a keychain, and the menu does not run as root) the cursor of the home page already waits on **Konto**: signing in is
