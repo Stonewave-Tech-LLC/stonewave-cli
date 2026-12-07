@@ -19,12 +19,15 @@
 #   STONEWAVE_NOTARY_KEY_ID    its key id
 #   STONEWAVE_NOTARY_ISSUER    its issuer id
 #   STONEWAVE_SKIP_NOTARY=1    build and sign only (for trying the script; such programs are not for a release)
+#   STONEWAVE_MAC_SIGN_ID      the code signing identifier (default: tech.stonewave.cli, the same for both targets;
+#                              keep it stable: macOS ties keychain access and privacy approvals to it)
 # No secret lives in this repository: the profile name, the key path and the ids come from the environment.
 set -eu
 
 cd "$(dirname "$0")/.."
 out=${1:-out}
 identity=${STONEWAVE_MAC_IDENTITY:-"Developer ID Application: Stonewave Tech LLC (TV5R62BGRZ)"}
+sign_id=${STONEWAVE_MAC_SIGN_ID:-tech.stonewave.cli}
 team=$(printf '%s\n' "$identity" | sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p')
 
 [ "$(uname -s)" = Darwin ] || { echo "build-macos: runs on macOS only" >&2; exit 1; }
@@ -44,10 +47,14 @@ else
 fi
 
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    # the installers refuse a -dirty program: fail before Apple is asked, not after
+    [ -z "$notary" ] || { echo "build-macos: the working tree has changes (the programs would say -dirty); commit first" >&2; exit 1; }
     echo "build-macos: warning: the working tree has changes, the programs will say -dirty (not for a release)" >&2
 fi
 
 mkdir -p "$out"
+# no program or checksum of an earlier run may be left under the release names if this one stops halfway
+rm -f "$out/stonewave-aarch64-macos" "$out/stonewave-x86_64-macos" "$out/stonewave-macos.sha256"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -57,7 +64,7 @@ for arch in aarch64 x86_64; do
     echo "== $target"
     cargo build --release --locked --target "$target"
     cp "target/$target/release/stonewave" "$file"
-    codesign --force --options runtime --timestamp --sign "$identity" "$file"
+    codesign --force --options runtime --timestamp --identifier "$sign_id" --sign "$identity" "$file"
     codesign --verify --strict --verbose=2 "$file"
     got=$(codesign -dv --verbose=4 "$file" 2>&1 | sed -n 's/^TeamIdentifier=//p')
     [ "$got" = "$team" ] || { echo "build-macos: $file is signed by team '$got', expected '$team'" >&2; exit 1; }
