@@ -17,6 +17,13 @@ Every build of one release is made from the **same clean commit** (`git status` 
 of each says `stonewave <version> (<commit>)`; the commit is put in by `build.rs` (a tree with changes says `-dirty`, and the installers refuse
 a manifest with such a commit). A source archive without git: set `STONEWAVE_COMMIT` when building.
 
+**macOS:** `scripts/build-macos.sh [out]` on a Mac with the Developer ID in its keychain builds both targets (`rustup target add aarch64-apple-darwin
+x86_64-apple-darwin`), signs them (hardened runtime, timestamp, the fixed identifier `tech.stonewave.cli`), checks the team id and notarizes each
+one. It refuses a tree with changes before notarizing, and removes the outputs of an earlier run first. It writes `out/stonewave-aarch64-macos`,
+`out/stonewave-x86_64-macos` and their SHA-256. Notarization uses `STONEWAVE_NOTARY_PROFILE` (a profile made with `xcrun notarytool store-credentials`)
+or an App Store Connect API key (`STONEWAVE_NOTARY_KEY`, `_KEY_ID`, `_ISSUER`); no secret is in this repository. A bare program cannot carry a
+stapled ticket, so Gatekeeper looks the notarization up online when it first runs it.
+
 ## Collect and write the manifest
 
 ```bash
