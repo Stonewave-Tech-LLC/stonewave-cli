@@ -248,6 +248,16 @@ stonewave server services [--json]    # what runs on this server: Stalwart, ngin
 
 Read only and Linux only (exit code 4 elsewhere, also on a Windows PC). Each service has a `kind`, a stable `id`, a `state` (`running`, `stopped`, `failed`), a version when its own version command gives one, its systemd units or containers, and its ports as `local` or `public`. It reads systemd unit names, `ss -ltnH` (as root `ss -ltnpH`, to name the process behind a port), one fixed version command per product, and, when Docker runs, one `docker ps -a --format` with a fixed template; images are shown without the registry host. It never uses `docker inspect`, environment values, mounts, config contents or log lines. **What it cannot read is listed under `not_collected`** with the reason and what is needed (for example `root or docker group` for Docker, `root` for the ports of services), never reported as "nothing there". The menu shows the same list under Server, *Dienste*. The exit code is 0 whenever the systemd units could be listed, else 1. The fields are in [docs/json.md](docs/json.md#stonewaveservices1-what-runs-on-a-server).
 
+### module list, check and plan
+
+```bash
+stonewave module list [--json]                                          # the template modules built into this program
+stonewave module check <module> [--param name=value ...] [--json]       # is each step of the module already in place? (Linux, read only)
+stonewave module plan <module> --param name=value ... [--json]          # what a setup would change, which steps need root, a stable plan_hash (Linux, read only)
+```
+
+A module is a declarative template for a service that is missing on a server, kept in [`templates/`](templates/README.md) and embedded into the program, so it ships in the same release with the same checksums. The first module is `web` (Caddy with automatic HTTPS in front of one app: Caddy's apt repository with its pinned signing key, the package, a Caddyfile, `caddy.service` enabled, ports 80 and 443). A module is a list of steps of a small closed set (no free shell), and its parameters are validated strictly before use. `check` says per step `ok`, `missing`, `differs` or `not_collected` (what could not be read, with the reason and what is needed: never "missing"), and uses the same discovery as `server services` to say whether the service is there already. `plan` shows the steps an apply would take, which need root, and a `plan_hash` (SHA-256 of a canonical JSON, described in [docs/json.md](docs/json.md)) that an admin device can sign later. **This version has no `apply` and no `remove`**: nothing is changed and nothing is sent to a server. `check` and `plan` are Linux only (exit code 4 elsewhere); `list` runs everywhere.
+
 ### server updates and server logs
 
 ```bash
@@ -373,6 +383,7 @@ stonewave                      # on a terminal: the full-screen menu, starting o
 stonewave agents               # the same menu, opened on the page of the coding agents
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
+stonewave module list|check|plan   # template modules (read only; check and plan Linux only)
 stonewave server check|health|updates|logs|services|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check`, `server status`, `server revoke`, `server updates` and `server logs` on a Windows PC, which run)
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
@@ -586,6 +597,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/pc_logs.rs`, `src/pc_updates.rs` | `server logs` and `server updates` on a Windows PC: the own log files of the PC, and whether a restart is needed |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
 | `src/services.rs` | `server services`: what runs on a Linux server (systemd units, ports, fixed version commands, one fixed `docker ps`), schema `stonewave.services/1` |
+| `src/templates.rs`, `templates/` | `module list|check|plan`: the module format `stonewave.module/1`, strict parameters, the checks per step kind, the plan and its hash; the manifests and file templates embedded into the program |
 | `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`, `services`) |
 | `src/operations.rs` | the catalogue of named server operations (names, classes, arguments, principals, result schemas), the strict parser and the allow list; published as `server_operations` in `actions --json` |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |

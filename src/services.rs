@@ -54,7 +54,6 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order of the schema's list.
-    #[cfg(test)]
     const ALL: [Kind; 8] = [
         Kind::Stalwart,
         Kind::Nginx,
@@ -65,6 +64,11 @@ impl Kind {
         Kind::Postgres,
         Kind::Docker,
     ];
+
+    /// The kind of this JSON name.
+    pub fn parse(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.as_str() == name)
+    }
 
     /// The name in the JSON.
     pub fn as_str(self) -> &'static str {
@@ -113,17 +117,21 @@ impl Kind {
         }
     }
 
-    /// The one fixed version command of the product (`None`: no version is read).
-    fn version_command(self) -> Option<(&'static str, &'static [&'static str])> {
+    /// The fixed version commands of the product, tried in this order until one gives a version (empty: no version is read).
+    /// Stalwart 1.0 installs its binary as `stalwart`, older releases as `stalwart-mail`.
+    fn version_commands(self) -> &'static [(&'static str, &'static [&'static str])] {
         match self {
-            Kind::Stalwart => Some(("stalwart-mail", &["--version"])),
-            Kind::Nginx => Some(("nginx", &["-v"])),
-            Kind::Caddy => Some(("caddy", &["version"])),
-            Kind::Forgejo => Some(("forgejo", &["--version"])),
+            Kind::Stalwart => &[
+                ("stalwart", &["--version"]),
+                ("stalwart-mail", &["--version"]),
+            ],
+            Kind::Nginx => &[("nginx", &["-v"])],
+            Kind::Caddy => &[("caddy", &["version"])],
+            Kind::Forgejo => &[("forgejo", &["--version"])],
             // `psql --version` would be the version of the client, not of the running server: no version is read
-            Kind::Postgres => None,
-            Kind::Docker => Some(("docker", &["--version"])),
-            Kind::KamalApp | Kind::DeployService => None,
+            Kind::Postgres => &[],
+            Kind::Docker => &[("docker", &["--version"])],
+            Kind::KamalApp | Kind::DeployService => &[],
         }
     }
 }
@@ -709,8 +717,10 @@ pub fn collect(p: &dyn Probe) -> Report {
     let versions: BTreeMap<Kind, String> = kinds_here
         .iter()
         .filter_map(|k| {
-            let (cmd, args) = k.version_command()?;
-            Some((*k, parse_version(&p.run(cmd, args)?)?))
+            k.version_commands()
+                .iter()
+                .find_map(|(cmd, args)| parse_version(&p.run(cmd, args)?))
+                .map(|v| (*k, v))
         })
         .collect();
     for i in items.values_mut() {
@@ -1953,6 +1963,40 @@ mod tests {
         );
     }
 
+    fn stalwart_with(version_cmd: &str, out: &str) -> Report {
+        let p = Fake::default()
+            .user()
+            .units(&unit_line("stalwart.service", "active", "running"))
+            .cmd(version_cmd, out)
+            .cmd(SS_PLAIN, "");
+        collect(&p)
+    }
+
+    #[test]
+    fn the_stalwart_version_is_read_under_either_binary_name() {
+        // Stalwart 1.0 installs `stalwart`, older releases `stalwart-mail`
+        let new = stalwart_with(
+            "stalwart --version",
+            "stalwart 1.0.2
+",
+        );
+        assert_eq!(
+            item(&new, "systemd:stalwart.service").version.as_deref(),
+            Some("1.0.2")
+        );
+        let old = stalwart_with(
+            "stalwart-mail --version",
+            "stalwart-mail 0.9.4
+",
+        );
+        assert_eq!(
+            item(&old, "systemd:stalwart.service").version.as_deref(),
+            Some("0.9.4")
+        );
+        let none = stalwart_with("something --else", "");
+        assert_eq!(item(&none, "systemd:stalwart.service").version, None);
+    }
+
     #[test]
     fn a_run_only_reads_and_every_command_is_a_constant_of_this_file() {
         let p = mixed();
@@ -1962,6 +2006,7 @@ mod tests {
             "systemctl list-unit-files",
             "caddy version",
             "docker --version",
+            "stalwart --version",
             "stalwart-mail --version",
             "docker ps -a --format",
             "ss -ltnpH",

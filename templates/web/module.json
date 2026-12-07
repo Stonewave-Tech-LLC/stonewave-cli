@@ -1,0 +1,117 @@
+{
+  "schema": "stonewave.module/1",
+  "name": "web",
+  "version": "1",
+  "description": {
+    "en": "Web server (Caddy) with automatic HTTPS that forwards one domain to an app on this server",
+    "de": "Webserver (Caddy) mit automatischem HTTPS, der eine Domain an eine App auf diesem Server weitergibt"
+  },
+  "service_kind": "caddy",
+  "allowed_paths": [
+    "/usr/share/keyrings/caddy-stable-archive-keyring.gpg",
+    "/etc/apt/sources.list.d/caddy-stable.list",
+    "/etc/caddy/Caddyfile"
+  ],
+  "params": [
+    {
+      "name": "domain",
+      "type": "domain",
+      "required": true,
+      "description": {
+        "en": "The domain name the site answers to, for example app.example.com",
+        "de": "Der Domain-Name, unter dem die Seite antwortet, zum Beispiel app.example.com"
+      }
+    },
+    {
+      "name": "upstream",
+      "type": "host_port",
+      "required": false,
+      "default": "127.0.0.1:8080",
+      "description": {
+        "en": "Where the app listens, as host:port",
+        "de": "Wo die App lauscht, als Host:Port"
+      }
+    },
+    {
+      "name": "email",
+      "type": "email",
+      "required": false,
+      "description": {
+        "en": "Contact address for the certificate authority (optional)",
+        "de": "Kontaktadresse für die Zertifizierungsstelle (optional)"
+      }
+    }
+  ],
+  "steps": [
+    {
+      "id": "apt-repo",
+      "kind": "apt_repo",
+      "description": {
+        "en": "Add Caddy's official apt repository with its pinned signing key",
+        "de": "Caddys offizielle apt-Quelle mit festgelegtem Signaturschlüssel eintragen"
+      },
+      "key_url": "https://dl.cloudsmith.io/public/caddy/stable/gpg.key",
+      "key_fingerprint": "65760C51EDEA2017CEA2CA15155B6D79CA56EA34",
+      "keyring_path": "/usr/share/keyrings/caddy-stable-archive-keyring.gpg",
+      "list_path": "/etc/apt/sources.list.d/caddy-stable.list",
+      "list_content": "# Caddy stable repository, managed by `stonewave module web`\ndeb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n",
+      "on_remove": "keep"
+    },
+    {
+      "id": "package",
+      "kind": "apt_package",
+      "description": {
+        "en": "Install the caddy package",
+        "de": "Das Paket caddy installieren"
+      },
+      "package": "caddy",
+      "on_remove": "uninstall"
+    },
+    {
+      "id": "caddyfile",
+      "kind": "file",
+      "description": {
+        "en": "Write the Caddyfile: one site that forwards to the app",
+        "de": "Die Caddyfile schreiben: eine Seite, die an die App weitergibt"
+      },
+      "path": "/etc/caddy/Caddyfile",
+      "template": "Caddyfile.tmpl",
+      "mode": "0644",
+      "owner": "root:root",
+      "on_remove": "delete"
+    },
+    {
+      "id": "service",
+      "kind": "systemd_unit_enabled",
+      "description": {
+        "en": "Enable and start caddy.service",
+        "de": "caddy.service aktivieren und starten"
+      },
+      "unit": "caddy.service",
+      "start": true,
+      "on_remove": "disable"
+    },
+    {
+      "id": "firewall-http",
+      "kind": "firewall_allow",
+      "description": {
+        "en": "Allow 80/tcp (needed for the certificate and the redirect to HTTPS)",
+        "de": "80/tcp erlauben (für das Zertifikat und die Weiterleitung auf HTTPS)"
+      },
+      "port": 80,
+      "proto": "tcp",
+      "on_remove": "delete_rule"
+    },
+    {
+      "id": "firewall-https",
+      "kind": "firewall_allow",
+      "description": {
+        "en": "Allow 443/tcp (HTTPS)",
+        "de": "443/tcp erlauben (HTTPS)"
+      },
+      "port": 443,
+      "proto": "tcp",
+      "on_remove": "delete_rule"
+    }
+  ]
+}

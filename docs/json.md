@@ -47,6 +47,9 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `doctor --health --json` | `stonewave.health/1` | yes | `1` for `high`/`critical`, else `0` | yes, this is the pattern |
 | `server updates --json` | `stonewave.updates/1` | yes | `1` when a finding is `high` (security updates), else `0`; on a Windows PC always `0` when the report could be made, with `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC | yes |
 | `server services --json` | `stonewave.services/1` | yes: only names, ids, versions, states and ports (no paths, no environment values, no config contents) | `0` when the unit list could be read, also when parts of the report are listed under `not_collected`; `1` when not even the systemd units could be listed; `4` on anything that is not a Linux server (also a Windows PC: there is no PC variant) | yes |
+| `module list --json` | `stonewave.module_list/1` | yes: the modules built into this program | `0`; runs on every system | yes |
+| `module check <module> --json` | `stonewave.module_check/1` | yes: only fixed sentences, never a file content or command output | `0` whenever the check ran, whatever the steps say (read `summary`); `2` for an unknown module or a bad parameter; `4` on anything that is not a Linux server | yes |
+| `module plan <module> --json` | `stonewave.module_plan/1` | yes: a generated secret is only described, never shown | `0` when the plan could be made; `2` for an unknown module, a bad or missing parameter; `4` on anything that is not a Linux server | yes |
 | `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` and a Windows PC black out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`) or a PC has no log file yet; `2` is a wrong command line (or a service name a PC does not have); `4` on a Mac or any other machine that is not a Linux server or a Windows PC; on a Windows PC the same, with `"os": "windows"` added (see below) | yes |
 | `status --json` | `stonewave.status/1` | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed; on a Windows PC the same, with the state of the PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
 | `doctor --json` | `stonewave.doctor/1` | yes | `0` when no check failed, `1` otherwise; on a Windows PC the same, with the checks of a PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
@@ -129,6 +132,64 @@ release. This page is the rule for **every new** `--json` output, and says hones
 - The entry with `what` `ports of containers` is a **standing** one: it is there whenever containers are listed, because the fixed `docker ps` template has no ports. Readers may whitelist it.
 - The object has no `applicable` key on a Linux server (the key set is fixed); on any other system the command exits `4` with `"applicable": false`, so a missing key means `true`.
 - `not_collected` lists what could not be read, each with `what`, `reason` and `needs`. A part that is listed there is never to be read as "nothing there".
+
+### `stonewave.module_list/1`, `stonewave.module_check/1` and `stonewave.module_plan/1`: template modules
+
+`module list`, `module check` and `module plan` (`src/templates.rs`) are read only. A module is a declarative manifest in `templates/<name>/module.json` (format `stonewave.module/1`, see [templates/README.md](../templates/README.md)), embedded into the program. These three commands never set anything up and never remove anything; there is no `apply` or `remove` command in this version.
+
+`module list --json`:
+
+```json
+{ "schema": "stonewave.module_list/1",
+  "modules": [ { "name": "web", "version": "1", "description": "Web server (Caddy) ...", "service_kind": "caddy",
+                 "params": [ { "name": "domain", "type": "domain", "required": true, "default": null, "description": "..." } ] } ] }
+```
+
+`module check <module> [--param name=value ...] --json` (Linux only, exit `4` elsewhere with `"applicable": false`):
+
+```json
+{ "schema": "stonewave.module_check/1", "ts": 1800000000, "module": "web", "version": "1",
+  "params": { "domain": "app.example.com", "upstream": "127.0.0.1:8080" },
+  "service": { "kind": "caddy", "found": true, "id": "systemd:caddy.service", "state": "running", "version": "2.8.4" },
+  "steps": [ { "id": "caddyfile", "kind": "file", "status": "differs", "detail": "the content differs from the template",
+               "reason": null, "needs": null, "check_needs_root": false, "touches": ["path:/etc/caddy/Caddyfile"] } ],
+  "summary": { "ok": 5, "missing": 0, "differs": 1, "not_collected": 0, "all_ok": false } }
+```
+
+- `service` comes from the same discovery as `server services`. `found` is `true`, `false`, or `null` when the systemd unit list could not be read (then it is not known).
+- `status` of a step is `ok`, `missing`, `differs` or `not_collected`. For `ok`, `missing` and `differs`, `detail` is a fixed sentence (or `null` for a plain `ok`). **`not_collected`** means the step could not be looked at (no root for `ufw status`, a file that is there but not readable, a command that did not answer, a required parameter that was not given): `reason` says why and `needs` what is missing; it is never to be read as `ok` or `missing`. `check` does not require every parameter, a file step that needs one that was not given is `not_collected`.
+- Nothing from the machine is copied into the output: no file content, no command output, no names of users.
+- `touches` lists `path:`, `package:`, `unit:` and `port:` entries of the step. `check_needs_root` says whether the check needs root to see the whole truth.
+- Fixed commands only, all through the read-only `Probe`: `systemctl is-enabled|is-active <unit>`, `dpkg-query -W -f=${Status} <package>`, `gpg --show-keys --with-colons <keyring>`, `stat -c %a:%U:%G <path>`, `ufw status`, plus those of `server services`. The names and paths come from the manifest, never from the machine and never from a parameter.
+
+`module plan <module> --param name=value ... --json` (Linux only; every required parameter has to be given):
+
+```json
+{ "schema": "stonewave.module_plan/1", "ts": 1800000000, "module": "web", "version": "1",
+  "params": { "domain": "app.example.com", "upstream": "127.0.0.1:8080" },
+  "plan_hash": "<64 lower case hex digits>",
+  "service": { "...": "as in check" },
+  "needs_root": true,
+  "steps": [ { "id": "package", "kind": "apt_package", "status": "missing", "detail": "the package is not installed", "reason": null, "needs": null,
+               "needs_root": true, "touches": ["package:caddy"], "generated_secret": false, "would_change": true,
+               "change": "install package caddy", "on_remove": "uninstall" } ],
+  "summary": { "ok": 0, "missing": 5, "differs": 0, "not_collected": 1, "all_ok": false } }
+```
+
+- A step with `would_change: false` is already in the wanted state. `not_collected` counts as `would_change: true` (an apply would do it again, and does it safely twice). `needs_root` at the top is `true` when a step that needs root would change something.
+- `on_remove` says what a later removal would do with this step (data stays); it is not executed in this version.
+- A secret that the server generates itself (`generated_secret: true`) is only described: it is never shown, never in the hash, and a check does not read it.
+
+**The exact `plan_hash` input.** `plan_hash` is the SHA-256, as 64 lower case hex digits, of the UTF-8 bytes of this canonical JSON text:
+
+```text
+{"module":<name>,"params":{<every declared parameter that has a value, defaults filled in, optional ones without a value left out>},
+ "schema":"stonewave.plan/1","steps":[<every step in manifest order>],"version":<module version>}
+```
+
+- Canonical JSON: object keys sorted bytewise, no whitespace at all, strings escaped as `serde_json` does (`\"`, `\\`, `\b \f \n \r \t`, other control characters as `\u00xx` in lower case, everything else as plain UTF-8), numbers are integers only.
+- A step is an object with `id`, `kind`, `on_remove` and the fields of its kind: `apt_repo` has `key_url`, `key_fingerprint`, `keyring_path`, `list_path`, `list_content`; `apt_package` has `package`; `file` has `path`, `mode` (four octal digits as a string), `owner` and either `content` (the template with the values put in, whole) or `secret` (`{"bytes":n,"encoding":"hex"}`); `systemd_unit_enabled` has `unit` and `start`; `firewall_allow` has `port` and `proto`. Descriptions are not part of it.
+- The check results, the time and the state of the machine are **not** part of it: the hash says what is to be done, so the same module, version and parameters always give the same hash, on every machine. A changed parameter, version or step gives another one. `module plan` prints the hash; a test pins the structure of the input.
 
 ### The schema of `status`, `doctor` and `agent status`
 
