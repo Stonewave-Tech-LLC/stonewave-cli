@@ -4020,7 +4020,7 @@ mod tests {
             let mut b = [0u8; 6];
             getrandom::getrandom(&mut b).unwrap();
             let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
-            let p = std::env::temp_dir().join(format!("stonewave-test-{tag}-{name}"));
+            let p = std::env::temp_dir().join(format!("swtest-{tag}-{name}"));
             std::fs::DirBuilder::new().mode(0o755).create(&p).unwrap();
             p
         }
