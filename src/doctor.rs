@@ -122,6 +122,11 @@ pub trait Probe: Sync {
             stderr: String::new(),
         })
     }
+    /// `gpg --show-keys --with-colons <file>`: what the keys in a key file are (it does not import them). The real machine runs it with a
+    /// throw-away `GNUPGHOME`, so that reading a key never creates or changes `~/.gnupg`; a made-up server answers `run_checked("gpg", ..)`.
+    fn key_colons(&self, file: &str) -> Option<Ran> {
+        self.run_checked("gpg", &["--show-keys", "--with-colons", file])
+    }
     /// Opens and closes a TCP connection; returns how long it took.
     fn connect(&self, host: &str, port: u16) -> std::result::Result<Duration, String>;
     fn env(&self, name: &str) -> Option<String>;
@@ -202,6 +207,10 @@ impl Probe for System {
         run_with_timeout_split(cmd, args, SLOW_COMMAND_TIMEOUT)
     }
 
+    fn key_colons(&self, file: &str) -> Option<Ran> {
+        key_colons_in_throwaway_home(file)
+    }
+
     fn connect(&self, host: &str, port: u16) -> std::result::Result<Duration, String> {
         let started = Instant::now();
         // The system resolver has no timeout of its own; ask it on a side thread.
@@ -265,6 +274,34 @@ impl Probe for System {
     }
 }
 
+/// `gpg --show-keys` with a new, empty `GNUPGHOME` (mode 0700, removed afterwards), so that it leaves nothing in the caller's home.
+#[cfg(unix)]
+fn key_colons_in_throwaway_home(file: &str) -> Option<Ran> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut rnd = [0u8; 8];
+    getrandom::getrandom(&mut rnd).ok()?;
+    let name: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let home = format!("/tmp/stonewave-gpg-{name}");
+    std::fs::DirBuilder::new().mode(0o700).create(&home).ok()?;
+    let out = run_with_env(
+        "gpg",
+        &["--batch", "--no-tty", "--show-keys", "--with-colons", file],
+        &[("GNUPGHOME", home.as_str())],
+        SLOW_COMMAND_TIMEOUT,
+    );
+    let _ = std::fs::remove_dir_all(&home);
+    out
+}
+
+#[cfg(not(unix))]
+fn key_colons_in_throwaway_home(file: &str) -> Option<Ran> {
+    run_with_timeout_split(
+        "gpg",
+        &["--show-keys", "--with-colons", file],
+        SLOW_COMMAND_TIMEOUT,
+    )
+}
+
 /// The most output of one command that is kept (the rest is read and thrown away, so the command never blocks).
 const MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
@@ -325,9 +362,46 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<Strin
 
 /// The same, with stdout, stderr and the exit code kept apart.
 fn run_with_timeout_split(cmd: &str, args: &[&str], timeout: Duration) -> Option<Ran> {
-    let mut child = Command::new(cmd)
+    run_with_env(cmd, args, &[], timeout)
+}
+
+/// [`run_with_timeout_split`] with extra environment variables (`apply.rs` runs its changing commands through it).
+pub(crate) fn run_with_env(
+    cmd: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<Ran> {
+    spawn_and_wait(cmd, args, env, timeout, false)
+}
+
+/// Like [`run_with_env`], but the environment is only what is given here plus `LC_ALL=C` and `LANG=C`: nothing of the caller's (a proxy, a
+/// `HOME`, `APT_CONFIG`, `CURL_*`) reaches the command. The changing commands of `apply.rs` run this way.
+#[cfg(unix)]
+pub(crate) fn run_clean(
+    cmd: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<Ran> {
+    spawn_and_wait(cmd, args, env, timeout, true)
+}
+
+fn spawn_and_wait(
+    cmd: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    clean: bool,
+) -> Option<Ran> {
+    let mut command = Command::new(cmd);
+    if clean {
+        command.env_clear().env("LANG", "C");
+    }
+    let mut child = command
         .args(args)
         .env("LC_ALL", "C")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

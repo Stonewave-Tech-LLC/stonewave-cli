@@ -291,6 +291,17 @@ fn people_only_stays_so_with_the_options_a_person_would_add() {
         &["agent", "station", "resume"],
         &["server", "setup"],
         &["server", "revoke"],
+        // any module, any parameters: setting up or taking down is never an agent's
+        &["module", "apply", "web", "--plan-hash", "abc"],
+        &["module", "apply", "web", "domain=example.com", "--dry-run"],
+        &[
+            "module",
+            "apply",
+            "other",
+            "--param",
+            "domain=a.example.org",
+        ],
+        &["module", "remove", "web", "--plan-hash", "abc"],
     ] {
         let rig = Rig::new(vec![]);
         let (code, _, err) = done(rig.run(argv, &Source::Ambient, Lang::En));

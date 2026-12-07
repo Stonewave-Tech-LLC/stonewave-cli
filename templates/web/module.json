@@ -55,7 +55,7 @@
       "keyring_path": "/usr/share/keyrings/caddy-stable-archive-keyring.gpg",
       "list_path": "/etc/apt/sources.list.d/caddy-stable.list",
       "list_content": "# Caddy stable repository, managed by `stonewave module web`\ndeb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n",
-      "on_remove": "keep"
+      "on_remove": "delete"
     },
     {
       "id": "package",

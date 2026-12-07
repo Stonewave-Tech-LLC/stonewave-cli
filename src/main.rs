@@ -3,6 +3,7 @@
 mod actions;
 mod agent;
 mod agent_shell;
+mod apply;
 mod b64;
 mod banner;
 mod connect;
@@ -70,6 +71,10 @@ enum Command {
     ModuleCheck,
     /// `stonewave module plan <module> --param k=v`: what an apply would change (read only).
     ModulePlan,
+    /// `stonewave module apply <module> --plan-hash <sha256>`: set the module up (root); `--dry-run` only shows the plan.
+    ModuleApply,
+    /// `stonewave module remove <module> --plan-hash <sha256>`: undo what an apply set up (root).
+    ModuleRemove,
     Help,
     Version,
 }
@@ -112,8 +117,10 @@ struct Args {
     errors: bool,
     /// `module check|plan <module>`: the module's name (looked up in the embedded modules).
     module: Option<String>,
-    /// `--param name=value`: module check|plan: the parameters (checked strictly in `templates`).
+    /// `--param name=value` (or bare `name=value` after `module apply <module>`): the parameters (checked strictly in `templates`).
     params: Vec<String>,
+    /// `--plan-hash <sha256>`: module apply|remove: the plan hash that was shown (and perhaps signed).
+    plan_hash: Option<String>,
 }
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
@@ -137,7 +144,7 @@ Befehle:
                  server updates: Welche Updates warten und ob ein Neustart nötig ist (nur lesen; installiert nichts, zeigt den Befehl, den ein Administrator tippen würde). Auf einem Windows-PC nur: ob ein Neustart nötig ist (Windows Update kümmert sich um die Updates)
                  server logs [<Dienst>] [--since 1h] [--errors]: Die letzten Log-Zeilen über journalctl (nur lesen, ohne sudo; bis zu 7d und 200 Zeilen). Auf einem Windows-PC die eigenen Dateien des PCs: `stonewaved` (die Hintergrundaufgabe) und `audit` (das Prüfprotokoll), mit geschwärzten Geheimnissen
                  server services [--json]: Was läuft auf diesem Server? (Stalwart, nginx, Caddy, Kamal-Apps, Forgejo, PostgreSQL, Docker; nur lesen, ändert nichts; was ohne Rechte nicht lesbar ist, steht unter not_collected). Nur auf Linux-Servern
-  module         Vorlagen für fehlende Dienste (nur lesen): `module list` zeigt die Module, `module check <modul> [--param name=wert]` sagt je Schritt ok, fehlt, weicht ab oder nicht gelesen, `module plan <modul> --param name=wert` zeigt, was ein Einrichten ändern würde, mit festem plan_hash. `check` und `plan` nur auf Linux-Servern. Einrichten und Abbauen gibt es noch nicht
+  module         Vorlagen für fehlende Dienste: `module list` zeigt die Module, `module check <modul> [--param name=wert]` sagt je Schritt ok, fehlt, weicht ab oder nicht gelesen, `module plan <modul> --param name=wert` zeigt, was ein Einrichten ändern würde, mit festem plan_hash (beides nur lesen). `module apply <modul> --param name=wert --plan-hash <hash>` richtet es ein, `module remove <modul> --plan-hash <hash>` nimmt zurück, was apply eingerichtet hat (beides braucht sudo; `--dry-run` zeigt nur). Nur auf Linux-Servern
   connect        Mit deinem Stonewave-Konto anmelden, diesen Server bei Wave eintragen und einrichten (braucht sudo). Auf einem Windows-PC trägt es den PC bei Wave ein, legt den Schlüssel nur für dein Konto ab und startet eine Hintergrundaufgabe deines Benutzers (ohne Administratorrechte): Der PC ist online, solange du in Windows angemeldet bist, meldet jede Minute seinen Zustand und nimmt nichts von Wave an
   setup          Diesen Server einrichten: Agenten-Benutzer, Agenten-SSH, Daemon, Audit-Log (braucht sudo; --dry-run schaut nur)
   revoke         Allen Agenten den Zugang zu diesem Server nehmen, auch ohne Internet (braucht sudo). Auf einem Windows-PC: den PC von Wave trennen (ohne Administratorrechte)
@@ -159,13 +166,14 @@ Optionen:
   --health       doctor: die Gesundheitsprüfung statt der Verbindungsprüfung (Text, oder JSON mit --json)
   --since <Zeit> server logs: wie weit zurück: 30m, 1h oder 2d, bis zu 7d (Standard 1h)
   --errors       server logs: nur Fehler
-  --param <name=wert>  module check, module plan: ein Parameter des Moduls (mehrmals möglich; streng geprüft, nur kleine einfache Zeichen)
-  --json         doctor, status, server updates, server logs, server services, module list|check|plan: ein JSON-Objekt statt des Bildschirms (für Agenten und Skripte)
+  --param <name=wert>  module check, plan, apply: ein Parameter des Moduls (mehrmals möglich; streng geprüft, nur kleine einfache Zeichen)
+  --plan-hash <hash>  module apply, remove: der plan_hash (bei remove: remove_plan_hash), den `module plan` gezeigt hat; stimmt er nicht, wird nichts geändert
+  --json         doctor, status, server updates, server logs, server services, module list|check|plan|apply|remove: ein JSON-Objekt statt des Bildschirms (für Agenten und Skripte)
   --account <url>  connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); nur https
   --demo         connect, status: die erfundenen Bilder abspielen, niemanden kontaktieren
   --relay <url>  connect: Adresse des Wave-Relays (oder STONEWAVE_RELAY_URL); nur https
   --sign-in-only connect: nur anmelden; nichts eintragen, nichts ändern
-  --dry-run      setup, revoke: zeigen, was sich ändern würde, nichts ändern
+  --dry-run      setup, revoke, module apply|remove: zeigen, was sich ändern würde, nichts ändern
   --yes          connect, setup, revoke: ohne Nachfrage ausführen
   --trust-file <Datei>  connect, setup: öffentliche Schlüssel der Admin-Geräte, denen vertraut wird (einer pro Zeile)
   --own-logs     setup: dem Agenten erlauben, die Logs unseres eigenen Dienstes zu lesen (der Daemon und der Agenten-sshd schreiben nach /var/log/stonewave/); ohne das fragt setup, und die Antwort ist nein
@@ -205,7 +213,7 @@ Commands:
                  server updates: which updates wait and whether a reboot is needed (read only; installs nothing, shows the command an admin would type). On a Windows PC only whether a restart is needed (Windows Update looks after the updates)
                  server logs [<service>] [--since 1h] [--errors]: the last log lines through journalctl (read only, no sudo; up to 7d and 200 lines). On a Windows PC the own files of the PC: `stonewaved` (the background task) and `audit` (the audit log), with secrets blacked out
                  server services [--json]: what runs on this server? (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; read only, changes nothing; what cannot be read without rights is listed under not_collected). Linux servers only
-  module         Templates for missing services (read only): `module list` shows the modules, `module check <module> [--param name=value]` says per step ok, missing, differs or not collected, `module plan <module> --param name=value` shows what a setup would change, with a stable plan_hash. `check` and `plan` on Linux servers only. Setting up and taking down do not exist yet
+  module         Templates for missing services: `module list` shows the modules, `module check <module> [--param name=value]` says per step ok, missing, differs or not collected, `module plan <module> --param name=value` shows what a setup would change, with a stable plan_hash (both read only). `module apply <module> --param name=value --plan-hash <hash>` sets it up, `module remove <module> --plan-hash <hash>` undoes what apply set up (both need sudo; `--dry-run` only shows). Linux servers only
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo). On a Windows PC it enrols the PC with Wave, keeps the key for your account only and starts a background task of your user (no administrator rights): the PC is online while you are signed in to Windows, reports its state every minute and accepts nothing from Wave
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo). On a Windows PC: disconnect the PC from Wave (no administrator rights)
@@ -227,13 +235,14 @@ Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
   --since <time> server logs: how far back: 30m, 1h or 2d, up to 7d (default 1h)
   --errors       server logs: only errors
-  --param <name=value>  module check, module plan: a parameter of the module (repeatable; checked strictly, plain lower case characters only)
-  --json         doctor, status, server updates, server logs, server services, module list|check|plan: print one JSON object instead of the screen (for agents and scripts)
+  --param <name=value>  module check, plan, apply: a parameter of the module (repeatable; checked strictly, plain lower case characters only)
+  --plan-hash <hash>  module apply, remove: the plan_hash (for remove: the remove_plan_hash) that `module plan` showed; if it does not match, nothing is changed
+  --json         doctor, status, server updates, server logs, server services, module list|check|plan|apply|remove: print one JSON object instead of the screen (for agents and scripts)
   --account <url>  connect: address of the account (or STONEWAVE_ACCOUNT_URL); https only
   --demo         connect, status: play the made-up screens, talk to nobody
   --relay <url>  connect: address of the Wave relay (or STONEWAVE_RELAY_URL); https only
   --sign-in-only connect: only sign in; register nothing, change nothing
-  --dry-run      setup, revoke: show what would change, change nothing
+  --dry-run      setup, revoke, module apply|remove: show what would change, change nothing
   --yes          connect, setup, revoke: do it without asking
   --trust-file <file>  connect, setup: public keys of admin devices to trust (one per line)
   --own-logs     setup: let the agent read the logs of our own service (the daemon and the agent sshd write to /var/log/stonewave/); without it setup asks, and the answer is no
@@ -296,6 +305,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
         errors: false,
         module: None,
         params: Vec::new(),
+        plan_hash: None,
     };
     let mut command_set = false;
     let mut it = raw.into_iter();
@@ -331,6 +341,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             "--since" => args.since = Some(value("--since")?),
             "--errors" => args.errors = true,
             "--param" => args.params.push(value("--param")?),
+            "--plan-hash" => args.plan_hash = Some(value("--plan-hash")?),
             "--autoplay" => args.term.autoplay = true,
             "--live" => args.term.force_live = true,
             "--record" => args.term.record = Some(value("--record")?.into()),
@@ -380,6 +391,8 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
                     "module-list" => Command::ModuleList,
                     "module-check" => Command::ModuleCheck,
                     "module-plan" => Command::ModulePlan,
+                    "module-apply" => Command::ModuleApply,
+                    "module-remove" => Command::ModuleRemove,
                     other => {
                         return Err(lang.pick(
                             format!("unbekannter Befehl {other}"),
@@ -392,10 +405,19 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             unit if args.command == Command::ServerLogs && args.unit.is_none() => {
                 args.unit = Some(unit.to_owned());
             }
-            name if matches!(args.command, Command::ModuleCheck | Command::ModulePlan)
-                && args.module.is_none() =>
+            name if matches!(
+                args.command,
+                Command::ModuleCheck
+                    | Command::ModulePlan
+                    | Command::ModuleApply
+                    | Command::ModuleRemove
+            ) && args.module.is_none() =>
             {
                 args.module = Some(name.to_owned());
+            }
+            // `module apply web domain=example.com`: a bare `name=value` is a parameter
+            kv if args.command == Command::ModuleApply && kv.contains('=') => {
+                args.params.push(kv.to_owned());
             }
             extra => {
                 return Err(lang.pick(
@@ -416,6 +438,8 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
                 | Command::ModuleList
                 | Command::ModuleCheck
                 | Command::ModulePlan
+                | Command::ModuleApply
+                | Command::ModuleRemove
                 | Command::Help
                 | Command::Version
         )
@@ -427,33 +451,46 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             )
             .into());
     }
-    let is_module = matches!(
-        args.command,
-        Command::ModuleList | Command::ModuleCheck | Command::ModulePlan
-    );
+    let changes_module = matches!(args.command, Command::ModuleApply | Command::ModuleRemove);
+    let is_module = changes_module
+        || matches!(
+            args.command,
+            Command::ModuleList | Command::ModuleCheck | Command::ModulePlan
+        );
     if !args.params.is_empty()
-        && !matches!(args.command, Command::ModuleCheck | Command::ModulePlan)
+        && !matches!(
+            args.command,
+            Command::ModuleCheck | Command::ModulePlan | Command::ModuleApply
+        )
     {
         return Err(lang
             .pick(
-                "--param geht nur mit module check und module plan",
-                "--param only works with module check and module plan",
+                "--param geht nur mit module check, module plan und module apply",
+                "--param only works with module check, module plan and module apply",
             )
             .into());
     }
-    if matches!(args.command, Command::ModuleCheck | Command::ModulePlan) && args.module.is_none() {
+    if args.plan_hash.is_some() && !changes_module {
         return Err(lang
             .pick(
-                "module check und module plan brauchen den Namen eines Moduls (`stonewave module list`)",
-                "module check and module plan need the name of a module (`stonewave module list`)",
+                "--plan-hash geht nur mit module apply und module remove",
+                "--plan-hash only works with module apply and module remove",
             )
             .into());
     }
-    if is_module && (args.health || args.demo || args.dry_run || args.yes) {
+    if is_module && args.command != Command::ModuleList && args.module.is_none() {
         return Err(lang
             .pick(
-                "module list, check und plan kennen nur --json und --param (sie ändern nichts)",
-                "module list, check and plan only know --json and --param (they change nothing)",
+                "module check, plan, apply und remove brauchen den Namen eines Moduls (`stonewave module list`)",
+                "module check, plan, apply and remove need the name of a module (`stonewave module list`)",
+            )
+            .into());
+    }
+    if is_module && (args.health || args.demo || args.yes || (args.dry_run && !changes_module)) {
+        return Err(lang
+            .pick(
+                "module list, check und plan kennen nur --json und --param (sie ändern nichts); apply und remove kennen --plan-hash, --dry-run und --json",
+                "module list, check and plan only know --json and --param (they change nothing); apply and remove know --plan-hash, --dry-run and --json",
             )
             .into());
     }
@@ -512,7 +549,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
     let changes_server = matches!(
         args.command,
         Command::Setup | Command::Revoke | Command::Connect
-    );
+    ) || changes_module;
     if (args.dry_run || args.yes) && !changes_server {
         return Err(lang
             .pick(
@@ -583,7 +620,7 @@ fn expand_server(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// `stonewave module list|check|plan` become one internal command word each, like the server words.
+/// `stonewave module list|check|plan|apply|remove` become one internal command word each, like the server words.
 fn expand_module(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
     let rest = &raw[1..];
     if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -593,12 +630,14 @@ fn expand_module(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
         Some("list") => "module-list",
         Some("check") => "module-check",
         Some("plan") => "module-plan",
+        Some("apply") => "module-apply",
+        Some("remove") => "module-remove",
         Some("help") => return Ok(vec!["--help".into()]),
         _ => {
             return Err(lang
                 .pick(
-                    "module braucht eins von: list, check, plan",
-                    "module needs one of: list, check, plan",
+                    "module braucht eins von: list, check, plan, apply, remove",
+                    "module needs one of: list, check, plan, apply, remove",
                 )
                 .into());
         }
@@ -658,6 +697,8 @@ fn server_gate_in(
         // `module list` only shows what is in this program and runs anywhere; check and plan look at a Linux server
         Command::ModuleCheck => Some(templates::CHECK_SCHEMA),
         Command::ModulePlan => Some(templates::PLAN_SCHEMA),
+        Command::ModuleApply => Some(apply::APPLY_SCHEMA),
+        Command::ModuleRemove => Some(apply::REMOVE_SCHEMA),
         _ => return None,
     };
     // `status --demo` plays made-up screens and talks to nobody: it is for any machine
@@ -744,6 +785,48 @@ fn module_run(args: &Args, lang: Lang) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `stonewave module apply|remove <module> --plan-hash <sha256> [--dry-run]`: changes this machine (root). Exit codes: 0 done (or nothing to do),
+/// 1 a step failed or the check afterwards is not all ok, 2 a wrong command line or a missing hash, 3 the plan is not the one with that hash,
+/// 4 not root (and not Linux, see the platform gate).
+fn module_change(args: &Args, lang: Lang) -> ExitCode {
+    let wrong = |msg: &str| {
+        eprintln!("stonewave: {msg}\n{}", try_help(lang));
+        ExitCode::from(2)
+    };
+    let module = match templates::load(args.module.as_deref().unwrap_or("")) {
+        Some(Ok(m)) => m,
+        Some(Err(_)) => {
+            return wrong(lang.pick(
+                "das Manifest dieses Moduls ist ungültig (ein Fehler in diesem Programm)",
+                "the manifest of this module is invalid (a bug in this program)",
+            ));
+        }
+        None => {
+            return wrong(lang.pick(
+                "kein solches Modul (`stonewave module list` zeigt die Module)",
+                "no such module (`stonewave module list` shows the modules)",
+            ));
+        }
+    };
+    let apply_cmd = args.command == Command::ModuleApply;
+    let params = match templates::resolve_params(&module, &args.params, apply_cmd) {
+        Ok(p) => p,
+        Err(e) => return wrong(e.text(lang)),
+    };
+    let given = args.plan_hash.as_deref();
+    let report = if apply_cmd {
+        apply::apply(&apply::RealHost, &module, &params, given, args.dry_run)
+    } else {
+        apply::remove(&apply::RealHost, &module, given, args.dry_run)
+    };
+    if args.json {
+        println!("{}", apply::report_json(daemon::now_secs(), &report));
+    } else {
+        print!("{}", apply::report_text(&report, lang));
+    }
+    ExitCode::from(report.exit_code())
 }
 
 /// `stonewave server logs [<service>] [--since 1h] [--errors] [--json]`. Exit code 0 also when the journal may not be read: that is one
@@ -1020,6 +1103,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::ModuleCheck | Command::ModulePlan => return module_run(&args, lang),
+        Command::ModuleApply | Command::ModuleRemove => return module_change(&args, lang),
         Command::ServerServices => {
             let report = services::collect(&doctor::SYSTEM);
             if args.json {
@@ -1158,7 +1242,9 @@ fn main() -> ExitCode {
         | Command::ServerServices
         | Command::ModuleList
         | Command::ModuleCheck
-        | Command::ModulePlan => {
+        | Command::ModulePlan
+        | Command::ModuleApply
+        | Command::ModuleRemove => {
             unreachable!("handled above")
         }
     };
@@ -1651,8 +1737,15 @@ mod tests {
             ["module-plan", "web", "--param", "domain=example.com"]
         );
         assert!(words(&["module"]).is_err());
-        assert!(words(&["module", "apply"]).is_err());
-        assert!(words(&["module", "remove"]).is_err());
+        assert_eq!(
+            words(&["module", "apply", "web", "--plan-hash", "abc"]).unwrap(),
+            ["module-apply", "web", "--plan-hash", "abc"]
+        );
+        assert_eq!(
+            words(&["module", "remove", "web"]).unwrap(),
+            ["module-remove", "web"]
+        );
+        assert!(words(&["module", "install"]).is_err());
         let a = p(&[
             "module-plan",
             "web",
@@ -1673,6 +1766,79 @@ mod tests {
         assert!(p(&["doctor", "--param", "a=b"]).is_err());
         assert!(p(&["module-check", "web", "--yes"]).is_err());
         assert!(p(&["module-check", "web", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn module_apply_and_remove_read_their_options_strictly() {
+        let a = p(&[
+            "module-apply",
+            "web",
+            "domain=example.com",
+            "--param",
+            "email=admin@example.com",
+            "--plan-hash",
+            "abc",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(a.command, Command::ModuleApply);
+        assert_eq!(a.module.as_deref(), Some("web"));
+        assert_eq!(a.params, ["domain=example.com", "email=admin@example.com"]);
+        assert_eq!(a.plan_hash.as_deref(), Some("abc"));
+        assert!(a.dry_run && a.json);
+        let r = p(&["module-remove", "web", "--plan-hash", "abc"]).unwrap();
+        assert_eq!(r.command, Command::ModuleRemove);
+        // a module name is needed; remove has no parameters; --yes and --health do not belong here
+        assert!(p(&["module-apply"]).is_err());
+        assert!(p(&["module-remove"]).is_err());
+        assert!(p(&["module-remove", "web", "--param", "domain=example.com"]).is_err());
+        assert!(p(&["module-remove", "web", "domain=example.com"]).is_err());
+        assert!(p(&["module-apply", "web", "--yes"]).is_err());
+        assert!(p(&["module-apply", "web", "--health"]).is_err());
+        // --plan-hash belongs to apply and remove only
+        assert!(p(&["module-plan", "web", "--plan-hash", "abc"]).is_err());
+        assert!(p(&["module-check", "web", "--plan-hash", "abc"]).is_err());
+        // a bare name=value is a parameter of apply only
+        assert!(p(&["module-check", "web", "domain=example.com"]).is_err());
+    }
+
+    #[test]
+    fn module_apply_and_remove_are_linux_commands() {
+        for args in [
+            &["module", "apply", "web", "--plan-hash", "abc"][..],
+            &["module", "apply", "web", "--dry-run", "--json"],
+            &["module", "remove", "web", "--plan-hash", "abc", "--json"],
+        ] {
+            assert_eq!(
+                gate_of(&platform::Os::Linux, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+            for os in [
+                platform::Os::Windows,
+                platform::Os::Mac,
+                platform::Os::from_name("freebsd"),
+            ] {
+                assert_eq!(gate_of(&os, args).0, Some(4), "{args:?}");
+            }
+        }
+        let (_, json) = gate_of(
+            &platform::Os::Mac,
+            &["module", "apply", "web", "--plan-hash", "abc", "--json"],
+        );
+        assert!(
+            json.contains(r#""schema":"stonewave.module_apply/1""#),
+            "{json}"
+        );
+        let (_, json) = gate_of(
+            &platform::Os::Windows,
+            &["module", "remove", "web", "--plan-hash", "abc", "--json"],
+        );
+        assert!(
+            json.contains(r#""schema":"stonewave.module_remove/1""#),
+            "{json}"
+        );
     }
 
     #[test]

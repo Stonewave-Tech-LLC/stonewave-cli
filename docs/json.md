@@ -50,6 +50,8 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `module list --json` | `stonewave.module_list/1` | yes: the modules built into this program | `0`; runs on every system | yes |
 | `module check <module> --json` | `stonewave.module_check/1` | yes: only fixed sentences, never a file content or command output | `0` whenever the check ran, whatever the steps say (read `summary`); `2` for an unknown module or a bad parameter; `4` on anything that is not a Linux server | yes |
 | `module plan <module> --json` | `stonewave.module_plan/1` | yes: a generated secret is only described, never shown | `0` when the plan could be made; `2` for an unknown module, a bad or missing parameter; `4` on anything that is not a Linux server | yes |
+| `module apply <module> --json` | `stonewave.module_apply/1` | yes: fixed sentences, and for a failed command its exit code and the last lines of its error output (cleaned and cut); never a secret | `0` applied or nothing to change, also for `--dry-run`; `1` a step failed or a step is not in the wanted state afterwards; `2` a wrong command line, a bad parameter or no `--plan-hash`; `3` the plan on this machine does not have the given hash (nothing changed); `4` not root (`"applicable": false`, `"reason": "needs_root"`) or not a Linux server | yes |
+| `module remove <module> --json` | `stonewave.module_remove/1` | yes: as for `module apply` | `0` removed, or nothing to remove; `1` a step failed (what is left stays in the state file); `2`, `3`, `4` as for `module apply` | yes |
 | `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` and a Windows PC black out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`) or a PC has no log file yet; `2` is a wrong command line (or a service name a PC does not have); `4` on a Mac or any other machine that is not a Linux server or a Windows PC; on a Windows PC the same, with `"os": "windows"` added (see below) | yes |
 | `status --json` | `stonewave.status/1` | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed; on a Windows PC the same, with the state of the PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
 | `doctor --json` | `stonewave.doctor/1` | yes | `0` when no check failed, `1` otherwise; on a Windows PC the same, with the checks of a PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
@@ -133,9 +135,9 @@ release. This page is the rule for **every new** `--json` output, and says hones
 - The object has no `applicable` key on a Linux server (the key set is fixed); on any other system the command exits `4` with `"applicable": false`, so a missing key means `true`.
 - `not_collected` lists what could not be read, each with `what`, `reason` and `needs`. A part that is listed there is never to be read as "nothing there".
 
-### `stonewave.module_list/1`, `stonewave.module_check/1` and `stonewave.module_plan/1`: template modules
+### `stonewave.module_list/1`, `stonewave.module_check/1`, `stonewave.module_plan/1`, `stonewave.module_apply/1` and `stonewave.module_remove/1`: template modules
 
-`module list`, `module check` and `module plan` (`src/templates.rs`) are read only. A module is a declarative manifest in `templates/<name>/module.json` (format `stonewave.module/1`, see [templates/README.md](../templates/README.md)), embedded into the program. These three commands never set anything up and never remove anything; there is no `apply` or `remove` command in this version.
+`module list`, `module check` and `module plan` (`src/templates.rs`) are read only. A module is a declarative manifest in `templates/<name>/module.json` (format `stonewave.module/1`, see [templates/README.md](../templates/README.md)), embedded into the program. These three commands never set anything up and never remove anything. `module apply` and `module remove` (`src/apply.rs`, described at the end of this section) change the machine and need root.
 
 `module list --json`:
 
@@ -160,9 +162,10 @@ release. This page is the rule for **every new** `--json` output, and says hones
 - `status` of a step is `ok`, `missing`, `differs` or `not_collected`. For `ok`, `missing` and `differs`, `detail` is a fixed sentence (or `null` for a plain `ok`). **`not_collected`** means the step could not be looked at (no root for `ufw status`, a file that is there but not readable, a command that did not answer, a required parameter that was not given): `reason` says why and `needs` what is missing; it is never to be read as `ok` or `missing`. `check` does not require every parameter, a file step that needs one that was not given is `not_collected`.
 - Nothing from the machine is copied into the output: no file content, no command output, no names of users.
 - A path that cannot be looked at (no right to enter a folder on the way) is `not_collected` with `needs: root`, never `missing`; only "no such path" is `missing`.
+- `apt_package` is `ok` only for `install ok installed`; `deinstall ok config-files` (removed, not purged) is `missing`, any other state is `differs`. A unit that systemd answers with `not-found` (systemd 255 prints that on stdout) is `missing`.
 - `apt_repo` is `ok` only when the source list holds exactly the wanted source line (comments and blank lines may be there, any other `deb` or `deb-src` line makes it `differs`) and the key file holds exactly one primary key, the pinned one (another key in the file, or an expired or revoked pinned key, is `differs`). The pin is a fingerprint of the primary key; whether apt accepts the repository (an expired signing subkey) is not seen.
-- `gpg --show-keys` reads the key file only, but on a machine where gpg was never run it may create an empty `~/.gnupg` of the calling user. The check has no other write.
-- `firewall_allow` reads `ufw status` rows in the forms `80/tcp`, `80`, `80,443/tcp` and `8000:9000/tcp` (also the `(v6)` rows). A row whose "To" column is an app profile or any other form is not understood and does not count as a match; if the port is then not allowed by another row, the `missing` detail says so.
+- `gpg --show-keys` reads the key file only, and runs with a throw-away `GNUPGHOME` (a new folder of mode 0700 under `/tmp`, removed afterwards), so a check never creates or changes `~/.gnupg`. A key file with a secret key (`sec`, `ssb`) or a certificate record, or with a primary key without a fingerprint, is not the pinned key (`differs`). The check has no other write.
+- `firewall_allow` reads `ufw status` rows in the forms `80/tcp`, `80`, `80,443/tcp` and `8000:9000/tcp`, with their "From" column. A rule counts as open only when it allows the port for IPv4 from `Anywhere`: a rule for one source is `differs` ("only from certain sources"), a row that exists only as `(v6)` is `missing`, `ALLOW OUT` and `ALLOW FWD` rows are not inbound and do not count, `LIMIT` counts as allowed, and a `DENY` or `REJECT` from `Anywhere` is `differs`. A comment at the end of a row (`80/tcp ALLOW Anywhere # web`) is cut off before the row is read, so it is never taken for a source. A row whose "To" column is an app profile or any other form is not understood and does not count as a match; if the port is then not allowed by another row, the `missing` detail says so. Whether ufw is installed is asked with `presence`: a folder that cannot be entered is `not_collected`, not "not installed".
 - `touches` lists `path:`, `package:`, `unit:` and `port:` entries of the step. `check_needs_root` says whether the check needs root to see the whole truth.
 - Fixed commands only, all through the read-only `Probe`: `systemctl is-enabled|is-active <unit>`, `dpkg-query -W -f=${Status} <package>`, `gpg --show-keys --with-colons <keyring>`, `stat -c %a:%U:%G <path>`, `ufw status`, plus those of `server services`. The names and paths come from the manifest, never from the machine and never from a parameter.
 
@@ -172,6 +175,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
 { "schema": "stonewave.module_plan/1", "ts": 1800000000, "module": "web", "version": "1",
   "params": { "domain": "app.example.com", "upstream": "127.0.0.1:8080" },
   "plan_hash": "<64 lower case hex digits>",
+  "remove_plan_hash": "<64 lower case hex digits>",
   "service": { "...": "as in check" },
   "needs_root": true,
   "steps": [ { "id": "package", "kind": "apt_package", "status": "missing", "detail": "the package is not installed", "reason": null, "needs": null,
@@ -181,7 +185,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
 ```
 
 - A step with `would_change: false` is already in the wanted state. `not_collected` counts as `would_change: true` (an apply would do it again, and does it safely twice). `needs_root` at the top is `true` when a step that needs root would change something.
-- `on_remove` says what a later removal would do with this step (data stays); it is not executed in this version.
+- `on_remove` says what `module remove` does with this step when the apply set it up (data stays). `remove_plan_hash` is the hash that `module remove` takes: see below.
 - A secret that the server generates itself (`generated_secret: true`) is only described: it is never shown, never in the hash, and a check does not read it.
 
 **The exact `plan_hash` input.** `plan_hash` is the SHA-256, as 64 lower case hex digits, of the UTF-8 bytes of this canonical JSON text:
@@ -194,6 +198,31 @@ release. This page is the rule for **every new** `--json` output, and says hones
 - Canonical JSON: object keys sorted bytewise, no whitespace at all, strings escaped as `serde_json` does (`\"`, `\\`, `\b \f \n \r \t`, other control characters as `\u00xx` in lower case, everything else as plain UTF-8), numbers are integers only.
 - A step is an object with `id`, `kind`, `on_remove` and the fields of its kind: `apt_repo` has `key_url`, `key_fingerprint`, `keyring_path`, `list_path`, `list_content`; `apt_package` has `package`; `file` has `path`, `mode` (four octal digits as a string), `owner` and either `content` (the template with the values put in, whole) or `secret` (`{"bytes":n,"encoding":"hex"}`); `systemd_unit_enabled` has `unit` and `start`; `firewall_allow` has `port` and `proto`. Descriptions are not part of it.
 - The check results, the time and the state of the machine are **not** part of it: the hash says what is to be done, so the same module, version and parameters always give the same hash, on every machine. A changed parameter, version or step gives another one. `module plan` prints the hash; a test pins the structure of the input.
+
+`module apply <module> [--param name=value ... | name=value ...] --plan-hash <sha256> [--dry-run] --json` (root, Linux only) and `module remove <module> --plan-hash <sha256> [--dry-run] --json`. Both print one object; `--plan-hash` is the `plan_hash` of `module plan` (for `remove` the `remove_plan_hash`). A wrong hash, a missing root, a bad state file: `result` is `refused`, `reason` and `message` say why, nothing was changed.
+
+```json
+{ "schema": "stonewave.module_apply/1", "ts": 1800000000, "module": "web", "version": "1",
+  "params": { "domain": "app.example.com", "upstream": "127.0.0.1:8080" },
+  "plan_hash": "<64 hex>", "dry_run": false, "result": "applied", "reason": null, "message": null,
+  "steps": [ { "id": "package", "kind": "apt_package", "before": "missing", "outcome": "applied", "note": null, "error": null } ],
+  "after": { "ran": true, "steps": [ { "id": "package", "status": "ok" } ],
+             "summary": { "ok": 6, "missing": 0, "differs": 0, "not_collected": 0, "all_ok": true } } }
+
+{ "schema": "stonewave.module_remove/1", "ts": 1800000000, "module": "web", "version": "1",
+  "remove_plan_hash": "<64 hex>", "dry_run": false, "result": "removed", "reason": null, "message": null,
+  "steps": [ { "id": "package", "kind": "apt_package", "before": null, "outcome": "removed", "note": null, "error": null } ],
+  "kept_backups": [] }
+```
+
+- `result` of an apply: `applied` (something changed and every step is `ok` afterwards), `unchanged` (nothing needed doing), `planned` (`--dry-run`), `failed` (a step failed, or a step is not `ok` in the check afterwards), `refused`. Of a remove: `removed`, `nothing_to_remove` (there is no state file: nothing was set up by this program), `planned`, `failed`, `refused`.
+- `reason` of a refusal: `plan_hash_missing` (exit `2`), `plan_hash_mismatch` (exit `3`), `needs_root` (exit `4`, with `"applicable": false`), `params_missing` (exit `2`), `path_not_allowed`, `state_unreadable`, `state_other_version`, `state_dir_unsafe` (the state folder is not a plain folder owned by root with mode 0700, in a folder only root can write to), `state_invalid` (the state file names a path, backup, owner or mode this module could not have recorded: it is not trusted, nothing is touched), `busy` (another apply or remove holds the lock) (exit `1`). `message` is a fixed English sentence.
+- `steps[].outcome`: `unchanged` (already in the wanted state), `applied`, `would_change` (`--dry-run`), `skipped` (a firewall step where ufw is not installed: the `note` says that no firewall is managed; this is not a failure), `failed` (`error` says why), `not_run` (an earlier step failed). For a remove: `removed`, `kept`, `left_in_place` (a file that is not what the apply wrote any more, or one that is gone), `would_remove`, `failed`, `not_run`. `before` is what the check said right before the step (apply only). `error` is a fixed sentence and, for a command that failed, its exit code and the last lines of its error output with control characters removed, cut at 500 characters. Output of a successful command is never shown.
+- `after` is the `check` of every step after the apply (`ran: false` when it did not run).
+- No secret is ever in the output: a generated secret is not printed, hashed, logged or stored in the state file.
+- `kept_backups` (remove only): backups that stay in `/var/lib/stonewave-modules/<module>.backups/`: the original of a file that was left in place, and copies of hand edits that a later apply overwrote. Everything else the apply backed up is deleted when it has been put back.
+- State: an apply records what it changed in `/var/lib/stonewave-modules/<module>.json` (mode 0600, schema `stonewave.module_state/1`; not an output of the program), in a folder that only root can use (it is not below the service user's `/var/lib/stonewave`). `module remove` reads it and validates every entry first. The state file and the backups it points to are described in [templates/README.md](../templates/README.md).
+- **The remove-plan hash** is the SHA-256, as 64 lower case hex digits, of the canonical JSON (same canonical form as above) of `{"module": <name>, "schema": "stonewave.remove_plan/1", "steps": [<every step in REVERSE manifest order: {"id", "kind", "on_remove", "touches"}>], "version": <module version>}`. It does not depend on parameters, the machine or the state file.
 
 ### The schema of `status`, `doctor` and `agent status`
 

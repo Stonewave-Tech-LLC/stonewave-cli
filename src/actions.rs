@@ -454,6 +454,47 @@ pub static ACTIONS: &[Action] = &[
         N::None,
     )
     .free(),
+    // Changes this machine: installs software, writes files, opens ports. A person gives the plan_hash; agent mode refuses both.
+    // The module, the parameter and the hash in the argv are placeholders that show the shape (like `module_plan`); agent mode refuses every
+    // `module apply` and `module remove` line, listed or not.
+    Action::new(
+        "this_computer.module_apply",
+        A::ThisComputer,
+        "Vorlage einrichten (sudo)",
+        "Apply a template module (sudo)",
+        &[
+            "module",
+            "apply",
+            "web",
+            "--param",
+            "domain=example.com",
+            "--plan-hash",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--json",
+        ],
+        Some(crate::apply::APPLY_SCHEMA),
+        LINUX,
+        N::Root,
+    )
+    .risky(),
+    Action::new(
+        "this_computer.module_remove",
+        A::ThisComputer,
+        "Vorlage entfernen (sudo)",
+        "Remove a template module (sudo)",
+        &[
+            "module",
+            "remove",
+            "web",
+            "--plan-hash",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "--json",
+        ],
+        Some(crate::apply::REMOVE_SCHEMA),
+        LINUX,
+        N::Root,
+    )
+    .risky(),
     Action::new(
         "this_computer.logs",
         A::ThisComputer,
@@ -843,6 +884,9 @@ pub const HUMAN_ONLY: &[(&str, Reason)] = &[
     ("agents.station_run", Group(G::Mandates)),
     ("agents.station_pause", Group(G::Mandates)),
     ("agents.station_resume", Group(G::Mandates)),
+    // Setting up or taking down a service changes the machine (packages, files, firewall, units) and needs the plan_hash a person has seen.
+    ("this_computer.module_apply", NotReleased),
+    ("this_computer.module_remove", NotReleased),
     // Replacing the program itself is not one of those groups, and nobody has decided an agent may do it.
     ("this_computer.update_install", NotReleased),
     // Announced areas: nothing exists to release.
@@ -1111,6 +1155,15 @@ mod tests {
 
     fn systems() -> Vec<Os> {
         vec![Os::Linux, Os::Windows, Os::Mac, Os::from_name("freebsd")]
+    }
+
+    #[test]
+    fn applying_and_removing_a_module_need_root_and_are_for_people_only() {
+        for id in ["this_computer.module_apply", "this_computer.module_remove"] {
+            let a = ACTIONS.iter().find(|a| a.id == id).expect(id);
+            assert_eq!(a.needs.name(), "root", "{id}");
+            assert!(a.human_only && a.risky, "{id}");
+        }
     }
 
     #[test]
