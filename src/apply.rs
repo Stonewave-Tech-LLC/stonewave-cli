@@ -6,9 +6,10 @@
 //!   (or the device that signs the hash) applies exactly the plan they saw. It needs root. It walks the steps in manifest order, looks at each
 //!   one right before it acts (an earlier step changes what a later one finds), does what is not yet in the wanted state, stops at the first
 //!   failure and ends with a check of every step.
-//! * **State.** Everything an apply itself changed is written to `/var/lib/stonewave/modules/<module>.json` (mode 0600, root), step by step:
-//!   packages it installed (not those that were there), files it created or replaced (the replaced content is kept as a backup), firewall rules
-//!   it added, units it enabled or started.
+//! * **State.** Everything an apply itself changed is written to `/var/lib/stonewave-modules/<module>.json` (mode 0600, root), step by step,
+//!   and before the command that does it: packages it installed (not those that were there), files it created or replaced (the replaced
+//!   content is kept as a backup), firewall rules it added, units it enabled or started. The folder is root's alone (it is not under the
+//!   service user's `/var/lib/stonewave`), is checked on every use, and what `remove` reads back from it is validated before anything is touched.
 //! * **`remove <module> --plan-hash <sha256>`** undoes only what that file says, in reverse order, and then deletes the file. The hash is the
 //!   remove-plan hash of `templates::remove_plan_hash` (from the manifest alone). With no state file there is nothing to remove.
 //!
@@ -32,8 +33,11 @@ use crate::templates::{
 pub const APPLY_SCHEMA: &str = "stonewave.module_apply/1";
 pub const REMOVE_SCHEMA: &str = "stonewave.module_remove/1";
 pub const STATE_SCHEMA: &str = "stonewave.module_state/1";
-/// Where the state files live (root only).
-pub const STATE_DIR: &str = "/var/lib/stonewave/modules";
+/// Where the state files and the backups live: a folder of root's own, not below the folder of the service user (`/var/lib/stonewave`), so that
+/// nobody but root can swap what `remove` reads.
+pub const STATE_DIR: &str = "/var/lib/stonewave-modules";
+/// The lock file in `STATE_DIR`: one apply or remove at a time.
+const LOCK_FILE: &str = "/var/lib/stonewave-modules/lock";
 
 const ROOT: &str = "root:root";
 
@@ -54,6 +58,15 @@ pub trait Host: Probe {
     fn remove_file(&self, path: &str) -> Result<(), String>;
     /// Makes a folder and the missing ones above it, with this mode for the new ones.
     fn ensure_dir(&self, path: &str, mode: u32) -> Result<(), String>;
+    /// A folder that only root may use (the state folder). `Ok(true)`: it is there and is safe (a real folder, owned by root, no access for group
+    /// or others, in a folder that nobody but root can write to). `Ok(false)`: it is not there and `create` was not asked for. `create` makes
+    /// it (mode 0700) when it is missing. `Err`: it is there and is not safe, or it could not be made.
+    fn secure_dir(&self, path: &str, create: bool) -> Result<bool, String>;
+    /// Whether the path itself is a symbolic link.
+    fn is_symlink(&self, path: &str) -> bool;
+    /// Takes an exclusive lock on this file (made when missing) for the rest of the run. `Ok(false)`: somebody else holds it. The lock goes
+    /// with the process, so a run that was killed leaves nothing behind.
+    fn lock(&self, path: &str) -> Result<bool, String>;
     /// Deletes an empty folder; anything else is left.
     fn remove_empty_dir(&self, path: &str);
     /// A new folder in the temp area that only root can enter (mode 0700). Returns its path.
@@ -86,6 +99,9 @@ impl Probe for RealHost {
     fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
         crate::doctor::SYSTEM.run_checked(cmd, args)
     }
+    fn key_colons(&self, file: &str) -> Option<Ran> {
+        crate::doctor::SYSTEM.key_colons(file)
+    }
     fn connect(&self, host: &str, port: u16) -> Result<std::time::Duration, String> {
         crate::doctor::SYSTEM.connect(host, port)
     }
@@ -112,7 +128,8 @@ const EXEC_LIMIT: std::time::Duration = std::time::Duration::from_secs(900);
 mod real {
     use super::*;
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
     fn hex(bytes: &[u8]) -> String {
@@ -132,13 +149,137 @@ mod real {
             .find(|p| Path::new(p).is_file())
     }
 
-    fn chown(path: &str, owner: &str) -> Result<(), String> {
-        let bin = resolve("chown").ok_or("chown was not found")?;
-        match crate::doctor::run_with_env(&bin, &[owner, path], &[], EXEC_LIMIT) {
-            Some(r) if r.code == Some(0) => Ok(()),
-            _ => Err("could not set the owner of a file".into()),
+    /// The ids of `user:group` (names are looked up like any program does it; numbers are taken as they are).
+    pub(super) fn owner_ids(owner: &str) -> Result<(u32, u32), String> {
+        let (u, g) = owner.split_once(':').ok_or("an owner is user:group")?;
+        let uid = match u.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                let name = std::ffi::CString::new(u).map_err(|_| "a user name is not valid")?;
+                let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+                let mut buf = vec![0u8; 8192];
+                let mut found: *mut libc::passwd = std::ptr::null_mut();
+                // SAFETY: every pointer is valid for the call, `buf` is as long as it says.
+                let rc = unsafe {
+                    libc::getpwnam_r(
+                        name.as_ptr(),
+                        &mut pwd,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        &mut found,
+                    )
+                };
+                if rc != 0 || found.is_null() {
+                    return Err(format!("the user {u} does not exist on this machine"));
+                }
+                pwd.pw_uid
+            }
+        };
+        let gid = match g.parse::<u32>() {
+            Ok(n) => n,
+            Err(_) => {
+                let name = std::ffi::CString::new(g).map_err(|_| "a group name is not valid")?;
+                let mut grp: libc::group = unsafe { std::mem::zeroed() };
+                let mut buf = vec![0u8; 8192];
+                let mut found: *mut libc::group = std::ptr::null_mut();
+                // SAFETY: as above.
+                let rc = unsafe {
+                    libc::getgrnam_r(
+                        name.as_ptr(),
+                        &mut grp,
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                        &mut found,
+                    )
+                };
+                if rc != 0 || found.is_null() {
+                    return Err(format!("the group {g} does not exist on this machine"));
+                }
+                grp.gr_gid
+            }
+        };
+        Ok((uid, gid))
+    }
+
+    /// Owner and mode of an open file, set on the descriptor: a link cannot send them to another file.
+    fn set_on_fd(f: &std::fs::File, mode: u32, ids: (u32, u32)) -> Result<(), String> {
+        // SAFETY: the descriptor belongs to `f`, which is open.
+        if unsafe { libc::fchown(f.as_raw_fd(), ids.0, ids.1) } != 0 {
+            return Err(io(
+                "could not set the owner of a file",
+                &std::io::Error::last_os_error(),
+            ));
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| io("could not set the mode of a file", &e))
+    }
+
+    /// The check of a folder only root may use; `uid` is root's (the tests bring their own).
+    pub(super) fn secure_dir_as(path: &str, create: bool, uid: u32) -> Result<bool, String> {
+        let p = Path::new(path);
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(false);
+                }
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(p)
+                    .map_err(|e| io("could not make the state folder", &e))?;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| io("could not set the mode of the state folder", &e))?;
+            }
+            Err(e) => return Err(io("could not look at the state folder", &e)),
+        }
+        let m = std::fs::symlink_metadata(p)
+            .map_err(|e| io("could not look at the state folder", &e))?;
+        if !m.file_type().is_dir() {
+            return Err("the state folder is not a plain folder (a link or a file)".into());
+        }
+        if m.uid() != uid {
+            return Err("the state folder is not owned by root".into());
+        }
+        if m.mode() & 0o077 != 0 {
+            return Err("the state folder can be used by others (its mode has to be 0700)".into());
+        }
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let pm = std::fs::metadata(parent)
+                .map_err(|e| io("could not look at the folder above the state folder", &e))?;
+            if pm.uid() != uid || pm.mode() & 0o022 != 0 {
+                return Err(
+                    "the folder above the state folder is not root's alone (not owned by root, or writable by others)"
+                        .into(),
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    /// An exclusive, non-blocking `flock` on the file; `Ok(None)` when another process holds it.
+    pub(super) fn lock_file(path: &str) -> Result<Option<std::fs::File>, String> {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| io("could not open the lock file", &e))?;
+        // SAFETY: the descriptor belongs to `f`, which is open.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(f));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(None)
+        } else {
+            Err(io("could not lock", &e))
         }
     }
+
+    /// The lock of this run: held until the process ends.
+    static HELD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
     fn io(what: &str, e: &std::io::Error) -> String {
         format!("{what}: {}", e.kind())
@@ -152,12 +293,13 @@ mod real {
 
         fn exec(&self, cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Option<Ran> {
             let bin = resolve(cmd)?;
+            // nothing of the caller's environment reaches the command: a fixed PATH, `LC_ALL=C` and `LANG=C`, and what the step names
             let mut all: Vec<(&str, &str)> = vec![(
                 "PATH",
                 "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             )];
             all.extend_from_slice(env);
-            crate::doctor::run_with_env(&bin, args, &all, EXEC_LIMIT)
+            crate::doctor::run_clean(&bin, args, &all, EXEC_LIMIT)
         }
 
         fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
@@ -177,27 +319,32 @@ mod real {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or("a file needs a name")?;
+            // a link at the target is not followed and not silently replaced: the admin's link stays, the step fails
+            if self.is_symlink(path) {
+                return Err("the path is a symbolic link; it was left alone".into());
+            }
+            let ids = owner_ids(owner)?;
             if !dir.exists() {
                 self.ensure_dir(&dir.to_string_lossy(), 0o755)?;
             }
             let tmp = dir.join(format!(".{name}.stonewave-{}.tmp", rnd(6)?));
-            let written = (|| -> std::io::Result<()> {
+            let written = (|| -> Result<(), String> {
+                // `create_new` is O_EXCL: a link at the temp name is not followed either
                 let mut f = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(&tmp)?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-                drop(f);
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp)
+                    .map_err(|e| io("could not write a file", &e))?;
+                f.write_all(bytes)
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| io("could not write a file", &e))?;
+                set_on_fd(&f, mode, ids)
             })();
-            let step = written
-                .map_err(|e| io("could not write a file", &e))
-                .and_then(|()| chown(&tmp.to_string_lossy(), owner))
-                .and_then(|()| {
-                    std::fs::rename(&tmp, p).map_err(|e| io("could not replace a file", &e))
-                });
+            let step = written.and_then(|()| {
+                std::fs::rename(&tmp, p).map_err(|e| io("could not replace a file", &e))
+            });
             if step.is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -205,9 +352,13 @@ mod real {
         }
 
         fn set_mode_owner(&self, path: &str, mode: u32, owner: &str) -> Result<(), String> {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-                .map_err(|e| io("could not set the mode of a file", &e))?;
-            chown(path, owner)
+            let ids = owner_ids(owner)?;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|e| io("could not open a file", &e))?;
+            set_on_fd(&f, mode, ids)
         }
 
         fn remove_file(&self, path: &str) -> Result<(), String> {
@@ -228,6 +379,28 @@ mod real {
 
         fn remove_empty_dir(&self, path: &str) {
             let _ = std::fs::remove_dir(path);
+        }
+
+        fn secure_dir(&self, path: &str, create: bool) -> Result<bool, String> {
+            secure_dir_as(path, create, 0)
+        }
+
+        fn is_symlink(&self, path: &str) -> bool {
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        }
+
+        fn lock(&self, path: &str) -> Result<bool, String> {
+            let mut held = HELD.lock().map_err(|_| "the lock is not usable")?;
+            if held.is_some() {
+                return Ok(true);
+            }
+            match lock_file(path)? {
+                Some(f) => {
+                    *held = Some(f);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         }
 
         fn make_private_dir(&self) -> Result<String, String> {
@@ -287,6 +460,15 @@ mod real {
             Err(NO.into())
         }
         fn remove_empty_dir(&self, _: &str) {}
+        fn secure_dir(&self, _: &str, _: bool) -> Result<bool, String> {
+            Err(NO.into())
+        }
+        fn is_symlink(&self, _: &str) -> bool {
+            false
+        }
+        fn lock(&self, _: &str) -> Result<bool, String> {
+            Err(NO.into())
+        }
         fn make_private_dir(&self) -> Result<String, String> {
             Err(NO.into())
         }
@@ -327,7 +509,7 @@ const NOTE_RULE_EXISTED: Note = Note(
 );
 
 /// What happened to one step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Outcome {
     /// Already in the wanted state; nothing done.
     Unchanged,
@@ -340,6 +522,7 @@ pub enum Outcome {
     /// An earlier step failed, so this one was not tried.
     NotRun,
     // remove only:
+    #[default]
     Removed,
     /// `on_remove` says keep, or the data stays.
     Kept,
@@ -387,6 +570,12 @@ pub enum Refusal {
     PathNotAllowed,
     StateUnreadable,
     StateOtherVersion,
+    /// The state folder is not root's alone (or could not be made): nothing in it can be trusted.
+    StateDirUnsafe,
+    /// The state file names something this module's apply could never have recorded.
+    StateInvalid,
+    /// Another apply or remove is running.
+    Busy,
 }
 
 impl Refusal {
@@ -399,6 +588,9 @@ impl Refusal {
             Refusal::PathNotAllowed => "path_not_allowed",
             Refusal::StateUnreadable => "state_unreadable",
             Refusal::StateOtherVersion => "state_other_version",
+            Refusal::StateDirUnsafe => "state_dir_unsafe",
+            Refusal::StateInvalid => "state_invalid",
+            Refusal::Busy => "busy",
         }
     }
 
@@ -431,6 +623,18 @@ impl Refusal {
             Refusal::StateOtherVersion => Note(
                 "the state file was written by another version of this module; remove it with that version first; nothing was changed",
                 "die Zustandsdatei stammt von einer anderen Version dieses Moduls; zuerst mit jener Version entfernen; nichts wurde geändert",
+            ),
+            Refusal::StateDirUnsafe => Note(
+                "the state folder /var/lib/stonewave-modules is not safe (it has to be a plain folder owned by root with mode 0700, in a folder only root can write to), or it could not be made; nothing was changed",
+                "der Zustandsordner /var/lib/stonewave-modules ist nicht sicher (er muss ein normaler, root gehörender Ordner mit Modus 0700 sein, in einem Ordner, den nur root beschreiben kann) oder ließ sich nicht anlegen; nichts wurde geändert",
+            ),
+            Refusal::StateInvalid => Note(
+                "the state file names a path, a backup, an owner or a mode that this module could not have recorded; it is not trusted and nothing was changed",
+                "die Zustandsdatei nennt einen Pfad, ein Backup, einen Besitzer oder einen Modus, den dieses Modul nicht eingetragen haben kann; ihr wird nicht vertraut, nichts wurde geändert",
+            ),
+            Refusal::Busy => Note(
+                "another module apply or remove is running on this machine; nothing was changed",
+                "ein anderes module apply oder remove läuft gerade auf diesem Rechner; nichts wurde geändert",
             ),
         }
     }
@@ -487,6 +691,8 @@ pub struct Report {
     pub steps: Vec<StepResult>,
     /// The check after an apply: one status per step (empty when it did not run).
     pub after: Vec<(String, Status)>,
+    /// Remove only: backups that stay in the backup folder (the original of a file that was left in place, copies of hand edits).
+    pub kept: Vec<String>,
 }
 
 impl Report {
@@ -509,6 +715,7 @@ impl Report {
             result: Finish::Refused(why),
             steps: Vec::new(),
             after: Vec::new(),
+            kept: Vec::new(),
         }
     }
 }
@@ -528,6 +735,8 @@ struct FileRec {
     /// SHA-256 of what was written; `None` for a generated secret (it is never hashed).
     sha256: Option<String>,
     secret: bool,
+    /// Copies of what stood in the file when a later apply repaired it and it was not what the apply had written (a hand edit). Never deleted.
+    edits: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -593,6 +802,7 @@ impl State {
                     "orig_owner": f.orig_owner,
                     "sha256": f.sha256,
                     "secret": f.secret,
+                    "edits": f.edits,
                 })).collect::<Vec<_>>(),
                 "package_installed": s.package_installed,
                 "unit_enabled": s.unit_enabled,
@@ -620,10 +830,21 @@ impl State {
                     path: text(f, "path")?,
                     existed_before: flag(f, "existed_before")?,
                     backup: text(f, "backup"),
-                    orig_mode: f.get("orig_mode").and_then(Value::as_u64).map(|m| m as u32),
+                    orig_mode: match f.get("orig_mode") {
+                        None | Some(Value::Null) => None,
+                        Some(m) => Some(u32::try_from(m.as_u64()?).ok()?),
+                    },
                     orig_owner: text(f, "orig_owner"),
                     sha256: text(f, "sha256"),
                     secret: flag(f, "secret")?,
+                    edits: match f.get("edits") {
+                        None => Vec::new(),
+                        Some(e) => e
+                            .as_array()?
+                            .iter()
+                            .map(|x| x.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()?,
+                    },
                 });
             }
             steps.push(StepState {
@@ -659,12 +880,64 @@ fn backup_dir(module: &str) -> String {
     format!("{STATE_DIR}/{module}.backups")
 }
 
-/// The state of a module: `Ok(None)` when there is none, `Err` when there is one that cannot be read or is not for this module and version.
+/// A backup name this program makes: `<step id>-<12 hex of the path hash>.<n>` in the module's backup folder, nothing else.
+fn backup_name_ok(name: &str, module: &str, step_id: &str) -> bool {
+    let dir = backup_dir(module);
+    let Some(file) = name.strip_prefix(&format!("{dir}/")) else {
+        return false;
+    };
+    !file.is_empty()
+        && file.len() <= 120
+        && file.starts_with(&format!("{step_id}-"))
+        && !file.starts_with('.')
+        && !file.contains("..")
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// What `remove` reads back is only trusted when it is what an apply of this module could have written: every step is one of the module's, with
+/// its kind; every path is one the step touches and is on `allowed_paths`; every backup is a plain name in the module's backup folder; an owner
+/// is a `user:group` of the manifest's form (it ends up in a command line) and a mode has no set-id bits.
+fn state_valid(module: &Module, st: &State) -> bool {
+    st.steps.iter().all(|s| {
+        let Some(step) = module.steps.iter().find(|m| m.id == s.id) else {
+            return false;
+        };
+        let touches = step.touches();
+        step.kind_name() == s.kind
+            && s.files.iter().all(|f| {
+                !f.path.contains("..")
+                    && module.allowed_paths.contains(&f.path)
+                    && touches.contains(&format!("path:{}", f.path))
+                    && f.backup
+                        .iter()
+                        .chain(f.edits.iter())
+                        .all(|b| backup_name_ok(b, &module.name, &s.id))
+                    && f.orig_owner.as_deref().is_none_or(templates::valid_owner)
+                    && f.orig_mode.is_none_or(|m| m <= 0o777)
+                    && f.sha256
+                        .as_deref()
+                        .is_none_or(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            })
+    })
+}
+
+/// The state of a module: `Ok(None)` when there is none, `Err` when there is one that cannot be read, is not for this module and version, or
+/// is not trusted. The state folder is checked first, on every use.
 fn load_state(host: &dyn Host, module: &Module) -> Result<Option<State>, Refusal> {
+    match host.secure_dir(STATE_DIR, false) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(_) => return Err(Refusal::StateDirUnsafe),
+    }
     match host.presence(&state_path(&module.name)) {
         Presence::Absent => return Ok(None),
         Presence::Unknown => return Err(Refusal::StateUnreadable),
         Presence::Present => {}
+    }
+    if host.is_symlink(&state_path(&module.name)) {
+        return Err(Refusal::StateInvalid);
     }
     let bytes = host
         .read_bytes(&state_path(&module.name))
@@ -677,11 +950,14 @@ fn load_state(host: &dyn Host, module: &Module) -> Result<Option<State>, Refusal
     if st.version != module.version {
         return Err(Refusal::StateOtherVersion);
     }
+    if !state_valid(module, &st) {
+        return Err(Refusal::StateInvalid);
+    }
     Ok(Some(st))
 }
 
 fn save_state(host: &dyn Host, st: &State) -> Result<(), String> {
-    host.ensure_dir(STATE_DIR, 0o700)?;
+    host.secure_dir(STATE_DIR, true)?;
     let text = format!("{}\n", st.to_json());
     host.write_atomic(&state_path(&st.module), text.as_bytes(), 0o600, ROOT)
 }
@@ -739,6 +1015,25 @@ fn exec_ok(
 
 const APT_ENV: &[(&str, &str)] = &[("DEBIAN_FRONTEND", "noninteractive")];
 
+/// Options of every `apt-get` call that changes something: wait for the dpkg lock (an automatic update often holds it for minutes on a new
+/// server) and keep a configuration file the admin changed instead of asking (there is no one to ask).
+const APT_OPTS: &[&str] = &[
+    "-o",
+    "DPkg::Lock::Timeout=120",
+    "-o",
+    "Dpkg::Options::=--force-confdef",
+    "-o",
+    "Dpkg::Options::=--force-confold",
+];
+
+/// `apt-get <verb> <APT_OPTS> <rest>`.
+fn apt_args<'a>(verb: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+    let mut v = vec![verb];
+    v.extend_from_slice(APT_OPTS);
+    v.extend_from_slice(rest);
+    v
+}
+
 /// Mode and owner of a file as `stat` says it.
 fn meta_of(host: &dyn Host, path: &str) -> Option<(u32, String)> {
     let r = host.run_checked("stat", &["-c", "%a:%U:%G", path])?;
@@ -760,6 +1055,18 @@ fn plain(step: &Step) -> StepResult {
     }
 }
 
+/// `(enabled, active)` of a unit as systemd says it now.
+fn unit_state(host: &dyn Host, unit: &str) -> (bool, bool) {
+    let word = |args: &[&str]| {
+        host.run_checked("systemctl", args)
+            .and_then(|r| r.stdout.split_whitespace().next().map(str::to_owned))
+    };
+    (
+        word(&["is-enabled", unit]).as_deref() == Some("enabled"),
+        word(&["is-active", unit]).as_deref() == Some("active"),
+    )
+}
+
 // ---------------------------------------------------------------- apply
 
 struct Run<'a> {
@@ -771,7 +1078,6 @@ struct Run<'a> {
     before: BTreeMap<String, bool>,
     /// A file a unit uses changed: the units that run are reloaded.
     reload: bool,
-    backups: usize,
 }
 
 /// What one step did.
@@ -787,8 +1093,31 @@ impl Run<'_> {
         save_state(self.host, &self.state)
     }
 
+    /// A name in the backup folder that is not taken: `<step id>-<hash of the path>.<n>`. A backup is never overwritten.
+    fn free_backup_name(&self, step: &Step, path: &str) -> Result<String, String> {
+        let dir = backup_dir(&self.module.name);
+        let stem = format!("{}-{}", step.id, &sha(path.as_bytes())[..12]);
+        for n in 1..1000 {
+            let name = format!("{dir}/{stem}.{n}");
+            if self.host.presence(&name) == Presence::Absent {
+                return Ok(name);
+            }
+        }
+        Err("there are too many backups of one file".into())
+    }
+
+    /// Writes `bytes` as a new backup of `path` and returns its name.
+    fn keep_copy(&self, step: &Step, path: &str, bytes: &[u8]) -> Result<String, String> {
+        self.host.secure_dir(STATE_DIR, true)?;
+        self.host.secure_dir(&backup_dir(&self.module.name), true)?;
+        let name = self.free_backup_name(step, path)?;
+        self.host.write_atomic(&name, bytes, 0o600, ROOT)?;
+        Ok(name)
+    }
+
     /// Puts `bytes` at `path` (atomically, with this mode and owner) unless it is that already. Keeps a backup of what was there when the apply
-    /// began, once, and records what was written. Returns whether anything changed.
+    /// began, once, and a copy of what was there when it is not what an earlier apply wrote (a hand edit), and records what was written.
+    /// Returns whether anything changed. A path that is a symbolic link is refused.
     fn put_file(
         &mut self,
         step: &Step,
@@ -797,6 +1126,9 @@ impl Run<'_> {
         mode: u32,
         owner: &str,
     ) -> Result<bool, String> {
+        if self.host.is_symlink(path) {
+            return Err("a path of the module is a symbolic link; it was left alone".into());
+        }
         let there = match self.host.presence(path) {
             Presence::Absent => None,
             Presence::Present => Some(
@@ -826,27 +1158,40 @@ impl Run<'_> {
                 orig_owner: None,
                 sha256: None,
                 secret: false,
+                edits: Vec::new(),
             };
             if existed && let Some(old) = &there {
-                self.backups += 1;
-                let name = format!(
-                    "{}/{}-{}",
-                    backup_dir(&self.module.name),
-                    step.id,
-                    self.backups
-                );
-                self.host
-                    .ensure_dir(&backup_dir(&self.module.name), 0o700)?;
-                self.host.write_atomic(&name, old, 0o600, ROOT)?;
+                rec.backup = Some(self.keep_copy(step, path, old)?);
                 if let Some((m, o)) = meta_of(self.host, path) {
-                    rec.orig_mode = Some(m);
+                    rec.orig_mode = Some(m & 0o777);
                     rec.orig_owner = Some(o);
                 }
-                rec.backup = Some(name);
             }
             self.state.entry(&step.id, step.kind_name()).files.push(rec);
             // the record is on disk before the file is touched: a crash in between leaves a backup and a state, never a lost file
             self.save()?;
+        } else if let Some(old) = &there {
+            let recorded = self
+                .state
+                .steps
+                .iter()
+                .find(|s| s.id == step.id)
+                .and_then(|s| s.files.iter().find(|f| f.path == path))
+                .and_then(|f| f.sha256.clone());
+            if recorded.as_deref() != Some(sha(old).as_str()) {
+                // not what this module wrote last: somebody edited it. The edit is kept before it is overwritten.
+                let name = self.keep_copy(step, path, old)?;
+                if let Some(rec) = self
+                    .state
+                    .entry(&step.id, step.kind_name())
+                    .files
+                    .iter_mut()
+                    .find(|f| f.path == path)
+                {
+                    rec.edits.push(name);
+                }
+                self.save()?;
+            }
         }
         self.host.write_atomic(path, bytes, mode, owner)?;
         if let Some(rec) = self
@@ -885,6 +1230,7 @@ impl Run<'_> {
                 "downloading the signing key",
                 "curl",
                 &[
+                    "-q",
                     "-fsSL",
                     "--proto",
                     "=https",
@@ -945,7 +1291,14 @@ impl Run<'_> {
         self.put_file(step, keyring_path, &key, 0o644, ROOT)?;
         self.put_file(step, list_path, list_content.as_bytes(), 0o644, ROOT)?;
         // only apt itself knows whether it accepts the repository (an expired signing subkey shows up here and nowhere else)
-        exec_ok(host, "apt-get update", "apt-get", &["update"], APT_ENV).map_err(|e| {
+        exec_ok(
+            host,
+            "apt-get update",
+            "apt-get",
+            &apt_args("update", &[]),
+            APT_ENV,
+        )
+        .map_err(|e| {
             format!("{e}. The repository may not be accepted by apt (for example an expired signing subkey)")
         })?;
         Ok(Done {
@@ -955,18 +1308,27 @@ impl Run<'_> {
     }
 
     fn apt_package(&mut self, step: &Step, package: &str, before: Status) -> Result<Done, String> {
-        exec_ok(
-            self.host,
-            "apt-get install",
-            "apt-get",
-            &["install", "-y", "--no-install-recommends", package],
-            APT_ENV,
-        )?;
-        if before == Status::Missing {
+        let ours = before == Status::Missing;
+        if ours {
+            // the intent is on disk before the install: a crash in the middle still leaves a state that `remove` can act on
             self.state
                 .entry(&step.id, step.kind_name())
                 .package_installed = true;
             self.save()?;
+        }
+        let args = apt_args("install", &["-y", "--no-install-recommends", package]);
+        if let Err(e) = exec_ok(self.host, "apt-get install", "apt-get", &args, APT_ENV) {
+            // nothing was installed (not even half): the intent is taken back
+            if ours && check_step(self.host, step, self.params).status == Status::Missing {
+                self.state
+                    .entry(&step.id, step.kind_name())
+                    .package_installed = false;
+                if self.state.entry(&step.id, step.kind_name()).is_empty() {
+                    self.state.steps.retain(|s| s.id != step.id);
+                }
+                let _ = self.save();
+            }
+            return Err(e);
         }
         Ok(Done {
             changed: true,
@@ -1004,6 +1366,9 @@ impl Run<'_> {
                 })
             }
             FileSource::Secret { bytes } => {
+                if self.host.is_symlink(path) {
+                    return Err("a path of the module is a symbolic link; it was left alone".into());
+                }
                 if self.host.presence(path) == Presence::Absent {
                     let value = self.host.random_hex(*bytes)?;
                     let existed = self.before.get(path).copied().unwrap_or(false);
@@ -1018,6 +1383,7 @@ impl Run<'_> {
                             orig_owner: None,
                             sha256: None,
                             secret: true,
+                            edits: Vec::new(),
                         });
                     self.save()?;
                     self.host
@@ -1050,25 +1416,33 @@ impl Run<'_> {
         before: Status,
     ) -> Result<Done, String> {
         let host = self.host;
-        let active = |h: &dyn Host| {
-            h.run_checked("systemctl", &["is-active", unit])
-                .is_some_and(|r| r.stdout.split_whitespace().next() == Some("active"))
-        };
-        let was_active = active(host);
+        let (_, was_active) = unit_state(host, unit);
         if before != Status::Ok {
             let mut args = vec!["enable"];
             if start {
                 args.push("--now");
             }
             args.push(unit);
-            exec_ok(host, "systemctl enable", "systemctl", &args, &[])?;
+            // the intent first, then the command (a crash in between is handled by `remove`, which looks at the real state)
             let e = self.state.entry(&step.id, step.kind_name());
             e.unit_enabled = before == Status::Missing;
             e.unit_started = start && !was_active;
-            if e.is_empty() {
-                self.state.steps.retain(|s| s.id != step.id);
-            }
             self.save()?;
+            if let Err(err) = exec_ok(host, "systemctl enable", "systemctl", &args, &[]) {
+                let (en, act) = unit_state(host, unit);
+                let e = self.state.entry(&step.id, step.kind_name());
+                e.unit_enabled &= en;
+                e.unit_started &= act;
+                if e.is_empty() {
+                    self.state.steps.retain(|s| s.id != step.id);
+                }
+                let _ = self.save();
+                return Err(err);
+            }
+            if self.state.entry(&step.id, step.kind_name()).is_empty() {
+                self.state.steps.retain(|s| s.id != step.id);
+                self.save()?;
+            }
             return Ok(Done {
                 changed: true,
                 ..Done::default()
@@ -1106,16 +1480,26 @@ impl Run<'_> {
             Presence::Present => {}
         }
         let rule = format!("{port}/{proto}");
-        let r = exec_ok(self.host, "ufw allow", "ufw", &["allow", &rule], &[])?;
-        // "Rule added" is ours; "Skipping adding existing rule" was somebody else's and must survive a removal
+        // the intent first; "Rule added" confirms it, "Skipping adding existing rule" takes it back (that rule was somebody else's and must
+        // survive a removal)
+        self.state.entry(&step.id, step.kind_name()).rule_added = true;
+        self.save()?;
+        let r = match exec_ok(self.host, "ufw allow", "ufw", &["allow", &rule], &[]) {
+            Ok(r) => r,
+            Err(e) => {
+                self.state.steps.retain(|s| s.id != step.id);
+                let _ = self.save();
+                return Err(e);
+            }
+        };
         if r.stdout.contains("Rule added") {
-            self.state.entry(&step.id, step.kind_name()).rule_added = true;
-            self.save()?;
             Ok(Done {
                 changed: true,
                 ..Done::default()
             })
         } else {
+            self.state.steps.retain(|s| s.id != step.id);
+            self.save()?;
             Ok(Done {
                 changed: false,
                 note: Some(NOTE_RULE_EXISTED),
@@ -1166,6 +1550,7 @@ pub fn apply(
         result: Finish::Unchanged,
         steps: Vec::new(),
         after: Vec::new(),
+        kept: Vec::new(),
     };
     if dry_run {
         for step in &module.steps {
@@ -1187,6 +1572,9 @@ pub fn apply(
     }
     if !paths_allowed(module) {
         return refuse(hash, Refusal::PathNotAllowed);
+    }
+    if let Err(why) = guard(host, true) {
+        return refuse(hash, why);
     }
     let state = match load_state(host, module) {
         Ok(Some(mut s)) => {
@@ -1216,7 +1604,6 @@ pub fn apply(
         state,
         before,
         reload: false,
-        backups: 0,
     };
     let mut stopped = false;
     for step in &module.steps {
@@ -1282,6 +1669,21 @@ pub fn apply(
     report
 }
 
+/// The state folder is made (apply) or looked at (remove) and checked, and the lock is taken: one run at a time. `Ok(false)`: remove found no
+/// state folder, so there is nothing to look at.
+fn guard(host: &dyn Host, create: bool) -> Result<bool, Refusal> {
+    match host.secure_dir(STATE_DIR, create) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(_) => return Err(Refusal::StateDirUnsafe),
+    }
+    match host.lock(LOCK_FILE) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(Refusal::Busy),
+        Err(_) => Err(Refusal::StateDirUnsafe),
+    }
+}
+
 fn proto_str(p: templates::Proto) -> &'static str {
     match p {
         templates::Proto::Tcp => "tcp",
@@ -1313,7 +1715,18 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
         result: Finish::Removed,
         steps: Vec::new(),
         after: Vec::new(),
+        kept: Vec::new(),
     };
+    if !dry_run {
+        match guard(host, false) {
+            Ok(true) => {}
+            Ok(false) => {
+                report.result = Finish::NothingToRemove;
+                return report;
+            }
+            Err(why) => return refuse(why),
+        }
+    }
     let mut state = match load_state(host, module) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -1354,14 +1767,23 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
             continue;
         }
         let res = if step.on_remove == "keep" {
-            Ok((Outcome::Kept, None))
+            // the step stays as it is, and so do the copies of what it replaced
+            Ok(Undone {
+                outcome: Outcome::Kept,
+                kept: s
+                    .files
+                    .iter()
+                    .flat_map(|f| f.backup.iter().chain(f.edits.iter()).cloned())
+                    .collect(),
+                ..Undone::default()
+            })
         } else {
             undo(host, module, step, s)
         };
         match res {
-            Ok((outcome, note)) => {
-                r.outcome = outcome;
-                r.note = note;
+            Ok(u) => {
+                r.outcome = u.outcome;
+                r.note = u.note;
                 state.steps.retain(|x| x.id != s.id);
                 // what is left is still on disk, so a later remove can finish
                 if !state.steps.is_empty()
@@ -1370,6 +1792,13 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
                     r.outcome = Outcome::Failed;
                     r.error = Some(e);
                     stopped = true;
+                }
+                if !stopped {
+                    // the backup of a file that was put back or deleted has done its job; the others stay, and the report says where
+                    for b in &u.delete {
+                        let _ = host.remove_file(b);
+                    }
+                    report.kept.extend(u.kept);
                 }
             }
             Err(e) => {
@@ -1384,14 +1813,7 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
         report.result = Finish::Failed;
         return report;
     }
-    // everything is handled: the backups and the state file go
-    for (_, s) in &order {
-        for f in &s.files {
-            if let Some(b) = &f.backup {
-                let _ = host.remove_file(b);
-            }
-        }
-    }
+    // everything is handled: the state file goes (a backup folder with something kept in it stays)
     host.remove_empty_dir(&backup_dir(&module.name));
     if let Err(e) = host.remove_file(&state_path(&module.name)) {
         report.result = Finish::Failed;
@@ -1407,34 +1829,53 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
     report
 }
 
-/// Undoes one step from what the state file says.
-fn undo(
-    host: &dyn Host,
-    module: &Module,
-    step: &Step,
-    s: &StepState,
-) -> Result<(Outcome, Option<Note>), String> {
+/// What undoing one step did.
+#[derive(Default)]
+struct Undone {
+    outcome: Outcome,
+    note: Option<Note>,
+    /// Backups that are not needed any more.
+    delete: Vec<String>,
+    /// Backups that stay.
+    kept: Vec<String>,
+}
+
+/// Undoes one step from what the state file says. What the state says is an intent as much as a fact (it is written before the command), so
+/// the real state is looked at again before anything is undone.
+fn undo(host: &dyn Host, module: &Module, step: &Step, s: &StepState) -> Result<Undone, String> {
+    let none = BTreeMap::new();
+    let simple = |outcome, note| Undone {
+        outcome,
+        note,
+        ..Undone::default()
+    };
     match &step.kind {
         StepKind::AptRepo { .. } | StepKind::File { .. } => {
-            let mut worst = Outcome::Removed;
+            let mut u = Undone::default();
             for f in &s.files {
-                match undo_file(host, f)? {
-                    Outcome::Removed => {}
-                    other => worst = other,
+                let o = undo_file(host, f)?;
+                match o {
+                    Outcome::Removed => u.delete.extend(f.backup.iter().cloned()),
+                    Outcome::LeftInPlace => u.kept.extend(f.backup.iter().cloned()),
+                    _ => {}
+                }
+                u.kept.extend(f.edits.iter().cloned());
+                if o != Outcome::Removed {
+                    u.outcome = o;
                 }
             }
-            Ok((worst, None))
+            Ok(u)
         }
         StepKind::AptPackage { package } => {
-            if !s.package_installed {
-                return Ok((Outcome::Kept, None));
+            if !s.package_installed || check_step(host, step, &none).status == Status::Missing {
+                return Ok(simple(Outcome::Kept, None));
             }
             // `remove`, not `purge`: configuration files the package keeps stay, as does anything it created
             exec_ok(
                 host,
                 "apt-get remove",
                 "apt-get",
-                &["remove", "-y", package],
+                &apt_args("remove", &["-y", package]),
                 APT_ENV,
             )?;
             // taking a package off masks the services it brought (`systemctl is-enabled` says `masked`, the unit file is gone): the units this
@@ -1450,10 +1891,11 @@ fn undo(
                     exec_ok(host, "systemctl unmask", "systemctl", &["unmask", u], &[])?;
                 }
             }
-            Ok((Outcome::Removed, None))
+            Ok(simple(Outcome::Removed, None))
         }
         StepKind::UnitEnabled { unit, .. } => {
-            if s.unit_enabled {
+            let (enabled, active) = unit_state(host, unit);
+            if s.unit_enabled && enabled {
                 exec_ok(
                     host,
                     "systemctl disable",
@@ -1462,17 +1904,21 @@ fn undo(
                     &[],
                 )?;
             }
-            if s.unit_started {
+            if s.unit_started && active {
                 exec_ok(host, "systemctl stop", "systemctl", &["stop", unit], &[])?;
             }
-            Ok((Outcome::Removed, None))
+            Ok(simple(Outcome::Removed, None))
         }
         StepKind::FirewallAllow { port, proto } => {
             if !s.rule_added {
-                return Ok((Outcome::Kept, None));
+                return Ok(simple(Outcome::Kept, None));
             }
             if host.presence(UFW) != Presence::Present {
-                return Ok((Outcome::Skipped, Some(NOTE_NO_FIREWALL)));
+                return Ok(simple(Outcome::Skipped, Some(NOTE_NO_FIREWALL)));
+            }
+            if check_step(host, step, &none).status == Status::Missing {
+                // the rule is not there (the apply was cut off before ufw added it): nothing to delete
+                return Ok(simple(Outcome::Kept, None));
             }
             let rule = format!("{port}/{}", proto_str(*proto));
             exec_ok(
@@ -1482,7 +1928,7 @@ fn undo(
                 &["--force", "delete", "allow", &rule],
                 &[],
             )?;
-            Ok((Outcome::Removed, None))
+            Ok(simple(Outcome::Removed, None))
         }
     }
 }
@@ -1492,6 +1938,9 @@ fn undo(
 fn undo_file(host: &dyn Host, f: &FileRec) -> Result<Outcome, String> {
     if f.secret {
         return Ok(Outcome::Kept);
+    }
+    if host.is_symlink(&f.path) {
+        return Ok(Outcome::LeftInPlace);
     }
     match host.presence(&f.path) {
         Presence::Absent => return Ok(Outcome::LeftInPlace),
@@ -1568,6 +2017,9 @@ pub fn report_json(now: u64, r: &Report) -> Value {
                 .collect::<Vec<_>>()
         ),
     );
+    if !apply {
+        o.insert("kept_backups".into(), json!(r.kept));
+    }
     if apply {
         let n = |s: Status| r.after.iter().filter(|(_, x)| *x == s).count();
         o.insert(
@@ -1653,6 +2105,18 @@ pub fn report_text(r: &Report, lang: Lang) -> String {
         ));
         for (id, s) in r.after.iter().filter(|(_, s)| *s != Status::Ok) {
             out.push_str(&format!("      {id}: {}\n", s.as_str()));
+        }
+    }
+    if !r.kept.is_empty() {
+        out.push_str(&format!(
+            "\n{}\n",
+            lang.pick(
+                "Diese Sicherungen bleiben liegen (Original einer Datei, die nicht mehr so war, wie das Modul sie schrieb, oder Kopien von Handänderungen):",
+                "These backups stay (the original of a file that was no longer as the module wrote it, or copies of hand edits):"
+            )
+        ));
+        for b in &r.kept {
+            out.push_str(&format!("      {b}\n"));
         }
     }
     out.push_str(&format!("\n{}\n", result_line(r.result, lang)));
@@ -1754,6 +2218,14 @@ mod tests {
         update_fails: bool,
         install_fails: bool,
         remove_fails: bool,
+        /// folders that are not safe (not root's alone)
+        bad_dirs: BTreeSet<String>,
+        /// paths that are symbolic links
+        symlinks: BTreeSet<String>,
+        /// another run holds the lock
+        lock_busy: bool,
+        /// `ufw status` ends each row with a comment, as ufw does for a rule added with `comment`
+        ufw_comments: bool,
         /// a package postinst starts and enables the service, as Debian packages usually do
         postinst_starts: bool,
         /// every command that changes something, in order
@@ -1784,6 +2256,10 @@ mod tests {
                 update_fails: false,
                 install_fails: false,
                 remove_fails: false,
+                bad_dirs: BTreeSet::new(),
+                symlinks: BTreeSet::new(),
+                lock_busy: false,
+                ufw_comments: false,
                 postinst_starts: true,
                 log: Vec::new(),
                 broken: Vec::new(),
@@ -2122,7 +2598,34 @@ mod tests {
         }
 
         fn remove_empty_dir(&self, path: &str) {
-            self.w().dirs.remove(path);
+            let mut w = self.w();
+            let prefix = format!("{path}/");
+            if !w.files.keys().any(|k| k.starts_with(&prefix)) {
+                w.dirs.remove(path);
+            }
+        }
+
+        fn secure_dir(&self, path: &str, create: bool) -> Result<bool, String> {
+            let mut w = self.w();
+            if w.bad_dirs.contains(path) {
+                return Err("not safe".into());
+            }
+            if w.dirs.contains(path) {
+                return Ok(true);
+            }
+            if create {
+                w.dirs.insert(path.into());
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn is_symlink(&self, path: &str) -> bool {
+            self.w().symlinks.contains(path)
+        }
+
+        fn lock(&self, _: &str) -> Result<bool, String> {
+            Ok(!self.w().lock_busy)
         }
 
         fn make_private_dir(&self) -> Result<String, String> {
@@ -2309,7 +2812,7 @@ mod tests {
         assert!(at("gpg --batch --no-tty --yes --dearmor") < at(&format!("write {KEYRING} 0644")));
         assert!(at(&format!("write {KEYRING}")) < at(&format!("write {LIST} 0644")));
         assert!(at(&format!("write {LIST}")) < at("apt-get update"));
-        assert!(at("apt-get update") < at("apt-get install -y --no-install-recommends caddy"));
+        assert!(at("apt-get update") < at("apt-get install"));
         assert_eq!(sim.mode(KEYRING), Some(0o644));
         assert_eq!(sim.mode(LIST), Some(0o644));
         // the list is exactly list_content
@@ -2525,7 +3028,7 @@ mod tests {
             .unwrap();
         let rm = log
             .iter()
-            .position(|l| l == "apt-get remove -y caddy")
+            .position(|l| l.starts_with("apt-get remove") && l.ends_with(" -y caddy"))
             .unwrap();
         assert!(del < rm, "reverse order: the file before the package");
         assert!(
@@ -2967,7 +3470,7 @@ mod tests {
         sim.put(&state_path("web"), &st.to_string(), 0o600);
         assert_eq!(
             do_remove(&sim).result,
-            Finish::Refused(Refusal::StateUnreadable)
+            Finish::Refused(Refusal::StateInvalid)
         );
     }
 
@@ -3055,6 +3558,7 @@ mod tests {
             keys,
             [
                 "dry_run",
+                "kept_backups",
                 "message",
                 "module",
                 "reason",
@@ -3102,5 +3606,582 @@ mod tests {
         assert!(t.chars().count() <= 500);
         assert!(!t.chars().any(char::is_control));
         assert!(tail("one\ntwo\nthree\nfour\nfive\nsix\nseven").starts_with("three"));
+    }
+
+    // ---- after the independent review: a state folder that is root's, a state that is validated, backups that are never lost
+
+    const SERVICE: &str = "caddy.service";
+
+    /// A machine where the user already had a Caddy package, a Caddyfile of their own and a keyring and a source list.
+    fn lived_in() -> Sim {
+        let sim = Sim::new().with(|w| {
+            w.pkgs.insert("caddy".into());
+            w.enabled.insert(SERVICE.into());
+            w.active.insert(SERVICE.into());
+        });
+        sim.put(CADDYFILE, "my own caddyfile\n", 0o640);
+        sim.put(KEYRING, "old key", 0o640);
+        sim.put(LIST, "old list\n", 0o640);
+        sim
+    }
+
+    fn backup_of(sim: &Sim, path: &str) -> String {
+        state_json(sim)["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["files"].as_array().unwrap().iter())
+            .find(|f| f["path"] == path)
+            .and_then(|f| f["backup"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("a backup of {path}"))
+    }
+
+    #[test]
+    fn a_state_folder_that_is_not_roots_alone_stops_both_commands_before_anything_happens() {
+        let sim = Sim::new();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        sim.w().bad_dirs.insert(STATE_DIR.to_owned());
+        let snap = sim.snapshot();
+        sim.clear_log();
+        for r in [do_apply(&sim), do_remove(&sim)] {
+            assert_eq!(r.result, Finish::Refused(Refusal::StateDirUnsafe));
+            assert_eq!(r.exit_code(), 1);
+            assert!(r.steps.is_empty());
+        }
+        let r = apply(&sim, &web(), &params(), Some(&hash()), false);
+        assert_eq!(report_json(1, &r)["reason"], "state_dir_unsafe");
+        assert!(sim.log().is_empty(), "{:?}", sim.log());
+        assert_eq!(sim.snapshot(), snap);
+        // the backup folder is checked as well
+        let sim = lived_in();
+        sim.w().bad_dirs.insert(backup_dir("web"));
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Failed);
+        assert!(!sim.log().iter().any(|l| l.starts_with("apt-get install")));
+    }
+
+    #[test]
+    fn a_state_file_that_names_things_this_module_never_recorded_is_refused_and_nothing_is_touched()
+    {
+        let sim = lived_in();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        let good = state_json(&sim);
+        let name = backup_of(&sim, KEYRING);
+        type Change = Box<dyn Fn(&mut Value)>;
+        let tamper: Vec<(&str, Change)> = vec![
+            (
+                "a path outside allowed_paths",
+                Box::new(|v| v["steps"][0]["files"][0]["path"] = json!("/etc/passwd")),
+            ),
+            (
+                "a path with ..",
+                Box::new(|v| {
+                    v["steps"][0]["files"][0]["path"] =
+                        json!("/usr/share/keyrings/../../../etc/passwd")
+                }),
+            ),
+            (
+                "a path of another step",
+                Box::new(|v| v["steps"][0]["files"][0]["path"] = json!(CADDYFILE)),
+            ),
+            (
+                "a backup outside the folder",
+                Box::new(|v| v["steps"][0]["files"][0]["backup"] = json!("/etc/shadow")),
+            ),
+            (
+                "a backup with ..",
+                Box::new(|v| {
+                    v["steps"][0]["files"][0]["backup"] =
+                        json!(format!("{}/../../../etc/shadow", backup_dir("web")))
+                }),
+            ),
+            (
+                "a backup in a sub folder",
+                Box::new(|v| {
+                    v["steps"][0]["files"][0]["backup"] =
+                        json!(format!("{}/x/apt-repo-1", backup_dir("web")))
+                }),
+            ),
+            (
+                "a backup of another step",
+                Box::new(|v| {
+                    v["steps"][0]["files"][0]["backup"] =
+                        json!(format!("{}/caddyfile-1", backup_dir("web")))
+                }),
+            ),
+            (
+                "an owner that is an option",
+                Box::new(|v| {
+                    v["steps"][0]["files"][0]["orig_owner"] = json!("--reference=/etc/shadow:root")
+                }),
+            ),
+            (
+                "an owner with an upper case name",
+                Box::new(|v| v["steps"][0]["files"][0]["orig_owner"] = json!("Root:root")),
+            ),
+            (
+                "a set-id mode",
+                Box::new(|v| v["steps"][0]["files"][0]["orig_mode"] = json!(0o4755)),
+            ),
+            (
+                "an edit copy outside the folder",
+                Box::new(|v| v["steps"][0]["files"][0]["edits"] = json!(["/etc/shadow"])),
+            ),
+            (
+                "a hash that is not a hash",
+                Box::new(|v| v["steps"][0]["files"][0]["sha256"] = json!("../etc")),
+            ),
+            (
+                "a step of another kind",
+                Box::new(|v| v["steps"][0]["kind"] = json!("file")),
+            ),
+        ];
+        for (what, f) in tamper {
+            let mut st = good.clone();
+            f(&mut st);
+            sim.put(&state_path("web"), &st.to_string(), 0o600);
+            let snap = sim.snapshot();
+            sim.clear_log();
+            for r in [do_remove(&sim), do_apply(&sim)] {
+                assert_eq!(r.result, Finish::Refused(Refusal::StateInvalid), "{what}");
+                assert_eq!(r.exit_code(), 1, "{what}");
+            }
+            let r = remove(&sim, &web(), None, true);
+            assert_eq!(r.result, Finish::Refused(Refusal::StateInvalid), "{what}");
+            assert!(sim.log().is_empty(), "{what}: {:?}", sim.log());
+            assert_eq!(sim.snapshot(), snap, "{what}");
+        }
+        // the untouched state still works, and puts the old content back
+        sim.put(&state_path("web"), &good.to_string(), 0o600);
+        assert_eq!(do_remove(&sim).result, Finish::Removed);
+        assert_eq!(sim.text(KEYRING).as_deref(), Some("old key"));
+        assert!(sim.text(&name).is_none());
+    }
+
+    #[test]
+    fn a_second_run_at_the_same_time_is_refused() {
+        let sim = Sim::new().with(|w| w.lock_busy = true);
+        let before = sim.snapshot();
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Refused(Refusal::Busy));
+        assert_eq!(r.exit_code(), 1);
+        assert_eq!(report_json(1, &r)["reason"], "busy");
+        sim.w().dirs.insert(STATE_DIR.to_owned());
+        assert_eq!(do_remove(&sim).result, Finish::Refused(Refusal::Busy));
+        assert!(sim.log().is_empty());
+        assert_eq!(sim.snapshot(), before);
+        // a dry run only looks and does not wait for anybody
+        assert_eq!(
+            remove(&sim, &web(), None, true).result,
+            Finish::NothingToRemove
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_a_symbolic_link_is_refused_and_left_alone() {
+        let sim = Sim::new();
+        sim.put(LIST, "somewhere else\n", 0o644);
+        sim.w().symlinks.insert(LIST.to_owned());
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Failed);
+        let e = r.steps[0].error.clone().unwrap();
+        assert!(e.contains("symbolic link"), "{e}");
+        assert_eq!(sim.text(LIST).as_deref(), Some("somewhere else\n"));
+        assert!(!sim.log().iter().any(|l| l == &format!("write {LIST} 0644")));
+    }
+
+    #[test]
+    fn a_hand_edit_is_copied_before_a_later_apply_repairs_it_and_the_copy_survives_a_remove() {
+        let sim = lived_in();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        sim.put(CADDYFILE, "edited by hand\n", 0o644);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        let st = state_json(&sim);
+        let rec = st["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["files"].as_array().unwrap().iter())
+            .find(|f| f["path"] == CADDYFILE)
+            .unwrap()
+            .clone();
+        let edits = rec["edits"].as_array().unwrap();
+        assert_eq!(edits.len(), 1);
+        let edit = edits[0].as_str().unwrap().to_owned();
+        assert_eq!(sim.text(&edit).as_deref(), Some("edited by hand\n"));
+        // the first backup (what the user had before the first apply) was not touched
+        assert_eq!(
+            sim.text(&backup_of(&sim, CADDYFILE)).as_deref(),
+            Some("my own caddyfile\n")
+        );
+        let r = do_remove(&sim);
+        assert_eq!(r.result, Finish::Removed, "{:?}", r.steps);
+        assert_eq!(sim.text(CADDYFILE).as_deref(), Some("my own caddyfile\n"));
+        assert_eq!(
+            sim.text(&edit).as_deref(),
+            Some("edited by hand\n"),
+            "the edit stays"
+        );
+        assert_eq!(r.kept, vec![edit.clone()]);
+        let j = report_json(1, &r);
+        assert_eq!(j["kept_backups"], json!([edit]));
+        assert!(report_text(&r, Lang::En).contains(&edit));
+    }
+
+    #[test]
+    fn a_file_left_in_place_keeps_the_backup_of_the_original() {
+        let sim = lived_in();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        let backup = backup_of(&sim, CADDYFILE);
+        sim.put(CADDYFILE, "changed after the apply\n", 0o644);
+        let r = do_remove(&sim);
+        assert_eq!(r.result, Finish::Removed, "{:?}", r.steps);
+        let step = r.steps.iter().find(|s| s.id == "caddyfile").unwrap();
+        assert_eq!(step.outcome, Outcome::LeftInPlace);
+        assert_eq!(
+            sim.text(CADDYFILE).as_deref(),
+            Some("changed after the apply\n")
+        );
+        assert_eq!(
+            sim.text(&backup).as_deref(),
+            Some("my own caddyfile\n"),
+            "the original is not deleted"
+        );
+        assert!(r.kept.contains(&backup));
+        // the backups of the files that were put back are gone
+        assert!(sim.text(&backup_of_before(&sim)).is_none());
+    }
+
+    /// The (now deleted) backup of the keyring: its name is the same for the same path.
+    fn backup_of_before(_: &Sim) -> String {
+        format!(
+            "{}/apt-repo-{}.1",
+            backup_dir("web"),
+            &sha(KEYRING.as_bytes())[..12]
+        )
+    }
+
+    #[test]
+    fn backups_have_names_of_their_own_and_one_that_exists_is_never_overwritten() {
+        let sim = lived_in();
+        // somebody (an earlier cut-off run) left a backup under the first name
+        let first = backup_of_before(&sim);
+        sim.put(&first, "an earlier backup", 0o600);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        let key = backup_of(&sim, KEYRING);
+        let list = backup_of(&sim, LIST);
+        assert_ne!(key, list, "two files of one step have two backups");
+        assert_ne!(key, first, "the name that was taken is not used");
+        assert_eq!(sim.text(&first).as_deref(), Some("an earlier backup"));
+        assert_eq!(sim.text(&key).as_deref(), Some("old key"));
+        assert_eq!(sim.text(&list).as_deref(), Some("old list\n"));
+        assert_eq!(do_remove(&sim).result, Finish::Removed);
+        assert_eq!(sim.text(KEYRING).as_deref(), Some("old key"));
+        assert_eq!(sim.text(LIST).as_deref(), Some("old list\n"));
+    }
+
+    #[test]
+    fn an_intent_without_the_deed_is_not_undone_blindly() {
+        // the state says a package was installed and a unit enabled, but the machine says otherwise (the apply was cut off in between)
+        let sim = Sim::new();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        {
+            let mut w = sim.w();
+            w.pkgs.clear();
+            w.enabled.clear();
+            w.active.clear();
+        }
+        sim.clear_log();
+        let r = do_remove(&sim);
+        assert_eq!(r.result, Finish::Removed, "{:?}", r.steps);
+        let log = sim.log();
+        assert!(
+            !log.iter().any(|l| l.starts_with("apt-get remove")),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|l| l.starts_with("systemctl disable") || l.starts_with("systemctl stop")),
+            "{log:?}"
+        );
+        // and with ufw, a rule that is not there is not deleted
+        let sim = Sim::new().with(|w| w.ufw = Some((true, vec![])));
+        sim.put(UFW, "", 0o755);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        sim.w().ufw.as_mut().unwrap().1.clear();
+        sim.clear_log();
+        assert_eq!(do_remove(&sim).result, Finish::Removed);
+        assert!(
+            !sim.log()
+                .iter()
+                .any(|l| l.starts_with("ufw --force delete"))
+        );
+    }
+
+    #[test]
+    fn the_intent_is_on_disk_before_the_command_that_does_the_deed() {
+        // a failing install: the state held the intent when the command ran, and holds nothing afterwards
+        let sim = Sim::new().with(|w| w.install_fails = true);
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Failed);
+        let log = sim.log();
+        let install = log
+            .iter()
+            .position(|l| l.starts_with("apt-get install"))
+            .unwrap();
+        let wrote = log[..install]
+            .iter()
+            .rposition(|l| l.starts_with("write /var/lib/stonewave-modules/web.json"))
+            .unwrap();
+        assert!(
+            wrote > 0 && wrote < install,
+            "a state write comes right before the install: {log:?}"
+        );
+        let st = state_json(&sim);
+        assert!(
+            st["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["package_installed"] == false)
+        );
+    }
+
+    #[test]
+    fn every_apt_get_waits_for_the_lock_and_keeps_the_admins_configuration_files() {
+        let sim = Sim::new();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        assert_eq!(do_remove(&sim).result, Finish::Removed);
+        let apt: Vec<String> = sim
+            .log()
+            .into_iter()
+            .filter(|l| l.starts_with("apt-get"))
+            .collect();
+        assert_eq!(apt.len(), 3, "{apt:?}");
+        for l in apt {
+            assert!(l.contains("DPkg::Lock::Timeout=120"), "{l}");
+            assert!(l.contains("Dpkg::Options::=--force-confold"), "{l}");
+            assert!(l.contains("Dpkg::Options::=--force-confdef"), "{l}");
+        }
+    }
+
+    #[test]
+    fn rules_that_ufw_prints_with_a_comment_are_understood_and_never_make_an_apply_fail() {
+        let sim = Sim::new().with(|w| {
+            w.ufw = Some((true, vec![]));
+            w.ufw_comments = true;
+        });
+        sim.put(UFW, "", 0o755);
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Applied, "{:?}", r.steps);
+        assert!(statuses(&sim).iter().all(|(_, s)| *s == Status::Ok));
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Unchanged, "{:?}", r.steps);
+        // rules that were there before, with a comment: nothing is added, nothing is recorded, the check is ok
+        let sim = Sim::new().with(|w| {
+            w.ufw = Some((true, vec!["80/tcp".into(), "443/tcp".into()]));
+            w.ufw_comments = true;
+        });
+        sim.put(UFW, "", 0o755);
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Applied, "{:?}", r.steps);
+        assert!(
+            !sim.log().iter().any(|l| l.starts_with("ufw allow")),
+            "{:?}",
+            sim.log()
+        );
+        assert_eq!(do_remove(&sim).result, Finish::Removed);
+        assert_eq!(
+            sim.w().ufw.as_ref().unwrap().1,
+            vec!["80/tcp".to_owned(), "443/tcp".to_owned()],
+            "the rules that were there stay"
+        );
+    }
+
+    #[test]
+    fn a_key_check_asks_for_the_key_through_the_probe_so_the_real_one_uses_a_throwaway_home() {
+        // the made-up server answers `run_checked("gpg", ..)`; the default of `Probe::key_colons` is exactly that call
+        let sim = Sim::new();
+        sim.put("/k", &key_text(&[(FP, '-')]), 0o644);
+        let r = sim.key_colons("/k").unwrap();
+        assert_eq!(key_verdict(&r.stdout, FP), KeyVerdict::Pinned);
+    }
+
+    // ---- the real machine, where the test can run without root
+
+    #[cfg(unix)]
+    mod real_machine {
+        use super::super::real::{lock_file, owner_ids, secure_dir_as};
+        use super::super::*;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        /// A new folder of this test under the system's temp folder.
+        fn scratch(tag: &str) -> std::path::PathBuf {
+            let mut b = [0u8; 6];
+            getrandom::getrandom(&mut b).unwrap();
+            let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            let p = std::env::temp_dir().join(format!("stonewave-test-{tag}-{name}"));
+            std::fs::DirBuilder::new().mode(0o755).create(&p).unwrap();
+            p
+        }
+
+        fn me() -> (u32, u32) {
+            // SAFETY: both calls have no arguments and cannot fail.
+            unsafe { (libc::geteuid(), libc::getegid()) }
+        }
+
+        fn me_str() -> String {
+            let (u, g) = me();
+            format!("{u}:{g}")
+        }
+
+        #[test]
+        fn write_atomic_sets_the_mode_and_owner_on_the_file_replaces_it_and_leaves_no_temp_file() {
+            let dir = scratch("write");
+            let file = dir.join("f.conf");
+            let path = file.to_string_lossy().into_owned();
+            RealHost
+                .write_atomic(&path, b"one\n", 0o640, &me_str())
+                .unwrap();
+            let m = std::fs::metadata(&file).unwrap();
+            assert_eq!(m.permissions().mode() & 0o7777, 0o640);
+            assert_eq!((m.uid(), m.gid()), me());
+            RealHost
+                .write_atomic(&path, b"two\n", 0o600, &me_str())
+                .unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"two\n");
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+            let names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["f.conf"], "no temp file is left");
+            // an owner that does not exist: the step fails and nothing is left either
+            let e = RealHost
+                .write_atomic(&path, b"three\n", 0o600, "nosuchuser-x:nosuchgroup-x")
+                .unwrap_err();
+            assert!(e.contains("does not exist"), "{e}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"two\n");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn write_atomic_does_not_follow_a_link_at_the_target_and_set_mode_owner_does_not_either() {
+            let dir = scratch("link");
+            let victim = dir.join("victim");
+            std::fs::write(&victim, b"precious").unwrap();
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let l = link.to_string_lossy().into_owned();
+            assert!(RealHost.is_symlink(&l));
+            let e = RealHost
+                .write_atomic(&l, b"overwritten", 0o644, &me_str())
+                .unwrap_err();
+            assert!(e.contains("symbolic link"), "{e}");
+            assert!(RealHost.set_mode_owner(&l, 0o666, &me_str()).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+            assert_eq!(
+                std::fs::metadata(&victim).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "the admin's link is still a link"
+            );
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temp file");
+            // a plain file: the mode follows
+            let plain = victim.to_string_lossy().into_owned();
+            RealHost.set_mode_owner(&plain, 0o640, &me_str()).unwrap();
+            assert_eq!(
+                std::fs::metadata(&victim).unwrap().permissions().mode() & 0o7777,
+                0o640
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn the_throwaway_folder_is_private_and_only_such_folders_are_removed() {
+            let tmp = RealHost.make_private_dir().unwrap();
+            let m = std::fs::metadata(&tmp).unwrap();
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+            assert!(tmp.starts_with("/tmp/stonewave-"));
+            std::fs::write(format!("{tmp}/inside"), b"x").unwrap();
+            RealHost.remove_private_dir(&tmp);
+            assert!(!std::path::Path::new(&tmp).exists());
+            // another folder is never removed, whatever it holds
+            let other = scratch("keep");
+            std::fs::write(other.join("data"), b"x").unwrap();
+            RealHost.remove_private_dir(&other.to_string_lossy());
+            RealHost.remove_private_dir("/tmp/stonewave-x/../../etc");
+            RealHost.remove_private_dir("/tmp/stonewave-a/b");
+            assert!(other.join("data").exists());
+            std::fs::remove_dir_all(&other).unwrap();
+        }
+
+        #[test]
+        fn the_state_folder_has_to_be_a_plain_folder_of_root_with_mode_0700_in_a_folder_only_root_writes_to()
+         {
+            let parent = scratch("secure");
+            let dir = parent.join("state");
+            let d = dir.to_string_lossy().into_owned();
+            let uid = me().0;
+            assert_eq!(secure_dir_as(&d, false, uid), Ok(false));
+            assert_eq!(secure_dir_as(&d, true, uid), Ok(true));
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(secure_dir_as(&d, false, uid), Ok(true));
+            // not owned by "root" (here: by somebody who is not the uid asked for)
+            assert!(secure_dir_as(&d, false, uid + 1).is_err());
+            // a mode that lets the group in
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+            assert!(secure_dir_as(&d, false, uid).is_err());
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // a link to a good folder is not a folder
+            let link = parent.join("link");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            assert!(secure_dir_as(&link.to_string_lossy(), false, uid).is_err());
+            // a folder above that others can write to
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(secure_dir_as(&d, false, uid).is_err());
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(secure_dir_as(&d, false, uid), Ok(true));
+            std::fs::remove_dir_all(&parent).unwrap();
+        }
+
+        #[test]
+        fn the_lock_is_exclusive_and_goes_with_the_holder() {
+            let dir = scratch("lock");
+            let f = dir.join("lock").to_string_lossy().into_owned();
+            let first = lock_file(&f).unwrap();
+            assert!(first.is_some());
+            assert!(
+                lock_file(&f).unwrap().is_none(),
+                "a second holder is refused"
+            );
+            drop(first);
+            assert!(
+                lock_file(&f).unwrap().is_some(),
+                "free again once the holder is gone"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn owners_are_looked_up_by_name_or_taken_as_numbers() {
+            assert_eq!(owner_ids("root:0").unwrap(), (0, 0));
+            assert_eq!(owner_ids("5:6").unwrap(), (5, 6));
+            assert!(owner_ids("nosuchuser-x:0").is_err());
+            assert!(owner_ids("root").is_err());
+        }
     }
 }

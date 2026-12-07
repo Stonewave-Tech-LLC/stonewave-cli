@@ -441,7 +441,7 @@ fn valid_package(p: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '.' | '-'))
 }
 
-fn valid_owner(o: &str) -> bool {
+pub(crate) fn valid_owner(o: &str) -> bool {
     let name = |n: &str| {
         n.len() <= 32
             && n.chars()
@@ -1305,9 +1305,16 @@ pub enum KeyVerdict {
 /// the pin (the same key listed twice is still only that key).
 pub(crate) fn key_verdict(colons: &str, pin: &str) -> KeyVerdict {
     let keys = primary_keys(colons);
-    if keys.is_empty() {
+    let record = |l: &str| l.split(':').next().unwrap_or("").to_owned();
+    // a secret key, a certificate record, or a primary key without a fingerprint is not what a public key file holds: not the pin
+    let odd = colons
+        .lines()
+        .map(record)
+        .any(|r| matches!(r.as_str(), "sec" | "ssb" | "crt" | "crs"))
+        || colons.lines().filter(|l| record(l) == "pub").count() != keys.len();
+    if keys.is_empty() && !odd {
         KeyVerdict::Empty
-    } else if keys.iter().any(|(f, _)| f != pin) {
+    } else if odd || keys.iter().any(|(f, _)| f != pin) {
         KeyVerdict::Other
     } else if keys.iter().any(|(_, v)| matches!(v, 'e' | 'r')) {
         KeyVerdict::Expired
@@ -1336,7 +1343,11 @@ enum UfwRow {
 /// The "From" column is read too: `Anywhere` (also `Anywhere (v6)`) is everybody, anything else is one source. `ALLOW OUT` and `ALLOW FWD` are
 /// not inbound and do not count.
 fn ufw_row(line: &str, port: u16, proto: Proto) -> Option<UfwRow> {
-    let words: Vec<&str> = line.split_whitespace().collect();
+    // a rule's comment comes last (`80/tcp ALLOW Anywhere # web`): it is not a source
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .take_while(|w| !w.starts_with('#'))
+        .collect();
     let at = words
         .iter()
         .position(|w| matches!(*w, "ALLOW" | "DENY" | "REJECT" | "LIMIT"))?;
@@ -1457,11 +1468,7 @@ pub(crate) fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, S
                     "die Quellenliste ist nicht genau die gewünschte Quellenzeile (eine fehlt oder eine andere Quelle steht darin)",
                 );
             }
-            match ran(
-                p,
-                "gpg",
-                &["--show-keys", "--with-colons", keyring_path.as_str()],
-            ) {
+            match p.key_colons(keyring_path.as_str()) {
                 Some(r) if r.code == Some(0) => match key_verdict(&r.stdout, key_fingerprint) {
                     KeyVerdict::Pinned => plain_ok(),
                     KeyVerdict::Expired => found(
@@ -3055,6 +3062,135 @@ mod tests {
         assert_eq!(sys.presence(here), Presence::Present);
         let gone = concat!(env!("CARGO_MANIFEST_DIR"), "/no-such-folder-here/file");
         assert_eq!(sys.presence(gone), Presence::Absent);
+    }
+
+    #[test]
+    fn a_comment_at_the_end_of_a_ufw_row_is_not_a_source() {
+        let ps = params(&[]);
+        let m = web();
+        let run = |rows: &str| {
+            let t = format!(
+                "Status: active
+
+To                         Action      From
+--                         ------      ----
+{rows}"
+            );
+            let p = complete(&ps).cmd("ufw status", ok(&t));
+            let r = check(&p, &m, &ps);
+            (r.steps[4].finding.status, r.steps[5].finding.status)
+        };
+        // as `ufw allow 80/tcp comment web` is printed
+        assert_eq!(
+            run(
+                "80/tcp                     ALLOW       Anywhere                   # web
+443/tcp                    ALLOW       Anywhere                   # web, tls
+"
+            ),
+            (Status::Ok, Status::Ok)
+        );
+        assert_eq!(
+            run(
+                "80/tcp                     ALLOW IN    Anywhere                   # web
+80/tcp (v6)                ALLOW IN    Anywhere (v6)              # web
+443/tcp                    LIMIT       Anywhere #tls
+"
+            ),
+            (Status::Ok, Status::Ok)
+        );
+        // an IPv6 row with a comment alone still does not open IPv4
+        assert_eq!(
+            run(
+                "80,443/tcp (v6)            ALLOW       Anywhere (v6)              # both
+"
+            ),
+            (Status::Missing, Status::Missing)
+        );
+        // a rule for one source with a comment is still a rule for one source
+        assert_eq!(
+            run(
+                "80/tcp                     ALLOW       192.0.2.1                  # office
+"
+            ),
+            (Status::Differs, Status::Missing)
+        );
+        // a deny with a comment is a deny (for everybody it wins over an allow); one for a single source is ignored
+        assert_eq!(
+            run(
+                "80/tcp                     DENY        Anywhere                   # blocked
+80/tcp                     ALLOW       Anywhere
+"
+            )
+            .0,
+            Status::Differs
+        );
+        assert_eq!(
+            run(
+                "80/tcp                     DENY        198.51.100.7               # abuse
+80/tcp                     ALLOW       Anywhere
+"
+            )
+            .0,
+            Status::Ok
+        );
+        // the comment never has to look like a row
+        assert_eq!(
+            run("80/tcp                     ALLOW       Anywhere                   # ALLOW 443/tcp DENY
+").0,
+            Status::Ok
+        );
+    }
+
+    #[test]
+    fn a_secret_key_or_a_key_without_a_fingerprint_is_not_the_pin() {
+        let pin = "65760C51EDEA2017CEA2CA15155B6D79CA56EA34";
+        let good = format!(
+            "tru::1:1:1:0:3:1:5
+pub:-:4096:1:155B6D79CA56EA34:1459530465:::-:::scSC::::::23::0:
+fpr:::::::::{pin}:
+"
+        );
+        assert_eq!(key_verdict(&good, pin), KeyVerdict::Pinned);
+        // the pinned key plus a block whose primary is a secret key
+        let sec = format!(
+            "{good}sec:-:4096:1:0000000000000001:1459530465:::-:::scSC::::::23::0:
+fpr:::::::::0000000000000000000000000000000000000001:
+"
+        );
+        assert_eq!(key_verdict(&sec, pin), KeyVerdict::Other);
+        // a secret key alone, with the pinned fingerprint
+        let alone = format!(
+            "sec:-:4096:1:155B6D79CA56EA34:1459530465:::-:::scSC::::::23::0:
+fpr:::::::::{pin}:
+"
+        );
+        assert_eq!(key_verdict(&alone, pin), KeyVerdict::Other);
+        // a secret subkey, a certificate record
+        let ssb = format!(
+            "{good}ssb:-:4096:1:ABA1F9B8875A6661:1609276560::::::s::::::23:
+"
+        );
+        assert_eq!(key_verdict(&ssb, pin), KeyVerdict::Other);
+        let crt = format!(
+            "{good}crt:-:4096:1:155B6D79CA56EA34:1459530465:::-:::scSC:
+"
+        );
+        assert_eq!(key_verdict(&crt, pin), KeyVerdict::Other);
+        // a public primary without a fingerprint next to the pinned one
+        let bare = format!(
+            "{good}pub:-:4096:1:0000000000000002:1459530465:::-:::scSC::::::23::0:
+"
+        );
+        assert_eq!(key_verdict(&bare, pin), KeyVerdict::Other);
+        // nothing at all is still "empty"
+        assert_eq!(
+            key_verdict(
+                "tru::1:1:1:0:3:1:5
+",
+                pin
+            ),
+            KeyVerdict::Empty
+        );
     }
 
     #[test]

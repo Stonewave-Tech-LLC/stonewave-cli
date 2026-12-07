@@ -474,7 +474,7 @@ pub static ACTIONS: &[Action] = &[
         ],
         Some(crate::apply::APPLY_SCHEMA),
         LINUX,
-        N::None,
+        N::Root,
     )
     .risky(),
     Action::new(
@@ -492,7 +492,7 @@ pub static ACTIONS: &[Action] = &[
         ],
         Some(crate::apply::REMOVE_SCHEMA),
         LINUX,
-        N::None,
+        N::Root,
     )
     .risky(),
     Action::new(
@@ -1155,6 +1155,15 @@ mod tests {
 
     fn systems() -> Vec<Os> {
         vec![Os::Linux, Os::Windows, Os::Mac, Os::from_name("freebsd")]
+    }
+
+    #[test]
+    fn applying_and_removing_a_module_need_root_and_are_for_people_only() {
+        for id in ["this_computer.module_apply", "this_computer.module_remove"] {
+            let a = ACTIONS.iter().find(|a| a.id == id).expect(id);
+            assert_eq!(a.needs.name(), "root", "{id}");
+            assert!(a.human_only && a.risky, "{id}");
+        }
     }
 
     #[test]
