@@ -80,13 +80,27 @@ pub fn parse_revoked(text: &str) -> Vec<(u64, String)> {
 impl CertPolicy {
     /// Reads the two files of this server. A missing list of revoked certificates is an empty one; a missing trust list is not.
     pub fn read() -> CertPolicy {
-        let trusted_signers =
-            read_trusted_file(setup::TRUST, false).map(|t| trusted_fingerprints(&t));
-        let revoked = if std::path::Path::new(setup::REVOKED_SERIALS)
+        // in a debug build (the tests only) the two files can be named by the environment, like the principals file; they are then read as
+        // files of the current user. A release build has no such way.
+        #[cfg(debug_assertions)]
+        let (trust, revoked_file, user_too) = (
+            std::env::var("STONEWAVE_TEST_TRUST_FILE").unwrap_or_else(|_| setup::TRUST.to_owned()),
+            std::env::var("STONEWAVE_TEST_REVOKED_FILE")
+                .unwrap_or_else(|_| setup::REVOKED_SERIALS.to_owned()),
+            std::env::var_os("STONEWAVE_TEST_TRUST_FILE").is_some(),
+        );
+        #[cfg(not(debug_assertions))]
+        let (trust, revoked_file, user_too) = (
+            setup::TRUST.to_owned(),
+            setup::REVOKED_SERIALS.to_owned(),
+            false,
+        );
+        let trusted_signers = read_trusted_file(&trust, user_too).map(|t| trusted_fingerprints(&t));
+        let revoked = if std::path::Path::new(&revoked_file)
             .symlink_metadata()
             .is_ok()
         {
-            read_trusted_file(setup::REVOKED_SERIALS, false).map(|t| parse_revoked(&t))
+            read_trusted_file(&revoked_file, user_too).map(|t| parse_revoked(&t))
         } else {
             Some(Vec::new())
         };
