@@ -403,7 +403,38 @@ stonewave agent status --json --no-input
 
 Each prints the schema named in `actions --json`. Where they run is in `platforms` of the table. `actions`, `update --check` and `agent status` run
 everywhere. `status`, `doctor`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
-`doctor --health` and `server services` are Linux only: they exit `4` on Windows and on a Mac. `server services` says what runs on a server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; schema `stonewave.services/1`, see [json.md](json.md)); what it cannot read without root or without access to Docker is listed under `not_collected`, never left out silently. Through the agent SSH the same report is the operation `services` of `agent-shell` (the exact word, no extra role, one audit line per call). On Windows the other commands run with their own checks and exit `0` or `1`.
+`doctor --health` and `server services` are Linux only: they exit `4` on Windows and on a Mac. `server services` says what runs on a server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; schema `stonewave.services/1`, see [json.md](json.md)); what it cannot read without root or without access to Docker is listed under `not_collected`, never left out silently. Through the agent SSH the same report is the operation `services` of `agent-shell` (the exact word, no extra role, one audit line per call). The other named operations of `agent-shell` are described in "Named server operations" below. On Windows the other commands run with their own checks and exit `0` or `1`.
 See [json.md](json.md) for their fields and for the exit codes of each.
 
 `stonewave agent station status` and `stonewave agents --plain` have no JSON and print German text. They are for people. Do not use them.
+
+## Named server operations (agent SSH)
+
+Through the agent SSH (`stonewave agent-shell`, the forced command) there is no shell. An operation is a fixed word from one catalogue; `stonewave actions --json` lists it under `server_operations` (schema `stonewave.server_operations/1`, see [json.md](json.md#server_operations-the-catalogue-of-named-server-operations)). The line is read strictly: single spaces, the fixed words, at most one service `id` and an optional trailing `dry-run`. A path, an option, a shell character, a second word or an `id` of the wrong shape is refused.
+
+**Only `health`, `services`, `logs` and `logs errors` run in this version.** Every other operation (`service.status <id>`, `service.restart <id>`, `deploy.status`, `deploy.plan`, `deploy.deploy <id>`, `deploy.rollback <id>`, `mail.status`, `mail.domains`, `mail.dns.expected`) goes through all the checks below and then answers `not available in this build`, which is audited too. `dry-run` answers what would happen and changes nothing. Nothing in this version restarts a service, deploys, or touches mail. (`runs_in_this_build` in the catalogue says it per operation.)
+
+**Rights.** A call needs every principal of its entry in the certificate **and** in the server's own list `/etc/stonewave/ssh/principals/stonewave-agent` (the ceiling: an admin who takes a role out of that file cuts it, whatever the certificate says). Principal names, in the style of `sw.logs`:
+
+| principal | for |
+|---|---|
+| none | `health`, `services` |
+| `sw.logs` | `logs`, `logs errors` |
+| `sw.read` | `service.status`, `deploy.status`, `deploy.plan`, `mail.status`, `mail.domains`, `mail.dns.expected` |
+| `sw.restart@<id>` | `service.restart <id>` |
+| `sw.deploy@<id>` | `deploy.deploy <id>` (the staging target) |
+| `sw.rollback@<id>` | `deploy.rollback <id>` |
+
+`<id>` is the id exactly as `stonewave server services` names it (for example `systemd:caddy.service`). A role for one service is no role for another. The server's list holds each of them by exact name; there is no wildcard.
+
+**Allow list.** An operation of class `internal` that takes an `id` (`service.restart`, `deploy.deploy`) also needs the admin's allow list: `/etc/stonewave/allowed-operations`, root-owned and not writable by anyone else (a link, a file of another owner or a file others can write is not read). One line per allowed pair, `<operation> <id>`:
+
+```
+# Example Co
+service.restart systemd:caddy.service
+deploy.deploy kamal:app:web:staging
+```
+
+Empty lines and lines starting with `#` are skipped; any other line that is not exactly an operation of that kind and a valid `id` is ignored, so a broken file allows less, never more. A missing file allows nothing. Creating and removing entries (`service allow` and `service deny`) is not part of this version: the admin edits the file.
+
+**The order of every call.** 1. read the line strictly; 2. the principals in the certificate; 3. the server's list of roles; 4. the allow list; 5. the `id` has to be in the current `services` discovery; 6. **the audit line is written**; 7. only then something runs. The first thing that is wrong is the refusal (exit code 126, a sentence on stderr, nothing run, one audit line with `"result":"refused"` and the `reason`). If the audit line cannot be written, nothing runs and nothing is answered (exit code 1). Audit results of the new operations: `refused`, `dry-run`, `unavailable` (not in this build) and `accepted` (followed by an `agent-command-done` line when it ran). `health` and `services` keep their old behaviour (answer, then one audit line); `logs` is withheld when its audit line cannot be written. They take no `dry-run`.

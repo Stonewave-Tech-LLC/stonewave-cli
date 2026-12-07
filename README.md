@@ -521,8 +521,8 @@ user in a powerful group) it stops and says why; what ran is in place and runnin
 `revoke` stops the daemon and the agent sshd, ends the agent's sessions (only that user's processes), empties the
 trust list, and locks `stonewave-agent` (no shell, account expired). The audit log stays. `setup` opens it again.
 
-`stonewave agent-shell` is the forced command of the agent sshd. In this build it knows three operations, `health`, `services` (what runs on this server, schema `stonewave.services/1`; read only like `health`: no extra role, the exact word only) and
-`logs` (`logs` and `logs errors`, for the role `sw.logs`), and refuses everything else (and logs both, every call is one line in the audit log).
+`stonewave agent-shell` is the forced command of the agent sshd. It knows a fixed catalogue of named operations (`src/operations.rs`, published as `server_operations` in `stonewave actions --json`, see [docs/json.md](docs/json.md)). **Only three words run in this build:** `health`, `services` (what runs on this server, schema `stonewave.services/1`; read only like `health`: no extra role, the exact word only) and
+`logs` (`logs` and `logs errors`, for the role `sw.logs`). The rest of the catalogue (`service.status <id>`, `service.restart <id>`, `deploy.status`, `deploy.plan`, `deploy.deploy <id>`, `deploy.rollback <id>`, `mail.status`, `mail.domains`, `mail.dns.expected`) is read strictly and checked against the certificate (`sw.read`, `sw.restart@<id>`, `sw.deploy@<id>`, `sw.rollback@<id>`), the server's list of roles, the admin's allow list `/etc/stonewave/allowed-operations` and the `services` discovery, and then answers "not available in this build"; a trailing `dry-run` says what would happen and changes nothing. Everything else is refused, and every call, answered or refused, is one line in the audit log. The rules are in [docs/agents.md](docs/agents.md#named-server-operations-agent-ssh).
 `logs` returns the lines of **our own service only**: the units `stonewaved` and `stonewave-sshd` (through `journalctl`, same shape and limits as
 `server logs`, the last 24 hours) and the plain files in `/var/log/stonewave/`. The caller names nothing: another unit, a path, an option or a shell
 character is refused, and so is a certificate without the principal `sw.logs`. Obvious secrets (bearer tokens, JWTs, PEM blocks also line by line, `ssh-…` keys, AWS
@@ -587,6 +587,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
 | `src/services.rs` | `server services`: what runs on a Linux server (systemd units, ports, fixed version commands, one fixed `docker ps`), schema `stonewave.services/1` |
 | `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`, `services`) |
+| `src/operations.rs` | the catalogue of named server operations (names, classes, arguments, principals, result schemas), the strict parser and the allow list; published as `server_operations` in `actions --json` |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |
 | `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon`; the line to Wave; the server key, signing and frames; the health report |
 | `src/status.rs`, `src/pc_status.rs` | `stonewave status`; on a Windows PC the state of the PC (line, task, last report) |
