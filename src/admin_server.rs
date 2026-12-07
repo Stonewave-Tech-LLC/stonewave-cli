@@ -316,15 +316,21 @@ pub fn list_text(l: &Listing, lang: Lang) -> String {
             .collect();
         out.push_str(&lang.pick(
             format!(
-                "ACHTUNG: In {} stehen Zeilen, die niemand lesen kann ({}). Solange das so ist, lehnt der Agenten-Zugang jeden Aufruf ab. Korrigiere oder entferne sie von Hand.\n",
+                "ACHTUNG: In {} stehen Zeilen, die niemand lesen kann ({}). Solange das so ist, lehnt der Agenten-Zugang jeden Aufruf ab. Korrigiere die Zeilen; lösche die Datei nicht, denn ohne Liste gelten gesperrte Zertifikate wieder.\n",
                 setup::REVOKED_SERIALS,
                 nums.join(", ")
             ),
             format!(
-                "WARNING: {} has lines nobody can read ({}). While that is so, the agent access refuses every call. Fix or remove them by hand.\n",
+                "WARNING: {} has lines nobody can read ({}). While that is so, the agent access refuses every call. Correct the lines; do not delete the file, because without a list revoked certificates are accepted again.\n",
                 setup::REVOKED_SERIALS,
                 nums.join(", ")
             ),
+        ));
+    }
+    if l.revoked.is_empty() && l.revoked_unreadable_lines.is_empty() {
+        out.push_str(lang.pick(
+            "Keine gesperrten Zertifikate eingetragen. Wurde die Datei gelöscht oder geleert, gelten früher gesperrte Zertifikate wieder (bis sie ablaufen, höchstens eine Stunde): sperre diese Seriennummern erneut mit `stonewave admin revoke-cert`.\n",
+            "No revoked certificates are listed. If the file was deleted or emptied, certificates that were revoked before are accepted again (until they expire, at most an hour): revoke those serials again with `stonewave admin revoke-cert`.\n",
         ));
     }
     if !l.revoked.is_empty() {
@@ -978,6 +984,32 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_or_missing_list_of_revoked_certificates_says_what_that_means() {
+        let f = server();
+        for lang in [Lang::En, Lang::De] {
+            let text = list_text(&list(&f), lang);
+            assert!(text.contains("revoke-cert"), "{text}");
+        }
+        assert!(
+            list_text(&list(&f), Lang::En).contains("accepted again"),
+            "a missing file"
+        );
+        f.set_file(setup::REVOKED_SERIALS, "# header\n", 0o644, "root", "root");
+        assert!(
+            list_text(&list(&f), Lang::En).contains("accepted again"),
+            "an empty file"
+        );
+        f.set_file(
+            setup::REVOKED_SERIALS,
+            &format!("5 {}\n", fp(1)),
+            0o644,
+            "root",
+            "root",
+        );
+        assert!(!list_text(&list(&f), Lang::En).contains("accepted again"));
+    }
+
+    #[test]
     fn a_damaged_list_of_revoked_certificates_is_named_by_list_and_never_rewritten() {
         let f = server();
         let text = format!("# header\n5 {}\nthis is damaged\n", fp(1));
@@ -987,6 +1019,7 @@ mod tests {
         assert_eq!(l.revoked_unreadable_lines, vec![3]);
         assert_eq!(list_json(&l, NOW)["revoked_unreadable_lines"], json!([3]));
         assert!(list_text(&l, Lang::En).contains("(3)"));
+        assert!(list_text(&l, Lang::En).contains("do not delete the file"));
         let err = revoke_cert(&f, false, 6, &fp(1), NOW, Lang::En).unwrap_err();
         assert!(
             err.contains("line(s) 3") && !err.contains("damaged"),

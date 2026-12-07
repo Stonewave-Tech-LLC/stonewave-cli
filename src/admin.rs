@@ -114,6 +114,9 @@ impl Paths {
 
 /// How far before the moment of signing a certificate starts (clock skew between this PC and the server). Not part of the validity.
 pub const BACKDATE_SECS: u64 = 60;
+/// The shortest certificate `sign` makes: the window starts [`BACKDATE_SECS`] early, so anything shorter than two minutes would be
+/// over (or nearly) at the moment it is signed.
+pub const MIN_VALID_SECS: u64 = 120;
 
 /// The path with the folder resolved (the file does not have to exist yet) and a link followed, so that another spelling of the same
 /// place (`./`, `..`, a link, another case on Windows) compares equal.
@@ -287,6 +290,9 @@ pub fn parse_duration(s: &str, lang: Lang) -> Result<u64, String> {
     if !digits.is_empty() || total == 0 {
         return Err(bad());
     }
+    if total < MIN_VALID_SECS {
+        return Err(too_short(s, lang));
+    }
     if total > MAX_VALID_SECS {
         return Err(lang.pick(
             format!("--valid {s}: ein Zertifikat gilt höchstens 1 Stunde (das ist fest eingebaut)"),
@@ -294,6 +300,17 @@ pub fn parse_duration(s: &str, lang: Lang) -> Result<u64, String> {
         ));
     }
     Ok(total)
+}
+
+fn too_short(s: &str, lang: Lang) -> String {
+    lang.pick(
+        format!(
+            "--valid {s}: mindestens 2 Minuten (das Zeitfenster beginnt eine Minute vor dem Unterschreiben, wegen abweichender Uhren; ein kürzeres Zertifikat wäre sofort abgelaufen)"
+        ),
+        format!(
+            "--valid {s}: 2 minutes at least (the window starts a minute before the moment of signing, for clocks that differ; a shorter certificate would be over at once)"
+        ),
+    )
 }
 
 /// The text that names the identity in the key id: letters, digits and ` ._@:-`, at most 60 characters. Anything else becomes `_`.
@@ -688,7 +705,13 @@ pub fn sign(
 ) -> Result<Signed, Failure> {
     // 1. what is asked, before any key is touched
     let principals = check_principals(&req.principals, lang).map_err(|e| fail(E_USAGE, e))?;
-    if req.valid_secs == 0 || req.valid_secs > MAX_VALID_SECS {
+    if req.valid_secs < MIN_VALID_SECS {
+        return Err(fail(
+            E_USAGE,
+            too_short(&format!("{}s", req.valid_secs), lang),
+        ));
+    }
+    if req.valid_secs > MAX_VALID_SECS {
         return Err(fail(
             E_USAGE,
             lang.pick(
@@ -1126,10 +1149,10 @@ fn sub_help(sub: &str, lang: Lang) -> &'static str {
             "Usage: stonewave admin init [--json]\n\nMakes the admin key in your config folder (stonewave-admin) and shows only the public half. ssh-keygen asks for the passphrase on the terminal; this program never sees it. An existing key is never overwritten. A key without a passphrase is removed again.\n  --json   one JSON object (stonewave.admin_init/1)\n"
         }
         ("sign", Lang::De) => {
-            "Aufruf: stonewave admin sign --key <agent.pub> --principal <Recht> [--principal ...] [--valid 15m] [--identity <Text>] [--out <Datei>] [--json]\n\nUnterschreibt ein kurzlebiges Zertifikat für den öffentlichen Schlüssel eines Agenten (ssh-keygen -s; die Passphrase wird am Terminal gefragt).\n  --key <Datei>        die öffentliche Schlüsseldatei des Agenten\n  --principal <Recht>  sw.health, sw.logs, sw.read, sw.restart@<id>, sw.deploy@<id>, sw.rollback@<id> (mehrmals möglich). sw.elevate und sw.shell gibt es nie\n  --valid <Dauer>      15m (Standard), höchstens 1h; fest eingebaut\n  --identity <Text>    wer oder was unterschreibt, steht in der Schlüssel-Id (Standard: admin)\n  --out <Datei>        wohin das Zertifikat kommt (Standard: neben dem Schlüssel, <Name>-cert.pub, Rechte 0644)\n  --json               ein JSON-Objekt (stonewave.admin_sign/1), ohne Geheimnis\n"
+            "Aufruf: stonewave admin sign --key <agent.pub> --principal <Recht> [--principal ...] [--valid 15m] [--identity <Text>] [--out <Datei>] [--json]\n\nUnterschreibt ein kurzlebiges Zertifikat für den öffentlichen Schlüssel eines Agenten (ssh-keygen -s; die Passphrase wird am Terminal gefragt).\n  --key <Datei>        die öffentliche Schlüsseldatei des Agenten\n  --principal <Recht>  sw.health, sw.logs, sw.read, sw.restart@<id>, sw.deploy@<id>, sw.rollback@<id> (mehrmals möglich). sw.elevate und sw.shell gibt es nie\n  --valid <Dauer>      15m (Standard), mindestens 2m, höchstens 1h (fest eingebaut); das Fenster beginnt 60 Sekunden vor dem Unterschreiben\n  --identity <Text>    wer oder was unterschreibt, steht in der Schlüssel-Id (Standard: admin)\n  --out <Datei>        wohin das Zertifikat kommt (Standard: neben dem Schlüssel, <Name>-cert.pub, Rechte 0644)\n  --json               ein JSON-Objekt (stonewave.admin_sign/1), ohne Geheimnis\n"
         }
         ("sign", Lang::En) => {
-            "Usage: stonewave admin sign --key <agent.pub> --principal <right> [--principal ...] [--valid 15m] [--identity <text>] [--out <file>] [--json]\n\nSigns a short-lived certificate for an agent's public key (ssh-keygen -s; the passphrase is asked on the terminal).\n  --key <file>         the agent's public key file\n  --principal <right>  sw.health, sw.logs, sw.read, sw.restart@<id>, sw.deploy@<id>, sw.rollback@<id> (repeatable). sw.elevate and sw.shell never exist\n  --valid <duration>   15m (default), 1h at most; built in\n  --identity <text>    who or what signs, named in the key id (default: admin)\n  --out <file>         where the certificate goes (default: next to the key, <name>-cert.pub, mode 0644)\n  --json               one JSON object (stonewave.admin_sign/1), with no secret\n"
+            "Usage: stonewave admin sign --key <agent.pub> --principal <right> [--principal ...] [--valid 15m] [--identity <text>] [--out <file>] [--json]\n\nSigns a short-lived certificate for an agent's public key (ssh-keygen -s; the passphrase is asked on the terminal).\n  --key <file>         the agent's public key file\n  --principal <right>  sw.health, sw.logs, sw.read, sw.restart@<id>, sw.deploy@<id>, sw.rollback@<id> (repeatable). sw.elevate and sw.shell never exist\n  --valid <duration>   15m (default), 2 minutes at least, 1h at most (built in); the window starts 60 seconds before signing\n  --identity <text>    who or what signs, named in the key id (default: admin)\n  --out <file>         where the certificate goes (default: next to the key, <name>-cert.pub, mode 0644)\n  --json               one JSON object (stonewave.admin_sign/1), with no secret\n"
         }
         ("trust", Lang::De) => {
             "Aufruf: stonewave admin trust <öffentliche Schlüsseldatei> [--dry-run] [--json]\n\nTrägt den öffentlichen Schlüssel des Admins in die Vertrauensliste dieses Servers ein (braucht root; dieselbe Liste wie `setup --trust-file`). Genau ein Schlüssel pro Datei, wiederholbar, mit Protokollzeile.\n  --dry-run   nur zeigen, nichts ändern\n  --json      ein JSON-Objekt (stonewave.admin_trust/1)\n"

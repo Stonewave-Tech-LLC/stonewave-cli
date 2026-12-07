@@ -2105,9 +2105,9 @@ docker.service loaded active running Example
         }
     }
 
-    /// The shape the certificates of Wave will have: signed by an ECDSA P-256 key, short, the rights of an agent, force-command and
-    /// source-address as critical options, an extension that names the server, and a key id that names the grant, the person and the agent.
-    fn aap_shaped(now: u64) -> (Spec, CertPolicy) {
+    /// A certificate signed by an ECDSA P-256 key, an hour long, with the rights of an agent, `force-command` and `source-address` as critical
+    /// options, an extension with a value, and a long key id with colons and equals signs.
+    fn with_options_and_extension(now: u64) -> (Spec, CertPolicy) {
         let mut ca = Vec::new();
         for part in [&b"ecdsa-sha2-nistp256"[..], b"nistp256", &[4u8; 65]] {
             ca.extend((part.len() as u32).to_be_bytes());
@@ -2124,14 +2124,14 @@ docker.service loaded active running Example
             ],
         );
         spec.serial = 41;
-        spec.key_id = "aap:grant-7:by=sam:agent=agent-1".into();
+        spec.key_id = "example-grant-7:by=sam:agent=agent-1".into();
         spec.valid_after = now - 10;
         spec.valid_before = now - 10 + 3600;
         spec.critical = vec![
             ("force-command".into(), "agent-shell".into()),
             ("source-address".into(), "127.0.0.1".into()),
         ];
-        spec.extensions = vec![("aap-server@example.com".into(), "server-1".into())];
+        spec.extensions = vec![("example-ext@example.com".into(), "server-1".into())];
         let policy = CertPolicy {
             trusted_signers: Some(vec![ssh_cert::fingerprint(&ca)]),
             revoked: Some(Vec::new()),
@@ -2141,14 +2141,18 @@ docker.service loaded active running Example
     }
 
     #[test]
-    fn a_certificate_of_the_shape_wave_will_issue_is_accepted_and_its_key_id_is_audited_as_it_is() {
-        let (spec, policy) = aap_shaped(NOW);
+    fn a_certificate_with_options_and_an_extension_is_accepted_and_its_key_id_is_audited_as_it_is()
+    {
+        let (spec, policy) = with_options_and_extension(NOW);
         {
             let asked = "health";
             let x = FakeExec::new(true);
             let (code, _, err, audit) = cert_call(asked, &spec, &policy, &x);
             assert_eq!(code, 0, "{asked}: {err}");
-            assert_eq!(audit[0]["cert_key_id"], "aap:grant-7:by=sam:agent=agent-1");
+            assert_eq!(
+                audit[0]["cert_key_id"],
+                "example-grant-7:by=sam:agent=agent-1"
+            );
             assert_eq!(audit[0]["cert_serial"], 41);
             assert_eq!(
                 audit[0]["cert_signer"],
@@ -2166,7 +2170,7 @@ docker.service loaded active running Example
     #[test]
     fn the_same_certificate_is_refused_when_the_signer_is_not_trusted_or_it_is_too_long_or_has_a_right_that_never_exists()
      {
-        let (spec, policy) = aap_shaped(NOW);
+        let (spec, policy) = with_options_and_extension(NOW);
         let other = CertPolicy {
             trusted_signers: Some(vec![fake::signer_fingerprint(2)]),
             revoked: Some(Vec::new()),
@@ -2190,7 +2194,7 @@ docker.service loaded active running Example
     #[test]
     fn critical_options_and_extensions_that_openssh_knows_are_no_reason_to_refuse_but_an_unknown_critical_option_is()
      {
-        let (mut spec, policy) = aap_shaped(NOW);
+        let (mut spec, policy) = with_options_and_extension(NOW);
         spec.critical
             .push(("verify-required".into(), String::new()));
         spec.extensions.push(("permit-pty".into(), String::new()));

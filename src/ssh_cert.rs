@@ -36,7 +36,7 @@ pub struct Cert {
     pub signer: Vec<u8>,
     /// The names of the critical options (`force-command`, `source-address`, ...). Their values are not kept: sshd enforces them.
     pub critical_options: Vec<String>,
-    /// The names of the extensions (`permit-pty`, `aap-server@example.com`, ...). They never decide anything here.
+    /// The names of the extensions (`permit-pty`, `example-ext@example.com`, ...). They never decide anything here.
     pub extensions: Vec<String>,
 }
 

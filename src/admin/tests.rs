@@ -193,13 +193,26 @@ fn a_duration_is_whole_seconds_minutes_or_hours_and_at_most_an_hour() {
     for (text, secs) in [
         ("15m", 900),
         ("1h", 3600),
-        ("90s", 90),
-        ("1s", 1),
+        ("120s", 120),
+        ("2m", 120),
         ("59m59s", 3599),
         ("30m30m", 3600),
         ("0h30m", 1800),
     ] {
         assert_eq!(parse_duration(text, Lang::En), Ok(secs), "{text}");
+    }
+    // the window starts a minute early, so a certificate of less than two minutes is refused with a sentence that says why
+    for short in ["1s", "59s", "90s", "119s", "1m"] {
+        let e = parse_duration(short, Lang::En).unwrap_err();
+        assert!(
+            e.contains("2 minutes at least") && e.contains("starts a minute"),
+            "{short}: {e}"
+        );
+        assert!(
+            parse_duration(short, Lang::De)
+                .unwrap_err()
+                .contains("mindestens 2 Minuten")
+        );
     }
     for bad in [
         "",
@@ -235,6 +248,7 @@ fn a_duration_is_whole_seconds_minutes_or_hours_and_at_most_an_hour() {
     );
     assert_eq!(MAX_VALID_SECS, 3600);
     assert_eq!(DEFAULT_VALID_SECS, 900);
+    assert_eq!(MIN_VALID_SECS, 120);
 }
 
 #[test]
@@ -704,7 +718,7 @@ fn a_validity_of_more_than_an_hour_is_refused_and_so_are_bad_keys() {
     let kg = FakeKeygen::new();
     let (p, agent) = with_admin_key(&t, &kg);
     kg.calls.borrow_mut().clear();
-    for secs in [0, 3601, 86_400, u64::MAX] {
+    for secs in [0, 1, 119, 3601, 86_400, u64::MAX] {
         let mut req = request(&agent, &["sw.read"]);
         req.valid_secs = secs;
         let f = sign(&kg, &p, NOW, &req, Lang::En).unwrap_err();
@@ -1395,7 +1409,7 @@ fn keygen_run(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is_judged_by_the_agent_shell()
+fn a_certificate_with_options_and_an_extension_signed_by_a_real_ecdsa_p256_key_is_judged_by_the_agent_shell()
  {
     if !real_keygen_here() {
         return;
@@ -1443,7 +1457,7 @@ fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is
             "-s",
             ca.to_str().unwrap(),
             "-I",
-            "aap:grant-7:by=sam:agent=agent-1",
+            "example-grant-7:by=sam:agent=agent-1",
             "-n",
             principals,
             "-z",
@@ -1457,7 +1471,7 @@ fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is
             "-O",
             "source-address=127.0.0.1",
             "-O",
-            "extension:aap-server@example.com=server-1",
+            "extension:example-ext@example.com=server-1",
             dir.join("agent.pub").to_str().unwrap(),
         ]);
         std::fs::read_to_string(dir.join("agent-cert.pub")).unwrap()
@@ -1466,7 +1480,7 @@ fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is
     let line = issue(3600, good_principals);
     let cert = ssh_cert::parse_cert_line(&line).expect("the parser reads it");
     assert_eq!(cert.serial, 41);
-    assert_eq!(cert.key_id, "aap:grant-7:by=sam:agent=agent-1");
+    assert_eq!(cert.key_id, "example-grant-7:by=sam:agent=agent-1");
     assert_eq!(cert.window(), 3600);
     assert_eq!(
         cert.signer_fingerprint(),
@@ -1474,7 +1488,7 @@ fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is
         "an ECDSA signer is named like ssh-keygen -l names it"
     );
     assert_eq!(cert.critical_options, ["force-command", "source-address"]);
-    assert_eq!(cert.extensions, ["aap-server@example.com"]);
+    assert_eq!(cert.extensions, ["example-ext@example.com"]);
     assert_eq!(cert.unknown_critical_option(), None);
     // the real thing says the same
     let l = keygen_l(&{
@@ -1485,8 +1499,8 @@ fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is
     for need in [
         "force-command agent-shell",
         "source-address 127.0.0.1",
-        "aap-server@example.com",
-        "aap:grant-7:by=sam:agent=agent-1",
+        "example-ext@example.com",
+        "example-grant-7:by=sam:agent=agent-1",
         "Signing CA: ECDSA",
     ] {
         assert!(l.contains(need), "{need}: {l}");
