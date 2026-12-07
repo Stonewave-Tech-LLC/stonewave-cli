@@ -223,7 +223,20 @@ fn gap_needs_de(needs: &str) -> String {
         "root" => "braucht root".to_owned(),
         n if n.contains("docker group") => "braucht root oder die Gruppe docker".to_owned(),
         n if n.starts_with("nothing") => "absichtlich nicht gelesen".to_owned(),
-        n => format!("braucht {n}"),
+        "systemd" => "braucht systemd".to_owned(),
+        n if n.contains("ss command") => "braucht den Befehl ss (iproute2)".to_owned(),
+        n if n.contains("docker command") => "braucht den Befehl docker im PATH".to_owned(),
+        n if n.contains("--format") => {
+            "braucht ein Docker, das --format mit Tabulatoren versteht".to_owned()
+        }
+        n if n.contains("a look at") => {
+            "ein Blick in die Rohausgabe des Befehls (`stonewave server services`)".to_owned()
+        }
+        n if n.contains("Docker daemon") => {
+            "braucht einen laufenden Docker-Dienst, den dieser Benutzer erreicht".to_owned()
+        }
+        // an unknown English text is never shown in the German menu
+        _ => "mehr dazu im Befehl `stonewave server services`".to_owned(),
     }
 }
 
@@ -235,6 +248,10 @@ fn gap_what_de(what: &str) -> &str {
         "listening ports" => "lauschende Ports",
         "systemd units" => "systemd-Dienste",
         "installed but stopped services" => "gestoppte Dienste",
+        "containers" => "Container",
+        "units" => "systemd-Dienste",
+        "services" => "Dienste",
+        "units of services" => "Einheiten der Dienste",
         other => other,
     }
 }

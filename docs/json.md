@@ -120,9 +120,14 @@ release. This page is the rule for **every new** `--json` output, and says hones
 - `kind` is a fixed list: `stalwart`, `nginx`, `caddy`, `kamal_app`, `deploy_service`, `forgejo`, `postgres`, `docker`. `deploy_service` is reserved: no rule recognises it yet. A unit or container that fits no rule is not listed.
 - `id` is the same from run to run, so two runs can be compared: `systemd:<unit>`, `container:<name>`, or `kamal:<service>:<role>[:<destination>]` for a Kamal app (its container names change with every deploy, so they are only in `units`).
 - `name` is the unit name without `.service`, the image without registry host and digest for a container, or the Kamal service. `version` comes only from the product's own version command and is `null` for containers and apps.
-- `state` is `running`, `stopped` or `failed`.
+- `state` is `running`, `stopped` or `failed`. A container that exited is always `stopped` (the fixed template has no exit code).
+- `postgres` has `version: null`: `psql --version` would be the client, not the running server.
 - `ports[].scope` is `local` when the port is bound to loopback only and `public` otherwise (a private address counts as `public`; what a firewall lets through is not seen). Ports are only given for services that run as a systemd unit and only when the process behind a port can be named (as root).
 - Kamal apps are recognised by a `kamal-proxy` container plus the labels `service` and `role`. Forgejo and PostgreSQL are recognised as systemd units and as containers (by their image name); the Debian `postgresql.service` is not a database of its own when `postgresql@<cluster>.service` units exist.
+- Not found, and not reported as a gap: Docker from a snap or a rootless install (its unit is not `docker.service`), and Kamal worker-only hosts that have no `kamal-proxy` container.
+- At most 200 items and 20 `units` per item are listed; the cut is a `not_collected` entry (`services`, `units of services`). Rows that could not be read are counted in an entry too (`units`, `containers`).
+- The entry with `what` `ports of containers` is a **standing** one: it is there whenever containers are listed, because the fixed `docker ps` template has no ports. Readers may whitelist it.
+- The object has no `applicable` key on a Linux server (the key set is fixed); on any other system the command exits `4` with `"applicable": false`, so a missing key means `true`.
 - `not_collected` lists what could not be read, each with `what`, `reason` and `needs`. A part that is listed there is never to be read as "nothing there".
 
 ### The schema of `status`, `doctor` and `agent status`

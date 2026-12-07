@@ -586,7 +586,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/pc_logs.rs`, `src/pc_updates.rs` | `server logs` and `server updates` on a Windows PC: the own log files of the PC, and whether a restart is needed |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |
 | `src/services.rs` | `server services`: what runs on a Linux server (systemd units, ports, fixed version commands, one fixed `docker ps`), schema `stonewave.services/1` |
-| `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`) |
+| `src/updates.rs`, `src/logs.rs`, `src/redact.rs`, `src/agent_shell.rs` | `server updates`; `server logs` and the log reader (journalctl allowlist, limits); the blacking out of secrets; the forced command `agent-shell` (`health`, `logs`, `services`) |
 | `src/setup.rs`, `src/realsys.rs`, `src/setup_flow.rs` | setup and revoke: steps, the real machine behind them, the screens |
 | `src/daemon.rs`, `src/tunnel.rs`, `src/relay.rs`, `src/health.rs` | `daemon`; the line to Wave; the server key, signing and frames; the health report |
 | `src/status.rs`, `src/pc_status.rs` | `stonewave status`; on a Windows PC the state of the PC (line, task, last report) |

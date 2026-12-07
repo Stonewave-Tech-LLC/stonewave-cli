@@ -22,12 +22,17 @@
 //!
 //! Everything goes through [`Probe`], so every rule is tested against made-up servers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
 use crate::doctor::{Probe, parse_euid};
 use crate::lang::Lang;
+
+/// At most this many items are listed, and at most this many `units` per item; what is cut is said under `not_collected`.
+const MAX_ITEMS: usize = 200;
+const MAX_UNITS: usize = 20;
 
 /// The schema name of the JSON. Changes that break readers get a new number.
 pub const SCHEMA: &str = "stonewave.services/1";
@@ -115,7 +120,8 @@ impl Kind {
             Kind::Nginx => Some(("nginx", &["-v"])),
             Kind::Caddy => Some(("caddy", &["version"])),
             Kind::Forgejo => Some(("forgejo", &["--version"])),
-            Kind::Postgres => Some(("psql", &["--version"])),
+            // `psql --version` would be the version of the client, not of the running server: no version is read
+            Kind::Postgres => None,
             Kind::Docker => Some(("docker", &["--version"])),
             Kind::KamalApp | Kind::DeployService => None,
         }
@@ -194,8 +200,8 @@ pub struct Item {
 pub struct Gap {
     pub what: &'static str,
     pub what_de: &'static str,
-    pub reason: &'static str,
-    pub reason_de: &'static str,
+    pub reason: Cow<'static, str>,
+    pub reason_de: Cow<'static, str>,
     pub needs: &'static str,
     pub needs_de: &'static str,
 }
@@ -239,7 +245,7 @@ fn image_without_registry(image: &str) -> Option<String> {
         && !rest.starts_with(['/', ':', '.', '-'])
         && rest
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '+'));
     ok.then(|| rest.to_owned())
 }
 
@@ -301,7 +307,13 @@ fn unit_kind(name: &str) -> Option<Kind> {
 }
 
 /// The units from `systemctl list-units --type=service --all`: name, and the state the columns say. `None` when systemctl gave nothing usable.
-fn read_units(p: &dyn Probe) -> Option<Vec<Unit>> {
+/// A unit name from the machine as far as it is needed to compare it: printable ASCII without spaces (systemd escapes such as `\x2d`
+/// are fine). Only names that match a fixed rule are ever printed, and those are plain.
+fn unit_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_graphic())
+}
+
+fn read_units(p: &dyn Probe) -> Option<(Vec<Unit>, usize)> {
     let out = p.run(
         "systemctl",
         &[
@@ -313,21 +325,27 @@ fn read_units(p: &dyn Probe) -> Option<Vec<Unit>> {
         ],
     )?;
     let mut units = Vec::new();
+    // lines that are not about a service at all (an error text), and rows about a service that could not be read
     let mut odd = false;
+    let mut dropped = 0usize;
     for l in out.lines().filter(|l| !l.trim().is_empty()) {
         // old systemd prints a bullet in front even with --plain
         let cols: Vec<&str> = l
             .split_whitespace()
             .filter(|t| !matches!(*t, "●" | "*"))
             .collect();
+        if !cols.first().is_some_and(|n| n.ends_with(".service")) {
+            odd = true;
+            continue;
+        }
         let (Some(name), Some(load), Some(active), Some(sub)) =
             (cols.first(), cols.get(1), cols.get(2), cols.get(3))
         else {
-            odd = true;
+            dropped += 1;
             continue;
         };
-        if !plain(name, 120, true) || !name.contains('.') {
-            odd = true;
+        if !unit_token(name) {
+            dropped += 1;
             continue;
         }
         if *load == "not-found" {
@@ -335,7 +353,7 @@ fn read_units(p: &dyn Probe) -> Option<Vec<Unit>> {
         }
         let state = match (*active, *sub) {
             ("failed", _) | (_, "auto-restart") => State::Failed,
-            ("active", _) => State::Running,
+            ("active" | "reloading", _) => State::Running,
             _ => State::Stopped,
         };
         units.push(Unit {
@@ -344,7 +362,7 @@ fn read_units(p: &dyn Probe) -> Option<Vec<Unit>> {
         });
     }
     // an error text is not a list
-    (!(odd && units.is_empty())).then_some(units)
+    (!(odd && units.is_empty() && dropped == 0)).then_some((units, dropped))
 }
 
 /// The installed service files that are not loaded right now (a stopped service often is not loaded). `None` when they could not be read.
@@ -359,17 +377,23 @@ fn read_unit_files(p: &dyn Probe) -> Option<Vec<String>> {
         ],
     )?;
     let mut names = Vec::new();
+    let mut odd = false;
     for l in out.lines().filter(|l| !l.trim().is_empty()) {
         let mut cols = l.split_whitespace().filter(|t| !matches!(*t, "●" | "*"));
         let (Some(name), Some(state)) = (cols.next(), cols.next()) else {
-            return None;
+            odd = true;
+            continue;
         };
-        if state != "masked" && !name.contains("@.") && plain(name, 120, true) && name.contains('.')
-        {
+        if !name.ends_with(".service") {
+            odd = true;
+            continue;
+        }
+        if state != "masked" && !name.contains("@.") && unit_token(name) {
             names.push(name.to_owned());
         }
     }
-    Some(names)
+    // an error text is not a list
+    (!(odd && names.is_empty())).then_some(names)
 }
 
 // ---------------------------------------------------------------- ports
@@ -447,33 +471,48 @@ fn container_state(s: &str) -> State {
 }
 
 /// The rows of `docker ps -a --format`. A row that is not eight tab separated fields, or whose name or image is not plain, is left out.
-/// Labels that are not plain are read as empty (so such a container is never taken for a Kamal app).
-fn parse_containers(text: &str) -> Vec<Container> {
-    text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            if f.len() != 8 || !plain(f[0], 128, false) {
-                return None;
+/// Labels that are not plain are read as empty (so such a container is never taken for a Kamal app); both are counted.
+///
+/// Returns the containers and how many rows (or labels) could not be read: the caller says so under `not_collected`.
+fn parse_containers(text: &str) -> (Vec<Container>, usize) {
+    let mut dropped = 0usize;
+    let mut out = Vec::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() != 8 || !plain(f[0], 128, false) {
+            dropped += 1;
+            continue;
+        }
+        let Some(image) = image_without_registry(f[1]) else {
+            dropped += 1;
+            continue;
+        };
+        let mut bad_label = false;
+        let mut label = |s: &str| {
+            if s.is_empty() || plain(s, 63, false) {
+                s.to_owned()
+            } else {
+                bad_label = true;
+                String::new()
             }
-            let label = |s: &str| {
-                if plain(s, 63, false) {
-                    s.to_owned()
-                } else {
-                    String::new()
-                }
-            };
-            Some(Container {
-                name: f[0].to_owned(),
-                image: image_without_registry(f[1])?,
-                state: container_state(f[2]),
-                service: label(f[3]),
-                role: label(f[4]),
-                destination: label(f[5]),
-                compose_project: label(f[6]),
-                compose_service: label(f[7]),
-            })
-        })
-        .collect()
+        };
+        let (service, role, destination) = (label(f[3]), label(f[4]), label(f[5]));
+        let (compose_project, compose_service) = (label(f[6]), label(f[7]));
+        if bad_label {
+            dropped += 1;
+        }
+        out.push(Container {
+            name: f[0].to_owned(),
+            image,
+            state: container_state(f[2]),
+            service,
+            role,
+            destination,
+            compose_project,
+            compose_service,
+        });
+    }
+    (out, dropped)
 }
 
 /// The container image kinds: the last part of the image name decides (`forgejo/forgejo:7` is Forgejo).
@@ -489,7 +528,7 @@ fn is_proxy(c: &Container) -> bool {
     c.name == "kamal-proxy" || image_base(&c.image) == "kamal-proxy"
 }
 
-fn worst(a: State, b: State) -> State {
+fn best_of(a: State, b: State) -> State {
     // running beats failed beats stopped: a rolling deploy has the old and the new container side by side
     let rank = |s: State| match s {
         State::Running => 2,
@@ -520,7 +559,7 @@ fn container_items(containers: &[Container]) -> Vec<Item> {
                 units: Vec::new(),
                 ports: BTreeMap::new(),
             });
-            item.state = worst(item.state, c.state);
+            item.state = best_of(item.state, c.state);
             item.units.push(unit);
             continue;
         }
@@ -557,24 +596,24 @@ fn docker_gap(ran: Option<&crate::doctor::Ran>) -> Gap {
         Some(r) if r.stderr.to_ascii_lowercase().contains("permission denied") => Gap {
             what: "docker",
             what_de: "Docker",
-            reason: "no access to the Docker socket",
-            reason_de: "kein Zugriff auf den Docker-Socket",
+            reason: "no access to the Docker socket".into(),
+            reason_de: "kein Zugriff auf den Docker-Socket".into(),
             needs: "root or docker group",
             needs_de: "root oder die Gruppe docker",
         },
         Some(_) => Gap {
             what: "docker",
             what_de: "Docker",
-            reason: "docker ps did not succeed",
-            reason_de: "docker ps ist nicht gelungen",
+            reason: "docker ps did not succeed".into(),
+            reason_de: "docker ps ist nicht gelungen".into(),
             needs: "a running Docker daemon that this user may reach (root or docker group)",
             needs_de: "ein laufender Docker-Dienst, den dieser Benutzer erreicht (root oder Gruppe docker)",
         },
         None => Gap {
             what: "docker",
             what_de: "Docker",
-            reason: "docker did not run",
-            reason_de: "docker lief nicht",
+            reason: "docker did not run".into(),
+            reason_de: "docker lief nicht".into(),
             needs: "the docker command on the PATH",
             needs_de: "der Befehl docker im PATH",
         },
@@ -589,18 +628,31 @@ pub fn collect(p: &dyn Probe) -> Report {
     let mut report = Report::default();
 
     // systemd: the units that are loaded, then the installed ones that are not loaded (those are stopped)
-    let Some(mut units) = read_units(p) else {
+    let Some((mut units, dropped_units)) = read_units(p) else {
         report.gaps.push(Gap {
             what: "systemd units",
             what_de: "systemd-Dienste",
-            reason: "systemctl did not run or gave no list (no systemd?)",
-            reason_de: "systemctl lief nicht oder gab keine Liste (kein systemd?)",
+            reason: "systemctl did not run or gave no list (no systemd?)".into(),
+            reason_de: "systemctl lief nicht oder gab keine Liste (kein systemd?)".into(),
             needs: "systemd",
             needs_de: "systemd",
         });
         return report;
     };
     report.systemd_read = true;
+    if dropped_units > 0 {
+        report.gaps.push(Gap {
+            what: "units",
+            what_de: "systemd-Dienste",
+            reason: format!("{dropped_units} unit rows could not be read").into(),
+            reason_de: format!(
+                "{dropped_units} Zeilen der Dienstliste konnten nicht gelesen werden"
+            )
+            .into(),
+            needs: "a look at the output of systemctl list-units",
+            needs_de: "ein Blick in die Ausgabe von systemctl list-units",
+        });
+    }
     match read_unit_files(p) {
         Some(files) => {
             let known: BTreeSet<String> = units.iter().map(|u| u.name.clone()).collect();
@@ -617,8 +669,8 @@ pub fn collect(p: &dyn Probe) -> Report {
         None => report.gaps.push(Gap {
             what: "installed but stopped services",
             what_de: "installierte, aber gestoppte Dienste",
-            reason: "systemctl list-unit-files gave no list",
-            reason_de: "systemctl list-unit-files gab keine Liste",
+            reason: "systemctl list-unit-files gave no list".into(),
+            reason_de: "systemctl list-unit-files gab keine Liste".into(),
             needs: "systemd",
             needs_de: "systemd",
         }),
@@ -673,14 +725,28 @@ pub fn collect(p: &dyn Probe) -> Report {
         let ran = p.run_checked("docker", &["ps", "-a", "--format", DOCKER_FORMAT]);
         match ran.as_ref().filter(|r| r.code == Some(0)) {
             Some(r) => {
-                let containers = parse_containers(&r.stdout);
+                let (containers, dropped) = parse_containers(&r.stdout);
+                if dropped > 0 && !containers.is_empty() {
+                    // some rows, or labels of rows, were not plain enough to be read: they are not "not there"
+                    report.gaps.push(Gap {
+                        what: "containers",
+                        what_de: "Container",
+                        reason: format!("{dropped} container rows or labels could not be read").into(),
+                        reason_de: format!(
+                            "{dropped} Zeilen oder Labels der Containerliste konnten nicht gelesen werden"
+                        )
+                        .into(),
+                        needs: "a look at the output of docker ps",
+                        needs_de: "ein Blick in die Ausgabe von docker ps",
+                    });
+                }
                 if containers.is_empty() && !r.stdout.trim().is_empty() {
                     // there was output, but none of it was a row we know: that is not "no containers"
                     report.gaps.push(Gap {
                         what: "docker",
                         what_de: "Docker",
-                        reason: "unexpected output from docker ps",
-                        reason_de: "unerwartete Ausgabe von docker ps",
+                        reason: "unexpected output from docker ps".into(),
+                        reason_de: "unerwartete Ausgabe von docker ps".into(),
                         needs: "a docker that understands --format with tabs",
                         needs_de: "ein Docker, das --format mit Tabulatoren versteht",
                     });
@@ -690,8 +756,8 @@ pub fn collect(p: &dyn Probe) -> Report {
                     report.gaps.push(Gap {
                         what: "ports of containers",
                         what_de: "Ports der Container",
-                        reason: "the fixed docker ps template reads only name, image, state and labels",
-                        reason_de: "die feste Vorlage von docker ps liest nur Name, Image, Zustand und Labels",
+                        reason: "the fixed docker ps template reads only name, image, state and labels".into(),
+                        reason_de: "die feste Vorlage von docker ps liest nur Name, Image, Zustand und Labels".into(),
                         needs: "nothing: not read on purpose",
                         needs_de: "nichts: absichtlich nicht gelesen",
                     });
@@ -710,20 +776,37 @@ pub fn collect(p: &dyn Probe) -> Report {
         .values()
         .filter(|i| i.id.starts_with("systemd:"))
         .count();
+    // an error text (no right, no such option) is not an empty list of ports
+    let listing = listing.filter(|t| {
+        let ok = t.trim().is_empty() || !parse_listeners(t).is_empty();
+        if !ok {
+            report.gaps.push(Gap {
+                what: "listening ports",
+                what_de: "lauschende Ports",
+                reason: "unexpected output from ss".into(),
+                reason_de: "unerwartete Ausgabe von ss".into(),
+                needs: "a working ss command (iproute2)",
+                needs_de: "ein funktionierender Befehl ss (iproute2)",
+            });
+        }
+        ok
+    });
+    let ss_failed_shown = report.gaps.iter().any(|g| g.what == "listening ports");
     match &listing {
+        None if ss_failed_shown => {}
         None => report.gaps.push(Gap {
             what: "listening ports",
             what_de: "lauschende Ports",
-            reason: "ss did not run",
-            reason_de: "ss lief nicht",
+            reason: "ss did not run".into(),
+            reason_de: "ss lief nicht".into(),
             needs: "the ss command (iproute2)",
             needs_de: "der Befehl ss (iproute2)",
         }),
         Some(_) if !root && systemd_items > 0 => report.gaps.push(Gap {
             what: "ports of services",
             what_de: "Ports der Dienste",
-            reason: "ss cannot name the process behind a port without root",
-            reason_de: "ss nennt ohne root nicht den Prozess hinter einem Port",
+            reason: "ss cannot name the process behind a port without root".into(),
+            reason_de: "ss nennt ohne root nicht den Prozess hinter einem Port".into(),
             needs: "root",
             needs_de: "root",
         }),
@@ -769,8 +852,8 @@ pub fn collect(p: &dyn Probe) -> Report {
             report.gaps.push(Gap {
                 what: "ports of services",
                 what_de: "Ports der Dienste",
-                reason: "more than one running instance of the same product: the process name does not tell them apart",
-                reason_de: "mehrere laufende Instanzen desselben Produkts: Der Prozessname unterscheidet sie nicht",
+                reason: "more than one running instance of the same product: the process name does not tell them apart".into(),
+                reason_de: "mehrere laufende Instanzen desselben Produkts: Der Prozessname unterscheidet sie nicht".into(),
                 needs: "nothing: not told apart on purpose",
                 needs_de: "nichts: absichtlich nicht unterschieden",
             });
@@ -778,6 +861,39 @@ pub fn collect(p: &dyn Probe) -> Report {
     }
 
     report.items = items.into_values().collect();
+    // a fixed size: a host with thousands of containers does not make a huge reply, and the cut is said
+    if report.items.len() > MAX_ITEMS {
+        report.items.truncate(MAX_ITEMS);
+        report.gaps.push(Gap {
+            what: "services",
+            what_de: "Dienste",
+            reason: format!("more than {MAX_ITEMS} services were found: the rest is not listed")
+                .into(),
+            reason_de: format!(
+                "mehr als {MAX_ITEMS} Dienste gefunden: der Rest steht nicht in der Liste"
+            )
+            .into(),
+            needs: "nothing: cut on purpose",
+            needs_de: "nichts: absichtlich gekürzt",
+        });
+    }
+    if report.items.iter().any(|i| i.units.len() > MAX_UNITS) {
+        for i in &mut report.items {
+            i.units.truncate(MAX_UNITS);
+        }
+        report.gaps.push(Gap {
+            what: "units of services",
+            what_de: "Einheiten der Dienste",
+            reason: format!("some services have more than {MAX_UNITS} units: the rest is not listed")
+                .into(),
+            reason_de: format!(
+                "einige Dienste haben mehr als {MAX_UNITS} Einheiten: der Rest steht nicht in der Liste"
+            )
+            .into(),
+            needs: "nothing: cut on purpose",
+            needs_de: "nichts: absichtlich gekürzt",
+        });
+    }
     report
 }
 
@@ -880,7 +996,7 @@ pub fn to_text(r: &Report, lang: Lang) -> String {
             out.push_str(&format!(
                 "  {}: {} ({}: {})\n",
                 lang.pick(g.what_de, g.what),
-                lang.pick(g.reason_de, g.reason),
+                lang.pick(&*g.reason_de, &*g.reason),
                 lang.pick("nötig", "needs"),
                 lang.pick(g.needs_de, g.needs)
             ));
@@ -1093,7 +1209,8 @@ mod tests {
         assert_eq!(ports_of(f), [(3000, "local")]);
         let db = item(&r, "systemd:postgresql@16-main.service");
         assert_eq!(db.kind, Kind::Postgres);
-        assert_eq!(db.version.as_deref(), Some("16.2"));
+        // `psql --version` is the client, not the server: no version for a database
+        assert_eq!(db.version, None);
         assert_eq!(ports_of(db), [(5432, "local")]);
     }
 
@@ -1483,6 +1600,155 @@ mod tests {
     }
 
     #[test]
+    fn rows_that_cannot_be_read_are_counted_and_said_never_dropped_silently() {
+        // a `+` in a tag is fine; a tab in a label, a bad name and a bad image are counted
+        let out = [
+            row(
+                "app-1-web-abc",
+                "sam/app-1:1.0+build7",
+                "running",
+                ["app-1", "web", "", "", ""],
+            ),
+            row(
+                "kamal-proxy",
+                "basecamp/kamal-proxy:v0.8",
+                "running",
+                ["", "", "", "", ""],
+            ),
+            "bad name!	postgres:16	running					
+"
+            .to_owned(),
+            "x-1	bad image	running					
+"
+            .to_owned(),
+            "x-2	postgres:16	running	a	b
+"
+            .to_owned(),
+            row(
+                "x-3",
+                "postgres:16",
+                "running",
+                ["not plain!", "web", "", "", ""],
+            ),
+        ]
+        .concat();
+        let r = collect(&docker_server().docker_says(&out));
+        assert!(
+            r.items.iter().any(|i| i.id == "kamal:app-1:web"),
+            "the + tag is read"
+        );
+        let g = r
+            .gaps
+            .iter()
+            .find(|g| g.what == "containers")
+            .expect("a gap");
+        assert_eq!(g.reason, "4 container rows or labels could not be read");
+        // the same for units
+        let units = format!(
+            "{}{}",
+            unit_line("caddy.service", "active", "running"),
+            "caddy2.service loaded
+"
+        );
+        let r = collect(&Fake::default().user().units(&units).cmd(SS_PLAIN, ""));
+        let g = r.gaps.iter().find(|g| g.what == "units").expect("a gap");
+        assert_eq!(g.reason, "1 unit rows could not be read");
+        // a unit with a systemd escape is not a loss
+        let units = unit_line(
+            "systemd-fsck@dev-disk-by\x2duuid-1.service",
+            "active",
+            "exited",
+        );
+        let r = collect(&Fake::default().user().units(&units).cmd(SS_PLAIN, ""));
+        assert!(r.gaps.is_empty(), "{:?}", r.gaps);
+    }
+
+    #[test]
+    fn a_failing_ss_or_unit_file_list_is_a_gap_not_an_empty_list() {
+        let units = unit_line("caddy.service", "active", "running");
+        let p = Fake::default()
+            .root()
+            .cmd(UNITS, &units)
+            .cmd(
+                FILES,
+                "Failed to connect to bus: No such file or directory
+",
+            )
+            .cmd(
+                SS,
+                "Error: permission problem talking to netlink
+",
+            );
+        let r = collect(&p);
+        assert!(
+            r.gaps
+                .iter()
+                .any(|g| g.what == "installed but stopped services")
+        );
+        assert!(
+            r.gaps
+                .iter()
+                .any(|g| g.what == "listening ports" && g.reason == "unexpected output from ss")
+        );
+        assert_eq!(
+            r.gaps
+                .iter()
+                .filter(|g| g.what == "listening ports")
+                .count(),
+            1
+        );
+        assert_eq!(r.items.len(), 1);
+    }
+
+    #[test]
+    fn a_reloading_unit_is_running() {
+        let p = Fake::default()
+            .user()
+            .units(&unit_line("nginx.service", "reloading", "reload"))
+            .cmd(SS_PLAIN, "");
+        assert_eq!(
+            item(&collect(&p), "systemd:nginx.service").state,
+            State::Running
+        );
+    }
+
+    #[test]
+    fn the_list_has_a_fixed_size_and_the_cut_is_said() {
+        // many old containers of one Kamal app: the units are cut
+        let mut out = row(
+            "kamal-proxy",
+            "basecamp/kamal-proxy:v0.8",
+            "running",
+            ["", "", "", "", ""],
+        );
+        for n in 0..30 {
+            out.push_str(&row(
+                &format!("app-1-web-{n}"),
+                "sam/app-1:x",
+                "exited",
+                ["app-1", "web", "", "", ""],
+            ));
+        }
+        let r = collect(&docker_server().docker_says(&out));
+        assert!(r.items.iter().all(|i| i.units.len() <= MAX_UNITS));
+        assert_eq!(item(&r, "kamal:app-1:web").units.len(), MAX_UNITS);
+        assert!(r.gaps.iter().any(|g| g.what == "units of services"));
+        // many databases: the items are cut
+        let mut out = String::new();
+        for n in 0..(MAX_ITEMS + 5) {
+            out.push_str(&row(
+                &format!("db-{n}"),
+                "postgres:16",
+                "running",
+                ["", "", "", "", ""],
+            ));
+        }
+        let r = collect(&docker_server().docker_says(&out));
+        assert_eq!(r.items.len(), MAX_ITEMS);
+        assert!(r.gaps.iter().any(|g| g.what == "services"));
+    }
+
+    #[test]
     fn the_reserved_kind_has_no_rule_and_the_names_are_the_agreed_ones() {
         let names: Vec<&str> = Kind::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(
@@ -1503,7 +1769,7 @@ mod tests {
         assert!(r.items.iter().all(|i| i.kind != Kind::DeployService));
         for unit in [
             "deploy.service",
-            "ship.service",
+            "release.service",
             "stonewaved.service",
             "app-deploy.service",
         ] {
