@@ -91,8 +91,10 @@ fn the_page_at_80x24_signed_in_german() {
     let r = on_page(Ok(sample()), Lang::De);
     let t = text(&r, 80, 24, ColorMode::None);
     assert_fits(&t, 80, 24);
+    let ver = format!("v{}", crate::VERSION);
+    let header = format!("  ≈ stonewave  {} · Konto", ver);
     let want = [
-        "  ≈ stonewave  v0.6.0 · Konto",
+        header.as_str(),
         "",
         "  ● Konto",
         "  ",
@@ -124,8 +126,10 @@ fn the_page_at_60x16_keeps_the_facts_the_three_entries_and_the_link() {
     let r = on_page(Ok(sample()), Lang::De);
     let t = text(&r, 60, 16, ColorMode::None);
     assert_fits(&t, 60, 16);
+    let ver = format!("v{}", crate::VERSION);
+    let header = format!("  ≈ stonewave  {} · Konto", ver);
     let want = [
-        "  ≈ stonewave  v0.6.0 · Konto",
+        header.as_str(),
         "",
         "  ● Konto",
         "  ",
