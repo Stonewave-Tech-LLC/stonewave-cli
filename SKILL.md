@@ -28,6 +28,9 @@ stonewave status --json --no-input
 stonewave doctor --json --no-input
 stonewave server logs --json --no-input
 stonewave server services --json --no-input
+stonewave module list --json --no-input
+stonewave module check web --param domain=app.example.com --json --no-input   # Linux servers only
+stonewave module plan web --param domain=app.example.com --json --no-input   # Linux servers only
 stonewave update --check --json --no-input
 stonewave agent status --json --no-input
 ```
@@ -35,6 +38,7 @@ stonewave agent status --json --no-input
 - `actions` lists everything the CLI does and who may do it. Start here when unsure.
 - `whoami`, `fleet`, `company show` use your own key. In agent mode they answer with `/2` schemas.
 - `server services` lists what runs on a Linux server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker) and says under `not_collected` what it could not read; it exits 4 on anything that is not a Linux server.
+- `module list|check|plan` read template modules (for example `web`, a Caddy web server): what the module sets up, whether each step is already in place (`ok`, `missing`, `differs`, `not_collected`) and a plan with a stable `plan_hash`. They only read; there is no `apply` yet. `check` and `plan` exit 4 on anything that is not a Linux server.
 - `actions --json` has a `server_operations` list: the named operations the agent SSH of a server accepts (class, arguments, principals). Today only `health`, `services` and `logs` run; the others answer "not available in this build".
 - `status`, `doctor`, `server logs` and `update --check` read this computer. `status`, `doctor` and `server logs` exit 4 on a Mac (their own object with `"applicable": false`).
 

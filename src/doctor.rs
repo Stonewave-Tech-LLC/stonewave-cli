@@ -74,6 +74,17 @@ impl Check {
     }
 }
 
+/// What [`Probe::presence`] found out about a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// There is something at the path (a link counts, also a dangling one: reading it is a different question).
+    Present,
+    /// The system says there is no such path.
+    Absent,
+    /// It could not be looked at (permission denied on the way, or another error): not "absent".
+    Unknown,
+}
+
 /// What a command printed, kept apart, with how it ended (`None`: killed or not a normal exit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ran {
@@ -86,6 +97,15 @@ pub struct Ran {
 pub trait Probe: Sync {
     fn read(&self, path: &str) -> Option<String>;
     fn exists(&self, path: &str) -> bool;
+    /// Like `exists`, but tells "there is no such path" from "this could not be looked at" (no right to enter a folder on the way).
+    /// `exists` is false in both cases. A made-up server without its own answer gives `Present` or `Absent` from `exists`.
+    fn presence(&self, path: &str) -> Presence {
+        if self.exists(path) {
+            Presence::Present
+        } else {
+            Presence::Absent
+        }
+    }
     /// Output (stdout, else stderr) of a command, or None if it could not run in time.
     fn run(&self, cmd: &str, args: &[&str]) -> Option<String>;
     /// Like `run`, for commands that may take longer (a package list, a disk that has to answer).
@@ -160,6 +180,14 @@ impl Probe for System {
 
     fn exists(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
+    }
+
+    fn presence(&self, path: &str) -> Presence {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Presence::Present,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Presence::Absent,
+            Err(_) => Presence::Unknown,
+        }
     }
 
     fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {

@@ -415,6 +415,46 @@ pub static ACTIONS: &[Action] = &[
     )
     .free(),
     Action::new(
+        "this_computer.module_list",
+        A::ThisComputer,
+        "Alle Vorlagen-Module auflisten",
+        "List template modules",
+        &["module", "list", "--json"],
+        Some(crate::templates::LIST_SCHEMA),
+        ALL,
+        N::None,
+    )
+    .free(),
+    Action::new(
+        "this_computer.module_check",
+        A::ThisComputer,
+        "Vorlage mit Server vergleichen",
+        "Check a template module",
+        &["module", "check", "web", "--json"],
+        Some(crate::templates::CHECK_SCHEMA),
+        LINUX,
+        N::None,
+    )
+    .free(),
+    Action::new(
+        "this_computer.module_plan",
+        A::ThisComputer,
+        "Plan einer Vorlage zeigen",
+        "Show a template plan",
+        &[
+            "module",
+            "plan",
+            "web",
+            "--param",
+            "domain=example.com",
+            "--json",
+        ],
+        Some(crate::templates::PLAN_SCHEMA),
+        LINUX,
+        N::None,
+    )
+    .free(),
+    Action::new(
         "this_computer.logs",
         A::ThisComputer,
         "Letzte Protokollzeilen ansehen",
@@ -673,6 +713,9 @@ pub const AGENT_FREE: &[&str] = &[
     "this_computer.health",
     "this_computer.updates",
     "this_computer.services",
+    "this_computer.module_list",
+    "this_computer.module_check",
+    "this_computer.module_plan",
     "this_computer.logs",
     "this_computer.update_check",
     "agents.list",
