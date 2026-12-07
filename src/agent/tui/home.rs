@@ -52,7 +52,12 @@ pub fn visible_areas(os: Os, root: bool) -> Vec<Area> {
 pub fn area_actions(area: Area, os: Os) -> Vec<&'static Action> {
     ACTIONS
         .iter()
-        .filter(|a| a.area == area && a.state == ActionState::Available && on_this_system(a, os))
+        .filter(|a| {
+            a.area == area
+                && a.state == ActionState::Available
+                && a.in_menu
+                && on_this_system(a, os)
+        })
         .collect()
 }
 
@@ -636,7 +641,7 @@ pub fn search(snap: &Snapshot, query: &str, lang: Lang) -> Vec<Hit> {
     let all = query.trim().is_empty();
     ACTIONS
         .iter()
-        .filter(|a| areas.contains(&a.area) && on_this_system(a, snap.os))
+        .filter(|a| areas.contains(&a.area) && a.in_menu && on_this_system(a, snap.os))
         .filter_map(|a| {
             let command = if a.argv.is_empty() {
                 String::new()

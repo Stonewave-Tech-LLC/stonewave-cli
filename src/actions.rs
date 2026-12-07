@@ -185,6 +185,9 @@ pub struct Action {
     pub agent_self: bool,
     /// A confirmation comes before it acts. Where the command itself does not ask (`logout`, `update`), the menu asks; the command line does not.
     pub risky: bool,
+    /// Whether the full-screen menu lists it. The `admin` commands do not: they ask for a passphrase on the terminal, and no menu page may stand
+    /// between a person and that question. They are still in `actions --json` and in the search of `actions`.
+    pub in_menu: bool,
     pub state: State,
 }
 
@@ -214,6 +217,7 @@ impl Action {
             human_only: true,
             agent_self: false,
             risky: false,
+            in_menu: true,
             state: State::Available,
         }
     }
@@ -240,6 +244,12 @@ impl Action {
     /// Read with the agent's own key in agent mode; the id must also be in `OWN_KEY_READS` (a test checks it).
     const fn own_key(mut self) -> Action {
         self.agent_self = true;
+        self
+    }
+
+    /// Not listed by the full-screen menu (the command is typed in a terminal).
+    const fn not_in_menu(mut self) -> Action {
+        self.in_menu = false;
         self
     }
 
@@ -507,7 +517,8 @@ pub static ACTIONS: &[Action] = &[
         Some(crate::admin::INIT_SCHEMA),
         ALL,
         N::None,
-    ),
+    )
+    .not_in_menu(),
     Action::new(
         "this_computer.admin_sign",
         A::ThisComputer,
@@ -527,7 +538,8 @@ pub static ACTIONS: &[Action] = &[
         Some(crate::admin::SIGN_SCHEMA),
         ALL,
         N::None,
-    ),
+    )
+    .not_in_menu(),
     Action::new(
         "this_computer.admin_trust",
         A::ThisComputer,
@@ -538,6 +550,7 @@ pub static ACTIONS: &[Action] = &[
         LINUX,
         N::Root,
     )
+    .not_in_menu()
     .risky(),
     Action::new(
         "this_computer.admin_untrust",
@@ -549,6 +562,7 @@ pub static ACTIONS: &[Action] = &[
         LINUX,
         N::Root,
     )
+    .not_in_menu()
     .risky(),
     Action::new(
         "this_computer.admin_list",
@@ -559,7 +573,8 @@ pub static ACTIONS: &[Action] = &[
         Some(crate::admin_server::LIST_SCHEMA),
         LINUX,
         N::Root,
-    ),
+    )
+    .not_in_menu(),
     Action::new(
         "this_computer.admin_revoke_cert",
         A::ThisComputer,
@@ -577,6 +592,7 @@ pub static ACTIONS: &[Action] = &[
         LINUX,
         N::Root,
     )
+    .not_in_menu()
     .risky(),
     Action::new(
         "this_computer.logs",
@@ -1275,7 +1291,16 @@ mod tests {
             // the server parts are for a Linux server only; the two on the admin's PC for every system
             assert_eq!(a.platforms.len(), if root { 1 } else { 3 }, "{id}");
             assert!(human_only_reason(id).is_some(), "{id}");
+            // a passphrase is asked on the terminal: no page of the full-screen menu stands in front of it
+            assert!(!a.in_menu, "{id}");
         }
+        assert!(
+            ACTIONS
+                .iter()
+                .filter(|a| !a.id.starts_with("this_computer.admin_"))
+                .all(|a| a.in_menu),
+            "only the admin actions are left out of the menu"
+        );
     }
 
     #[test]
