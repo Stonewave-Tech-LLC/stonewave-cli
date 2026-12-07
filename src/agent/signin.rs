@@ -12,7 +12,13 @@ use std::process::ExitCode;
 
 use serde_json::{Value, json};
 
+mod account;
 mod fleet;
+#[cfg(test)]
+pub use account::Subscription;
+pub use account::{AccountErr, AccountView, account_result, account_rows, read_account};
+#[cfg(test)]
+pub use account::{account_json, account_text};
 #[cfg(test)]
 pub use fleet::{Approval, FleetAgent};
 pub use fleet::{
@@ -908,16 +914,17 @@ pub fn company_text(c: &CompanyView, lang: Lang) -> String {
 
 /// The help in German, the language of the program unless `--lang en` is given. Same commands, options and exit codes as [`HELP_EN`].
 const HELP_DE: &str = "\
-Aufruf: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
+Aufruf: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json] | account [--json]
 
   login             Einmal mit deinem Stonewave-Konto anmelden (der Browser öffnet sich, die vier Wörter bleiben auf dem Bildschirm)
   logout            Die Anmeldung von diesem Computer löschen und im Konto beenden
   whoami            Wer du bist und in welcher Firma: `--json` gibt {schema: \"stonewave.whoami/1\", person, company, expires_at} aus
   company show      Name, Mitglieder, Module und Einheiten deiner Firma: `--json` gibt `stonewave.company/1` aus
   fleet             Die Agenten, die du sehen darfst (Art, wie es ihnen geht, woran sie arbeiten), und die offenen Freigaben, nur lesen: `--json` gibt `stonewave.fleet/1` aus. Freigaben werden in Wave entschieden, nie hier
+  account           Dein Konto: Name, Firma, Plan, gültig bis, und die Adresse des Konto-Portals (der Browser wird nie geöffnet): `--json` gibt `stonewave.account/1` aus
 
 Die Anmeldung liegt nur im Schlüsselbund dieses Computers (nie in einer Datei oder der Umgebung). Ohne Schlüsselbund wird nichts gemerkt,
-und du meldest dich bei jedem Aufruf neu an. Optionen: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet), --lang <de|en>.
+und du meldest dich bei jedem Aufruf neu an. Optionen: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet, account), --lang <de|en>.
 Exit-Codes: 0 erledigt, 1 nicht angemeldet oder Wave hat nein gesagt (ein Satz auf stderr), 2 falscher Aufruf.
 
 Agenten-Modus: Mit `--agent <Name>`, `--key-env <NAME>` oder WAVE_AGENT_KEY in der Umgebung (so startet `stonewave agent run` ein Programm) benutzt die CLI
@@ -927,16 +934,17 @@ Agenten noch nicht sagt (etwa die Zahl der Mitglieder), steht als „noch nicht 
 ";
 
 const HELP_EN: &str = "\
-Usage: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json]
+Usage: stonewave login | logout | whoami [--json] | company show [--json] | fleet [--json] | account [--json]
 
   login             Sign in once with your Stonewave account (the browser opens, the four words stay on the screen)
   logout            Delete the sign-in from this computer and end it in the account
   whoami            Who you are and which company: `--json` prints {schema: \"stonewave.whoami/1\", person, company, expires_at}
   company show      Name, members, modules and units of your company: `--json` prints `stonewave.company/1`
   fleet             The agents you may see (kind, how they are, what they work on) and the open approvals, read only: `--json` prints `stonewave.fleet/1`. Approvals are decided in Wave, never here
+  account           Your account: name, company, plan, valid until, and the address of the account portal (the browser is never opened): `--json` prints `stonewave.account/1`
 
 The sign-in lives only in the keychain of this computer (never in a file or the environment). Without a keychain nothing is kept and
-you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet), --lang <de|en>.
+you sign in for each call. Options: --account <url>, --wave <url>, --no-browser, --json (whoami, company show, fleet, account), --lang <de|en>.
 Exit codes: 0 done, 1 not signed in or Wave said no (one sentence on stderr), 2 wrong command line.
 
 Agent mode: with `--agent <name>`, `--key-env <NAME>` or WAVE_AGENT_KEY in the environment (which is how `stonewave agent run` starts a program) the CLI uses only
@@ -967,6 +975,7 @@ enum Cmd {
     Whoami,
     CompanyShow,
     Fleet,
+    Account,
     Help,
 }
 
@@ -1022,6 +1031,7 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         ["logout"] => Cmd::Logout,
         ["whoami"] => Cmd::Whoami,
         ["fleet"] => Cmd::Fleet,
+        ["account"] => Cmd::Account,
         ["company", "show"] => Cmd::CompanyShow,
         ["company"] => {
             return Err(lang
@@ -1040,11 +1050,16 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 .into());
         }
     };
-    if a.json && !matches!(a.cmd, Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet) {
+    if a.json
+        && !matches!(
+            a.cmd,
+            Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet | Cmd::Account
+        )
+    {
         return Err(lang
             .pick(
-                "--json geht nur mit whoami, company show und fleet",
-                "--json only works with whoami, company show and fleet",
+                "--json geht nur mit whoami, company show, fleet und account",
+                "--json only works with whoami, company show, fleet and account",
             )
             .into());
     }
@@ -1149,7 +1164,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
             Cmd::Login => login(&ctx, ui, &vault, &opts),
             _ => logout(&ctx, ui, &vault),
         }),
-        Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet => {
+        Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet | Cmd::Account => {
             let reader = Reader {
                 ctx: &ctx,
                 vault: &vault,
@@ -1186,6 +1201,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                             }
                         })
                         .map_err(|e| e.sentence_in(lang)),
+                    Cmd::Account => account_result(reader.account(ui), args.json, lang),
                     _ => reader.company(ui).map(|c| {
                         if args.json {
                             format!("{}\n", company_json(&c))

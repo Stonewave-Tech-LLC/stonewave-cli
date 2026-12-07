@@ -9,6 +9,7 @@ use crate::banner;
 use crate::style::{ColorMode, pal};
 use crate::ui::{MARGIN, wave_spinner};
 
+use super::model::AccountState;
 use super::model::{
     Add, AddStep, AgentRow, App, AreaItem, Confirm, Kind, Level, Mode, Screen, Snapshot, Step,
     WAYS, Wizard, agent_actions, connect_engines, engine_choosable, engine_note, engine_rows,
@@ -315,7 +316,7 @@ fn render_page(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<Strin
 
     // header
     // every page below the home page has one quiet line
-    lines.push(banner::compact(m, &page_name(app.top())));
+    lines.push(banner::compact(m, &page_name(app.top(), app.lang)));
     lines.push(String::new());
     let header = lines.len();
 
@@ -360,13 +361,13 @@ fn render_page(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<Strin
 }
 
 /// The short name of a page for the one-line header ("stonewave · Agenten").
-fn page_name(screen: &Screen) -> String {
+fn page_name(screen: &Screen, lang: Lang) -> String {
     match screen {
         Screen::Start { .. } | Screen::Detail { .. } => "Menü".to_owned(),
         Screen::Area { area, .. } => area.label(Lang::De).to_owned(),
         Screen::Server { .. } | Screen::Report(_) => words::AREA_SERVER.to_owned(),
         Screen::Info(area) => area.label(Lang::De).to_owned(),
-        Screen::Account { .. } => words::AREA_SIGN_IN.to_owned(),
+        Screen::Account { .. } => lang.pick("Konto", "Account").to_owned(),
         Screen::Fleet { .. } => words::AREA_FLEET.to_owned(),
         Screen::Tool { .. } => words::AREA_TOOL.to_owned(),
         Screen::Main { .. } | Screen::Agent { .. } | Screen::Wizard(_) | Screen::Add(_) => {
@@ -383,7 +384,7 @@ fn screen_body(app: &App, p: &P, rows: usize) -> (Vec<String>, &'static str) {
         Screen::Area { area, cursor } => area_screen(app, p, *area, *cursor),
         Screen::Server { cursor } => server_screen(app, p, *cursor),
         Screen::Info(area) => info_screen(app, p, *area),
-        Screen::Account { cursor } => account_screen(app, p, *cursor),
+        Screen::Account { cursor } => account_screen(app, p, *cursor, rows),
         Screen::Fleet { cursor, link } => fleet_screen(app, p, *cursor, link.as_deref(), rows),
         Screen::Tool { cursor } => tool_screen(app, p, *cursor),
         Screen::Report(r) => report_screen(p, r, rows),
@@ -765,23 +766,78 @@ fn fleet_screen(
     )
 }
 
-fn account_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {
-    let mut o = vec![p.heading(words::AREA_SIGN_IN), String::new()];
-    if let State::SignedIn(i) = &app.snap.sign_in {
-        o.push(p.kv("Person", &i.person));
-        o.push(p.kv("Firma", &i.company));
-        if !i.expires_at.is_empty() {
-            o.push(p.kv("Gültig bis", &crate::agent::timefmt::date_of(&i.expires_at)));
+fn account_screen(app: &App, p: &P, cursor: usize, rows: usize) -> (Vec<String>, &'static str) {
+    let lang = app.lang;
+    let mut o = vec![p.heading(lang.pick("Konto", "Account")), String::new()];
+    let mut failed = false;
+    match &app.account {
+        AccountState::Loaded(a) => {
+            for (k, v) in crate::agent::signin::account_rows(a, lang) {
+                o.push(p.kv(k, &v));
+            }
+        }
+        state => {
+            // the facts of the sign-in are known at once; the plan and the end date come from the account
+            if let State::SignedIn(i) = &app.snap.sign_in {
+                o.push(p.kv("Person", &i.person));
+                o.push(p.kv(lang.pick("Firma", "Company"), &i.company));
+            }
+            match state {
+                AccountState::Failed(e) => {
+                    failed = true;
+                    o.extend(p.paragraph(&e.sentence(lang)));
+                }
+                AccountState::Slow => o.push(p.grey(lang.pick(
+                    "Das Konto antwortet langsam. Es wird weiter gelesen …",
+                    "The account is slow to answer. Still reading …",
+                ))),
+                _ => {
+                    o.push(p.grey(lang.pick("Dein Konto wird gelesen …", "Reading your account …")))
+                }
+            }
         }
     }
+    if let State::SignedIn(i) = &app.snap.sign_in
+        && !i.expires_at.is_empty()
+        && rows >= 14
+    {
+        o.push(p.kv(
+            lang.pick("Anmeldung", "Sign-in"),
+            &format!(
+                "{} {}",
+                lang.pick("bis", "until"),
+                crate::agent::timefmt::date_of(&i.expires_at)
+            ),
+        ));
+    }
     o.push(String::new());
-    o.push(p.row(cursor == 0, words::SIGN_IN_AGAIN));
-    o.push(p.row(cursor == 1, words::SIGN_OUT));
-    o.push(String::new());
-    o.extend(p.note(
-        "Die Anmeldung liegt nur im Schlüsselbund dieses Computers. Als Befehl: stonewave logout",
+    o.push(p.row(
+        cursor == 0,
+        lang.pick("Im Browser öffnen", "Open in the browser"),
     ));
-    (o, words::HINT_PICK_BACK)
+    o.push(p.row(
+        cursor == 1,
+        lang.pick(words::SIGN_IN_AGAIN, "Sign in again"),
+    ));
+    o.push(p.row(cursor == 2, lang.pick(words::SIGN_OUT, "Sign out …")));
+    if rows >= 12
+        && let Some(url) = app.portal_url()
+    {
+        o.push(String::new());
+        o.push(p.grey(&url));
+    }
+    let hint = if failed {
+        lang.pick(
+            "↑↓ wählen · Enter · r neu lesen · Esc zurück",
+            "↑↓ select · Enter · r read again · Esc back",
+        )
+    } else {
+        lang.pick(
+            "↑↓ wählen · Enter öffnen · Esc oder q zurück",
+            "↑↓ select · Enter open · Esc or q back",
+        )
+    };
+    (o, hint)
 }
 
 fn tool_screen(app: &App, p: &P, cursor: usize) -> (Vec<String>, &'static str) {

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use super::model::*;
 use super::profile::{self, Profile};
-use super::reads::{CaptureJob, FleetJob, Reads, RoomsJob};
+use super::reads::{AccountJob, CaptureJob, FleetJob, Reads, RoomsJob};
 use super::service::ServiceState;
 use super::{Console, World, pump, run_effects, view};
 use crate::agent::dirs::Os;
@@ -87,6 +87,9 @@ struct Fake {
     login_makes: Option<crate::agent::signin::Info>,
     /// What the next read of the fleet answers (nothing set: the server does not have it yet).
     fleet_answer: Option<Result<crate::agent::signin::FleetView, crate::agent::signin::FleetErr>>,
+    /// What the next read of the account page answers (nothing set: the account cannot be reached).
+    account_answer:
+        Option<Result<crate::agent::signin::AccountView, crate::agent::signin::AccountErr>>,
     /// The links the menu asked to open.
     opened: Vec<String>,
     /// A slow Wave: the next read of each kind waits for a message here (or for ten seconds) before it answers.
@@ -258,6 +261,15 @@ impl World for Fake {
         })
     }
 
+    fn account_job(&mut self, lang: crate::lang::Lang) -> AccountJob {
+        self.log.push(format!("account {}", lang.pick("de", "en")));
+        let answer = self
+            .account_answer
+            .clone()
+            .unwrap_or(Err(crate::agent::signin::AccountErr::Network));
+        Box::new(move || answer)
+    }
+
     fn open_link(&mut self, url: &str) -> bool {
         self.log.push(format!("open {url}"));
         self.opened.push(url.to_owned());
@@ -422,7 +434,8 @@ impl Rig {
         self.world
             .log
             .iter()
-            .filter(|l| *l != "snapshot")
+            // the reads beside the menu (the account page) are not commands
+            .filter(|l| *l != "snapshot" && !l.starts_with("account "))
             .cloned()
             .collect()
     }
@@ -2915,13 +2928,14 @@ fn signed_in_the_sign_in_page_offers_signing_in_again_and_a_question_before_sign
         "Sam",
         "Example Co",
         "2099-01-01",
+        "Im Browser öffnen",
         "Neu anmelden",
         "Abmelden …",
     ] {
         assert!(screen.contains(t), "{t}: {screen}");
     }
     // Abmelden: a question, and Enter on the default is a no
-    r.press(Key::Down).press(E);
+    r.press(Key::Down).press(Key::Down).press(E);
     assert!(matches!(r.app.top(), Screen::Confirm(_)));
     r.press(E);
     assert!(r.calls().is_empty());
@@ -4374,3 +4388,6 @@ fn a_failing_preview_that_is_not_not_here_still_says_so() {
 
 #[path = "home_tests.rs"]
 mod home_tests;
+
+#[path = "account_tests.rs"]
+mod account_tests;

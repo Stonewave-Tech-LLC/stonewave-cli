@@ -348,6 +348,16 @@ pub static ACTIONS: &[Action] = &[
         N::SignIn,
     )
     .own_key(),
+    Action::new(
+        "account.show",
+        A::Account,
+        "Konto, Plan und Abo zeigen",
+        "Show account, plan and subscription",
+        &["account", "--json"],
+        Some("stonewave.account/1"),
+        ALL,
+        N::SignIn,
+    ),
     // ---- this computer
     Action::new(
         "this_computer.status",
@@ -757,6 +767,8 @@ pub const HUMAN_ONLY: &[(&str, Reason)] = &[
     // These three read with the person's own sign-in, which is never handed to an agent. An agent reads with its own key (a later change).
     ("account.whoami", Group(G::SignInSecurity)),
     ("account.company", Group(G::SignInSecurity)),
+    // The plan and the end date of a subscription are billing facts of the person; they come from the person's own sign-in and have no agent twin.
+    ("account.show", Group(G::TeamCompanyBilling)),
     ("agents.fleet", Group(G::SignInSecurity)),
     // Connecting a machine asks a person to confirm in the browser, and enrols the machine in the company.
     ("this_computer.connect_server", Group(G::SignInSecurity)),
@@ -1236,7 +1248,15 @@ mod tests {
     fn is_other_parser(first: &str) -> bool {
         matches!(
             first,
-            "agent" | "update" | "login" | "logout" | "whoami" | "company" | "fleet" | "actions"
+            "agent"
+                | "update"
+                | "login"
+                | "logout"
+                | "whoami"
+                | "company"
+                | "fleet"
+                | "account"
+                | "actions"
         )
     }
 
@@ -1368,7 +1388,7 @@ Options:",
                 }
                 "agent" => crate::agent::cli::parse(&raw[1..], Lang::En).is_ok(),
                 "update" => crate::update::accepts(&raw[1..]),
-                "login" | "logout" | "whoami" | "company" | "fleet" => {
+                "login" | "logout" | "whoami" | "company" | "fleet" | "account" => {
                     crate::agent::signin::accepts(&raw)
                 }
                 "actions" => accepts(&raw[1..]),

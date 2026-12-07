@@ -119,11 +119,12 @@ The commands that are for people only today are these. The test compares the lis
 
 <!-- human-only:start -->
 - Sign-in and own security: `account.login`, `account.logout`, `this_computer.connect_server`, `this_computer.connect_pc`, `agents.connect`, `agents.rotate`, `agents.run`
+- Team, company and billing: `account.show`
 - Mandates and the kill switch: `this_computer.setup_server`, `this_computer.revoke_server`, `this_computer.disconnect_pc`, `agents.disconnect`, `agents.station_run`, `agents.station_pause`, `agents.station_resume`
 - Not released: `this_computer.update_install`
 <!-- human-only:end -->
 
-In words: `login`, `logout`, `connect`, `setup`, `revoke`, `update` (without `--check`), `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
+In words: `login`, `logout`, `account`, `connect`, `setup`, `revoke`, `update` (without `--check`), `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
 and `agent station run|pause|resume`. Everything else the table lists reads only.
 
 ## Company agents and personal agents

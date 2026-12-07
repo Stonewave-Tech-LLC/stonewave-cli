@@ -103,11 +103,11 @@ struct Args {
 
 /// What in this program is real and what is a demo. Every command named here must exist (a test checks it).
 const HELP_STATUS_EN: &str = "\
-Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet
+Real (they work on this machine or talk to Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet, account
 Demo only (made-up screens, nobody is contacted, nothing changes): connect --demo, status --demo, banner";
 
 const HELP_STATUS_DE: &str = "\
-Echt (funktioniert auf diesem Computer oder spricht mit Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet
+Echt (funktioniert auf diesem Computer oder spricht mit Wave): doctor, connect, setup, revoke, status, daemon, server …, agent …, agents, update, login, logout, whoami, company …, fleet, account
 Nur Demo (erfundene Bilder, niemand wird kontaktiert, nichts ändert sich): connect --demo, status --demo, banner";
 
 /// The help in German, the language of the program unless `--lang en` is given. Same commands, same options, same order as [`HELP_EN`].
@@ -134,6 +134,7 @@ Befehle:
   whoami         Wer du bist und in welcher Firma (--json: stonewave.whoami/1); `stonewave login --help` hat die Einzelheiten
   company show   Name, Mitglieder, Module und Einheiten deiner Firma (--json: stonewave.company/1)
   fleet          Deine Agenten (Art, wie es ihnen geht, woran sie arbeiten) und die offenen Freigaben, nur lesen (--json: stonewave.fleet/1)
+  account        Dein Konto: Name, Firma, Plan, gültig bis und der Link ins Portal (--json: stonewave.account/1)
   actions        Alles, was dieses Programm kann, als eine Liste (--json: stonewave.actions/1, für Agenten und Skripte; --area <Bereich>)
 
 Optionen:
@@ -198,6 +199,7 @@ Commands:
   whoami         Who you are and which company (--json: stonewave.whoami/1); `stonewave login --help` has the details
   company show   Name, members, modules and units of your company (--json: stonewave.company/1)
   fleet          Your agents (kind, how they are, what they work on) and the open approvals, read only (--json: stonewave.fleet/1)
+  account        Your account: name, company, plan, valid until and the link to the portal (--json: stonewave.account/1)
   actions        Everything this program does, as one list (--json: stonewave.actions/1, for agents and scripts; --area <area>)
 
 Options:
@@ -742,7 +744,7 @@ fn main() -> ExitCode {
     // sign in, sign out, who am I, my company: `login`, `logout`, `whoami`, `company show`
     if matches!(
         raw.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "company" | "fleet")
+        Some("login" | "logout" | "whoami" | "company" | "fleet" | "account")
     ) {
         return agent::signin::main(&raw, lang);
     }

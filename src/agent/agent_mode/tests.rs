@@ -229,7 +229,8 @@ fn every_people_only_action_is_refused_in_agent_mode_before_anything_happens() {
         for lang in [Lang::De, Lang::En] {
             // an answer would be a request: the fake has none to give
             let rig = Rig::new(vec![]);
-            let argv: Vec<&str> = a.argv.to_vec();
+            // the table lists the JSON form of some commands (`account --json`); the text form comes first here
+            let argv: Vec<&str> = a.argv.iter().copied().filter(|w| *w != "--json").collect();
             let (code, out, err) = done(rig.run(&argv, &Source::Ambient, lang));
             assert_eq!(code, 4, "{}", a.id);
             assert!(out.is_empty(), "{}: nothing on stdout without --json", a.id);

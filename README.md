@@ -389,10 +389,11 @@ stonewave login                        # the browser opens, the four words stay 
 stonewave whoami [--json]              # who you are, which company, until when  (stonewave.whoami/1)
 stonewave company show [--json]        # name, members, modules and units of the company  (stonewave.company/1)
 stonewave fleet [--json]               # the agents you may see and the open approvals, read only  (stonewave.fleet/1)
+stonewave account [--json]             # your account: name, company, plan, valid until, and the link to the portal; never opens the browser  (stonewave.account/1)
 stonewave logout                       # delete the sign-in here and end it in the account
 ```
 
-In the menu it is one entry on the start page: **Anmelden**, Enter. When nobody is signed in the cursor already waits on it, the browser opens, the
+The menu page **Konto** shows the same account data (read from the account while the page opens, with a calm line until it has answered) and **Im Browser öffnen** opens the portal; buying and cancelling stay there. In the menu it is one entry on the start page: **Anmelden**, Enter. When nobody is signed in the cursor already waits on it, the browser opens, the
 code and the four words stay on the screen, and the status line under the banner then says `angemeldet · <Firma>`.
 
 The sign-in is the device code flow of the other commands with `purpose: "cli"`; the token it gets is **read-only** and short-lived (renewed once with its
@@ -585,7 +586,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/style.rs`, `src/ui.rs`, `src/banner.rs` | colours, building blocks, banner and wave animation |
 | `src/connect.rs` | the real device code sign-in: account address, curl transport, protocol, wait loop |
 | `src/agent/` | `stonewave agent ...`: Wave API calls, the key and its files, engine entries, Codex block, wake service, commands |
-| `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`, `fleet`: the sign-in, Wave's read routes, and the keychain the token lives in |
+| `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`, `fleet`, `account`: the sign-in, Wave's read routes, the account's two read routes, and the keychain the token lives in |
 | `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
 | `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |

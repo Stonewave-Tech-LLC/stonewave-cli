@@ -14,10 +14,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::model::{App, Event, ReadKind, Room};
-use crate::agent::signin::{FleetErr, FleetView};
+use crate::agent::signin::{AccountErr, AccountView, FleetErr, FleetView};
 use crate::agent::words;
 
 pub type FleetJob = Box<dyn FnOnce() -> Result<FleetView, FleetErr> + Send>;
+pub type AccountJob = Box<dyn FnOnce() -> Result<AccountView, AccountErr> + Send>;
 pub type RoomsJob = Box<dyn FnOnce() -> Result<Vec<Room>, String> + Send>;
 /// A command that asks Wave. It must end soon after the flag is set (and stop its child process).
 pub type CaptureJob = Box<dyn FnOnce(Arc<AtomicBool>) -> (i32, Vec<String>) + Send>;
@@ -35,6 +36,7 @@ struct Slot<T> {
 pub struct Reads {
     limit: Duration,
     fleet: Option<Slot<Result<FleetView, FleetErr>>>,
+    account: Option<Slot<Result<AccountView, AccountErr>>>,
     rooms: Option<Slot<Result<Vec<Room>, String>>>,
     capture: Option<(Slot<Captured>, Arc<AtomicBool>)>,
 }
@@ -61,6 +63,7 @@ impl Reads {
         Reads {
             limit,
             fleet: None,
+            account: None,
             rooms: None,
             capture: None,
         }
@@ -68,12 +71,24 @@ impl Reads {
 
     /// Whether anything is running or still being waited for (the loop then looks at the channels every frame).
     pub fn pending(&self) -> bool {
-        self.fleet.is_some() || self.rooms.is_some() || self.capture.is_some()
+        self.fleet.is_some()
+            || self.account.is_some()
+            || self.rooms.is_some()
+            || self.capture.is_some()
     }
 
     /// Whether a new fleet read may start: only when none runs.
     pub fn fleet_free(&self) -> bool {
         self.fleet.is_none()
+    }
+
+    /// Whether a new account read may start: only when none runs.
+    pub fn account_free(&self) -> bool {
+        self.account.is_none()
+    }
+
+    pub fn start_account(&mut self, job: AccountJob, now: Instant) {
+        self.account = Some(run(self.limit, now, job));
     }
 
     pub fn start_fleet(&mut self, job: FleetJob, now: Instant) {
@@ -118,6 +133,32 @@ impl Reads {
                         s.told = true;
                         if app.signed_in() {
                             out.push(Event::FleetSlow);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(s) = &mut self.account {
+            match s.rx.try_recv() {
+                Ok(r) => {
+                    self.account = None;
+                    // a late answer is taken over, but not without a sign-in
+                    if app.signed_in() {
+                        out.push(Event::Account(r));
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.account = None;
+                    if app.signed_in() {
+                        out.push(Event::Account(Err(AccountErr::Network)));
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    if !s.told && now >= s.deadline {
+                        s.told = true;
+                        if app.signed_in() {
+                            out.push(Event::AccountSlow);
                         }
                     }
                 }

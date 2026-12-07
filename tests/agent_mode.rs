@@ -316,6 +316,7 @@ fn people_only_commands_are_refused_before_anything_happens() {
     for argv in [
         &["login"][..],
         &["logout"],
+        &["account"],
         &["connect"],
         &["revoke"],
         &["setup"],
@@ -354,6 +355,18 @@ fn people_only_commands_are_refused_before_anything_happens() {
     // nothing was removed or written: the key file is still there, and so is only that
     assert_eq!(std::fs::read_to_string(&key_file).unwrap().trim(), KEY);
     assert_eq!(std::fs::read_dir(home.config()).unwrap().count(), 1);
+
+    // the account page is people only too: one JSON object on stdout, exit 4, no request
+    let mut c = home.command();
+    c.env("WAVE_AGENT_KEY", KEY)
+        .args(["--lang", "en", "account", "--json"]);
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    let v = json_of(&out);
+    assert_eq!(v["schema"], "stonewave.error/1");
+    assert_eq!(v["reason"], "human_only");
+    assert_eq!(v["action"], "account.show");
+    assert!(stderr(&out).is_empty() && !stdout(&out).contains("wak_"));
 
     // as one JSON object, and in English
     let mut c = home.command();

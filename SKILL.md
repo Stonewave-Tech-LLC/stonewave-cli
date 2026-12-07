@@ -53,7 +53,7 @@ If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They
 
 ## Hard rules
 
-1. Never run a human-only action. `login`, `logout`, `connect`, `setup`, `revoke`, `update` (without `--check`), `agent connect`, `agent rotate`, `agent disconnect`, `agent run`, `agent station run|pause|resume`. The CLI refuses them with exit 4. Do not look for a way around it.
+1. Never run a human-only action. `login`, `logout`, `account`, `connect`, `setup`, `revoke`, `update` (without `--check`), `agent connect`, `agent rotate`, `agent disconnect`, `agent run`, `agent station run|pause|resume`. The CLI refuses them with exit 4. Do not look for a way around it.
 2. Never decide an approval. `fleet` lists open approvals and may give a `url`. Show it to the person.
 3. Never use the agent key for anything but this CLI. Never print it. Never call Wave's REST routes with it.
 4. Always `--no-input`. Never answer a prompt for a person.

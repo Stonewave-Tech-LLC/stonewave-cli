@@ -191,6 +191,8 @@ fn reading_without_a_sign_in_is_one_sentence_on_stderr_and_nothing_on_stdout() {
         &["company", "show", "--json"],
         &["fleet"],
         &["fleet", "--json"],
+        &["account"],
+        &["account", "--json"],
     ] {
         let out = home.command().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}");
