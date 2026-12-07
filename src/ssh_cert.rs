@@ -34,12 +34,29 @@ pub struct Cert {
     pub valid_before: u64,
     /// The public key blob of the key that signed it.
     pub signer: Vec<u8>,
+    /// The names of the critical options (`force-command`, `source-address`, ...). Their values are not kept: sshd enforces them.
+    pub critical_options: Vec<String>,
+    /// The names of the extensions (`permit-pty`, `aap-server@example.com`, ...). They never decide anything here.
+    pub extensions: Vec<String>,
 }
+
+/// The critical options OpenSSH itself knows. sshd refuses a certificate with any other critical option at login (a critical option is one the
+/// server must honour or refuse); the agent shell does the same, so a certificate that sshd would not have let in is not served either.
+pub const KNOWN_CRITICAL_OPTIONS: [&str; 3] =
+    ["force-command", "source-address", "verify-required"];
 
 impl Cert {
     /// `SHA256:...` of the signing key.
     pub fn signer_fingerprint(&self) -> String {
         fingerprint(&self.signer)
+    }
+
+    /// The first critical option that OpenSSH does not know (so nobody can honour it), if there is one.
+    pub fn unknown_critical_option(&self) -> Option<&str> {
+        self.critical_options
+            .iter()
+            .map(String::as_str)
+            .find(|n| !KNOWN_CRITICAL_OPTIONS.contains(n))
     }
 
     /// The length of the validity window in seconds.
@@ -115,8 +132,8 @@ pub fn parse_blob(blob: &[u8]) -> Option<Cert> {
     }
     let valid_after = number64(blob, &mut at)?;
     let valid_before = number64(blob, &mut at)?;
-    string(blob, &mut at)?; // critical options
-    string(blob, &mut at)?; // extensions
+    let critical_options = names(&string(blob, &mut at)?)?;
+    let extensions = names(&string(blob, &mut at)?)?;
     string(blob, &mut at)?; // reserved
     let signer = string(blob, &mut at)?;
     string(blob, &mut at)?; // signature
@@ -132,7 +149,19 @@ pub fn parse_blob(blob: &[u8]) -> Option<Cert> {
         valid_after,
         valid_before,
         signer,
+        critical_options,
+        extensions,
     })
+}
+
+/// The names in a list of `(name, data)` string pairs (the critical options and the extensions of a certificate).
+fn names(list: &[u8]) -> Option<Vec<String>> {
+    let (mut at, mut out) = (0, Vec::new());
+    while at < list.len() {
+        out.push(String::from_utf8(string(list, &mut at)?).ok()?);
+        string(list, &mut at)?; // its data
+    }
+    Some(out)
 }
 
 /// The certificate of a line `<type> <base64> [comment]` (the content of a `*-cert.pub` file).
@@ -245,6 +274,10 @@ pub mod fake {
         pub signer: u8,
         /// A real signing key blob instead (a test that has the public key of a key it made).
         pub signer_blob: Option<Vec<u8>>,
+        /// Critical options `(name, value)`; a value that is not empty is encoded as a string, as OpenSSH does.
+        pub critical: Vec<(String, String)>,
+        /// Extensions `(name, value)`, encoded the same way.
+        pub extensions: Vec<(String, String)>,
     }
 
     impl Spec {
@@ -258,6 +291,8 @@ pub mod fake {
                 valid_before: now + 840,
                 signer: 1,
                 signer_blob: None,
+                critical: Vec::new(),
+                extensions: Vec::new(),
             }
         }
     }
@@ -290,8 +325,8 @@ pub mod fake {
         put(&mut b, &list);
         b.extend(s.valid_after.to_be_bytes());
         b.extend(s.valid_before.to_be_bytes());
-        put(&mut b, b"");
-        put(&mut b, b"");
+        put(&mut b, &pairs(&s.critical));
+        put(&mut b, &pairs(&s.extensions));
         put(&mut b, b"");
         put(
             &mut b,
@@ -299,6 +334,21 @@ pub mod fake {
         );
         put(&mut b, &[1u8; 16]);
         b
+    }
+
+    fn pairs(list: &[(String, String)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, value) in list {
+            put(&mut out, name.as_bytes());
+            if value.is_empty() {
+                put(&mut out, b"");
+            } else {
+                let mut inner = Vec::new();
+                put(&mut inner, value.as_bytes());
+                put(&mut out, &inner);
+            }
+        }
+        out
     }
 
     /// `SSH_USER_AUTH` of that certificate.

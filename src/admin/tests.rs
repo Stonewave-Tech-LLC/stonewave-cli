@@ -142,6 +142,8 @@ impl Keygen for FakeKeygen {
                 valid_before: self.wrong_window.map_or(b, |w| a + w),
                 signer: 0,
                 signer_blob: Some(blob),
+                critical: Vec::new(),
+                extensions: Vec::new(),
             };
             let cert = Path::new(pubfile).with_file_name("agent-cert.pub");
             std::fs::write(cert, fake::cert_line(&spec)).unwrap();
@@ -530,7 +532,8 @@ fn sign_makes_a_certificate_next_to_the_agent_key_and_says_what_it_made() {
         s.principals,
         ["sw.read", "sw.restart@systemd:caddy.service"]
     );
-    assert_eq!((s.valid_after, s.valid_before), (NOW, NOW + 600));
+    // the start is a minute early (clock skew); the length is what was asked for
+    assert_eq!((s.valid_after, s.valid_before), (NOW - 60, NOW - 60 + 600));
     assert_eq!(s.key_id, "Sam serial=1800000000 at=2027-01-15T08:00:00Z");
     // what is on disk is the certificate, read back with the real parser
     let cert = ssh_cert::parse_cert_line(&std::fs::read_to_string(&s.file).unwrap()).unwrap();
@@ -547,7 +550,7 @@ fn sign_makes_a_certificate_next_to_the_agent_key_and_says_what_it_made() {
     let args = &calls[0].0;
     assert!(
         args.windows(2)
-            .any(|w| w == ["-V", "20270115080000Z:20270115081000Z"]),
+            .any(|w| w == ["-V", "20270115075900Z:20270115080900Z"]),
         "{args:?}"
     );
     assert!(args.windows(2).any(|w| w == ["-O", "clear"]), "{args:?}");
@@ -604,6 +607,95 @@ fn the_certificate_goes_where_the_person_says_and_never_over_a_key_file() {
         );
         assert_eq!(std::fs::read(&agent).unwrap(), before);
     }
+}
+
+#[test]
+fn another_spelling_of_a_key_path_is_refused_as_the_certificate_file_too() {
+    let t = Tmp::new("outspell");
+    let kg = FakeKeygen::new();
+    let (p, agent) = with_admin_key(&t, &kg);
+    std::fs::create_dir_all(t.path("sub")).unwrap();
+    let dir = t.0.clone();
+    let spelled: Vec<PathBuf> = vec![
+        dir.join(".").join("agent.pub"),
+        dir.join("sub").join("..").join("agent.pub"),
+        dir.join("stonewave-admin")
+            .join(".")
+            .join("admin_signing_key"),
+        dir.join("sub")
+            .join("..")
+            .join("stonewave-admin")
+            .join("admin_signing_key.pub"),
+        dir.join("stonewave-admin").join("serial"),
+        dir.join("stonewave-admin").join("a-new-file"),
+    ];
+    for bad in spelled {
+        let mut req = request(&agent, &["sw.logs"]);
+        req.out = Some(bad.clone());
+        let before_key = std::fs::read(p.key()).unwrap();
+        assert!(
+            sign(&kg, &p, NOW, &req, Lang::En).is_err(),
+            "{}",
+            bad.display()
+        );
+        assert_eq!(std::fs::read(p.key()).unwrap(), before_key);
+    }
+    assert!(!dir.join("stonewave-admin").join("a-new-file").exists());
+    // through a link
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(p.key(), t.path("link-to-key")).unwrap();
+        let mut req = request(&agent, &["sw.logs"]);
+        req.out = Some(t.path("link-to-key"));
+        let before_key = std::fs::read(p.key()).unwrap();
+        assert!(sign(&kg, &p, NOW, &req, Lang::En).is_err());
+        assert_eq!(std::fs::read(p.key()).unwrap(), before_key);
+    }
+}
+
+#[test]
+fn a_sixty_minute_certificate_passes_the_verifier_and_one_second_more_cannot_be_made() {
+    let t = Tmp::new("sixty");
+    let kg = FakeKeygen::new();
+    let (p, agent) = with_admin_key(&t, &kg);
+    let mut req = request(&agent, &["sw.read"]);
+    req.valid_secs = 3600;
+    let s = sign(&kg, &p, NOW, &req, Lang::En).unwrap();
+    assert_eq!(s.valid_before - s.valid_after, 3600);
+    assert_eq!(s.valid_after, NOW - 60, "back-dated for clock skew");
+    let auth = format!("publickey {}", std::fs::read_to_string(&s.file).unwrap());
+    let policy = crate::agent_shell::CertPolicy {
+        trusted_signers: Some(vec![s.signer.clone()]),
+        revoked: Some(Vec::new()),
+    };
+    // the verifier looks at the window of the certificate itself: 3600 s passes (also at the start, a server clock 60 s behind is fine) ...
+    for at in [NOW - 60, NOW, NOW + 3539] {
+        assert_eq!(
+            crate::agent_shell::check_certificate(&auth, at, &policy).verdict,
+            Ok(()),
+            "{at}"
+        );
+    }
+    assert!(
+        crate::agent_shell::check_certificate(&auth, NOW + 3540, &policy)
+            .verdict
+            .is_err()
+    );
+    // ... and 3601 s is not something `sign` makes; a certificate of that length is refused by the verifier
+    req.valid_secs = 3601;
+    assert_eq!(sign(&kg, &p, NOW, &req, Lang::En).unwrap_err().code, 2);
+    let mut longer = ssh_cert::fake::Spec::new(NOW, &["sw.read"]);
+    longer.valid_after = NOW - 60;
+    longer.valid_before = NOW - 60 + 3601;
+    let verdict = crate::agent_shell::check_certificate(
+        &ssh_cert::fake::auth(&longer),
+        NOW,
+        &crate::agent_shell::CertPolicy {
+            trusted_signers: Some(vec![ssh_cert::fake::signer_fingerprint(1)]),
+            revoked: Some(Vec::new()),
+        },
+    );
+    assert!(verdict.verdict.unwrap_err().contains("more than one hour"));
 }
 
 #[test]
@@ -737,7 +829,7 @@ fn the_json_of_sign_and_init_holds_no_secret() {
     assert_eq!(v["schema"], SIGN_SCHEMA);
     assert_eq!(v["serial"], NOW);
     assert_eq!(v["valid_seconds"], 900);
-    assert_eq!(v["valid_before_iso"], "2027-01-15T08:15:00Z");
+    assert_eq!(v["valid_before_iso"], "2027-01-15T08:14:00Z");
     assert_eq!(v["principals"], serde_json::json!(["sw.read"]));
     let text = v.to_string();
     assert!(
@@ -1289,6 +1381,195 @@ $ ssh-keygen -L -f agent-cert.pub"
         "{}",
         keygen_l(&s.file).replace(&t.0.to_string_lossy().to_string(), "<temp>")
     );
+}
+
+/// `ssh-keygen` with these arguments, in a temp folder of a test; the output is returned and nothing is printed.
+fn keygen_run(args: &[&str]) -> std::process::Output {
+    let o = std::process::Command::new("ssh-keygen")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    o
+}
+
+#[test]
+fn a_certificate_of_the_shape_wave_will_issue_signed_by_a_real_ecdsa_p256_key_is_judged_by_the_agent_shell()
+ {
+    if !real_keygen_here() {
+        return;
+    }
+    let t = Tmp::new("ecdsa");
+    let ca = t.path("ca");
+    keygen_run(&[
+        "-q",
+        "-t",
+        "ecdsa",
+        "-b",
+        "256",
+        "-N",
+        "",
+        "-C",
+        "test-ca",
+        "-f",
+        ca.to_str().unwrap(),
+    ]);
+    let ca_pub_text = std::fs::read_to_string(t.path("ca.pub")).unwrap();
+    assert!(
+        ca_pub_text.starts_with("ecdsa-sha2-nistp256 "),
+        "an ECDSA P-256 key"
+    );
+    let agent_pub = real_agent_key(&t);
+    let fp_shown =
+        String::from_utf8_lossy(&keygen_run(&["-lf", t.path("ca.pub").to_str().unwrap()]).stdout)
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+    let now = crate::daemon::now_secs();
+
+    // one certificate per call, each in a folder of its own (ssh-keygen writes `<name>-cert.pub` next to the key it signs)
+    let n = std::cell::Cell::new(0);
+    let issue = |valid: u64, principals: &str| -> String {
+        n.set(n.get() + 1);
+        let dir = t.path(&format!("issue-{}", n.get()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(&agent_pub, dir.join("agent.pub")).unwrap();
+        let start = ssh_cert::keygen_time(now - 10);
+        let end = ssh_cert::keygen_time(now - 10 + valid);
+        keygen_run(&[
+            "-q",
+            "-s",
+            ca.to_str().unwrap(),
+            "-I",
+            "aap:grant-7:by=sam:agent=agent-1",
+            "-n",
+            principals,
+            "-z",
+            "41",
+            "-V",
+            &format!("{start}Z:{end}Z"),
+            "-O",
+            "clear",
+            "-O",
+            "force-command=agent-shell",
+            "-O",
+            "source-address=127.0.0.1",
+            "-O",
+            "extension:aap-server@example.com=server-1",
+            dir.join("agent.pub").to_str().unwrap(),
+        ]);
+        std::fs::read_to_string(dir.join("agent-cert.pub")).unwrap()
+    };
+    let good_principals = "sw.read,sw.logs,sw.health,sw.restart@systemd:caddy.service,sw.deploy@systemd:caddy.service";
+    let line = issue(3600, good_principals);
+    let cert = ssh_cert::parse_cert_line(&line).expect("the parser reads it");
+    assert_eq!(cert.serial, 41);
+    assert_eq!(cert.key_id, "aap:grant-7:by=sam:agent=agent-1");
+    assert_eq!(cert.window(), 3600);
+    assert_eq!(
+        cert.signer_fingerprint(),
+        fp_shown,
+        "an ECDSA signer is named like ssh-keygen -l names it"
+    );
+    assert_eq!(cert.critical_options, ["force-command", "source-address"]);
+    assert_eq!(cert.extensions, ["aap-server@example.com"]);
+    assert_eq!(cert.unknown_critical_option(), None);
+    // the real thing says the same
+    let l = keygen_l(&{
+        let p = t.path("good-cert.pub");
+        std::fs::write(&p, &line).unwrap();
+        p
+    });
+    for need in [
+        "force-command agent-shell",
+        "source-address 127.0.0.1",
+        "aap-server@example.com",
+        "aap:grant-7:by=sam:agent=agent-1",
+        "Signing CA: ECDSA",
+    ] {
+        assert!(l.contains(need), "{need}: {l}");
+    }
+
+    // the trust list the server reads (the .pub file as it stands in the list) and the judgment of the agent shell
+    let trusted = crate::agent_shell::trusted_fingerprints(&ca_pub_text);
+    assert_eq!(trusted, std::slice::from_ref(&fp_shown));
+    let policy = crate::agent_shell::CertPolicy {
+        trusted_signers: Some(trusted),
+        revoked: Some(Vec::new()),
+    };
+    let judge = |line: &str, policy: &crate::agent_shell::CertPolicy| {
+        crate::agent_shell::check_certificate(&format!("publickey {line}"), now, policy).verdict
+    };
+    assert_eq!(
+        judge(&line, &policy),
+        Ok(()),
+        "trusted CA, allowed principals, an hour, force-command and source-address"
+    );
+    // not trusted
+    let other = crate::agent_shell::CertPolicy {
+        trusted_signers: Some(vec![fake::signer_fingerprint(1)]),
+        revoked: Some(Vec::new()),
+    };
+    assert!(judge(&line, &other).unwrap_err().contains("does not trust"));
+    // longer than an hour
+    assert!(
+        judge(&issue(3601, good_principals), &policy)
+            .unwrap_err()
+            .contains("more than one hour")
+    );
+    // a right that never exists here
+    for never in ["sw.elevate", "sw.shell"] {
+        let e = judge(&issue(300, &format!("sw.read,{never}")), &policy).unwrap_err();
+        assert!(e.contains(never), "{e}");
+    }
+    // a signer that was trusted and is not any more
+    let revoked = crate::agent_shell::CertPolicy {
+        trusted_signers: policy.trusted_signers.clone(),
+        revoked: Some(vec![(41, fp_shown.clone())]),
+    };
+    assert!(judge(&line, &revoked).unwrap_err().contains("revoked"));
+
+    // `admin trust` and `admin list` take the P-256 key line, and refuse every other type with a message that says what is allowed
+    let f = root_server();
+    let files = [("ca.pub", ca_pub_text.clone())];
+    let (code, out, err) = run_cmd(&["trust", "ca.pub", "--json"], &Os::Linux, &f, &files);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["fingerprint"], fp_shown.as_str());
+    let (_, out, _) = run_cmd(&["list", "--json"], &Os::Linux, &f, &[]);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["keys"][0]["type"], "ecdsa-sha2-nistp256");
+    assert_eq!(v["keys"][0]["fingerprint"], fp_shown.as_str());
+    for (kind, bits) in [("rsa", "2048"), ("ecdsa", "384")] {
+        let key = t.path(&format!("other-{kind}"));
+        keygen_run(&[
+            "-q",
+            "-t",
+            kind,
+            "-b",
+            bits,
+            "-N",
+            "",
+            "-f",
+            key.to_str().unwrap(),
+        ]);
+        let text = std::fs::read_to_string(format!("{}.pub", key.display())).unwrap();
+        let (code, _, err) = run_cmd(
+            &["trust", "other.pub"],
+            &Os::Linux,
+            &f,
+            &[("other.pub", text)],
+        );
+        assert_eq!(code, 1, "{kind}");
+        assert!(
+            err.contains("not allowed")
+                && err.contains("ecdsa-sha2-nistp256")
+                && err.contains("ssh-ed25519"),
+            "{kind}: {err}"
+        );
+    }
 }
 
 #[test]

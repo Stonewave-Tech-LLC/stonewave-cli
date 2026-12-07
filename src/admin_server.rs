@@ -183,7 +183,14 @@ pub fn untrust(sys: &dyn Sys, dry: bool, which: &Which, now: u64, lang: Lang) ->
     let text = sys.read(setup::TRUST).unwrap_or_default();
     let foreign = setup::foreign_lines(&text);
     if !foreign.is_empty() {
-        return Err(setup::foreign_message(&foreign, lang, false));
+        let hint = lang.pick(
+            ". `untrust` rät nicht, welche Zeile gemeint ist: entferne die Zeile dieses Schlüssels von Hand. Muss sofort jeder Admin-Schlüssel enden, führe `sudo stonewave revoke` aus (es behält diese Zeilen und sagt es)",
+            ". `untrust` does not guess which line is meant: remove the line of this key by hand. If every admin key has to stop now, run `sudo stonewave revoke` (it keeps those lines and says so)",
+        );
+        return Err(format!(
+            "{}{hint}",
+            setup::foreign_message(&foreign, lang, false)
+        ));
     }
     let mut keys = setup::read_trust(&text);
     let name = keys
@@ -246,19 +253,22 @@ pub struct Listing {
     pub unreadable_lines: Vec<usize>,
     /// `(serial, fingerprint of the signer)` of every revoked certificate.
     pub revoked: Vec<(u64, String)>,
+    /// Numbers of the lines of the list of revoked certificates that cannot be read. While there is one, the forced command refuses every call.
+    pub revoked_unreadable_lines: Vec<usize>,
 }
 
 pub fn list(sys: &dyn Sys) -> Listing {
     let text = sys.read(setup::TRUST).unwrap_or_default();
+    let (revoked, revoked_unreadable_lines) =
+        crate::agent_shell::revoked_lines(&sys.read(setup::REVOKED_SERIALS).unwrap_or_default());
     Listing {
         keys: setup::read_trust(&text)
             .iter()
             .map(|k| (fingerprint_of(k), k.kind.clone(), k.device.clone()))
             .collect(),
         unreadable_lines: setup::foreign_lines(&text),
-        revoked: crate::agent_shell::parse_revoked(
-            &sys.read(setup::REVOKED_SERIALS).unwrap_or_default(),
-        ),
+        revoked,
+        revoked_unreadable_lines,
     }
 }
 
@@ -269,6 +279,7 @@ pub fn list_json(l: &Listing, now: u64) -> serde_json::Value {
         "keys": l.keys.iter().map(|(f, t, n)| json!({"fingerprint": f, "type": t, "name": n})).collect::<Vec<_>>(),
         "unreadable_lines": l.unreadable_lines,
         "revoked_certificates": l.revoked.iter().map(|(s, f)| json!({"serial": s, "signer": f})).collect::<Vec<_>>(),
+        "revoked_unreadable_lines": l.revoked_unreadable_lines,
     })
 }
 
@@ -293,6 +304,25 @@ pub fn list_text(l: &Listing, lang: Lang) -> String {
             ),
             format!(
                 "  lines stonewave does not understand (look at them by hand): {}\n",
+                nums.join(", ")
+            ),
+        ));
+    }
+    if !l.revoked_unreadable_lines.is_empty() {
+        let nums: Vec<String> = l
+            .revoked_unreadable_lines
+            .iter()
+            .map(usize::to_string)
+            .collect();
+        out.push_str(&lang.pick(
+            format!(
+                "ACHTUNG: In {} stehen Zeilen, die niemand lesen kann ({}). Solange das so ist, lehnt der Agenten-Zugang jeden Aufruf ab. Korrigiere oder entferne sie von Hand.\n",
+                setup::REVOKED_SERIALS,
+                nums.join(", ")
+            ),
+            format!(
+                "WARNING: {} has lines nobody can read ({}). While that is so, the agent access refuses every call. Fix or remove them by hand.\n",
+                setup::REVOKED_SERIALS,
                 nums.join(", ")
             ),
         ));
@@ -349,11 +379,28 @@ pub fn revoke_cert(
             )
             .to_owned());
     }
-    let mut revoked =
-        crate::agent_shell::parse_revoked(&sys.read(setup::REVOKED_SERIALS).unwrap_or_default());
+    let (mut revoked, bad) =
+        crate::agent_shell::revoked_lines(&sys.read(setup::REVOKED_SERIALS).unwrap_or_default());
+    if !bad.is_empty() {
+        // rewriting the file would drop those lines without a word; they have to be looked at by a person (until then every call is refused)
+        let nums = bad
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(lang.pick(
+            format!(
+                "In {} stehen Zeilen, die Stonewave nicht lesen kann ({nums}). Die Datei wurde nicht verändert: korrigiere oder entferne sie von Hand (solange lehnt der Agenten-Zugang jeden Aufruf ab)",
+                setup::REVOKED_SERIALS
+            ),
+            format!(
+                "{} has line(s) {nums} that stonewave cannot read. It was left as it is: fix or remove them by hand (until then the agent access refuses every call)",
+                setup::REVOKED_SERIALS
+            ),
+        ));
+    }
     let known = revoked.iter().any(|(s, f)| *s == serial && f == signer);
     let mut ctx = Ctx::new(sys, dry, lang);
-    let mut warning = None;
     if !known {
         revoked.push((serial, signer.to_owned()));
         ctx.dir(setup::ETC, 0o755, ("root", "root"))?;
@@ -365,28 +412,40 @@ pub fn revoke_cert(
             0o644,
             ("root", "root"),
         )?;
-        // then the standard list of sshd, when the key it was signed with is still known
-        match krl_add(sys, dry, serial, signer, lang) {
-            Ok(Some(note)) => ctx.note(note),
-            Ok(None) => {}
-            Err(why) => warning = Some(why),
+    }
+    // then the standard list of sshd, when the key it was signed with is still known. This runs also when the serial was on the plain list
+    // already: an earlier run may have stopped between the two lists, and running it again is how that heals (it is harmless twice).
+    let mut warning = None;
+    let krl = match krl_add(sys, dry, serial, signer, lang) {
+        Ok(Some(note)) => {
+            ctx.note(note);
+            "ok"
         }
-    }
-    if warning.is_none() {
-        warning = audit(
-            sys,
-            dry,
-            json!({
-                "ts": now,
-                "event": "admin-revoke-cert",
-                "serial": serial,
-                "signer": signer,
-                "changed": !known,
-                "by": "stonewave-cli",
-            }),
-            lang,
-        );
-    }
+        Ok(None) => "skipped",
+        Err(why) => {
+            warning = Some(why);
+            "failed"
+        }
+    };
+    // the audit line is written whenever a list was touched or tried, and it names the sshd step
+    let audit_warning = audit(
+        sys,
+        dry,
+        json!({
+            "ts": now,
+            "event": "admin-revoke-cert",
+            "serial": serial,
+            "signer": signer,
+            "changed": !known,
+            "sshd_list": krl,
+            "by": "stonewave-cli",
+        }),
+        lang,
+    );
+    let warning = match (warning, audit_warning) {
+        (Some(w), Some(a)) => Some(format!("{w}; {a}")),
+        (w, a) => w.or(a),
+    };
     Ok(Done {
         action: "revoke-cert",
         dry_run: dry,
@@ -632,6 +691,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("does not understand"), "{err}");
+        // it names the line (not its content) and says what to do
+        assert!(
+            err.contains("line(s) 1") && err.contains("sudo stonewave revoke"),
+            "{err}"
+        );
+        assert!(!err.contains("AAAAB3NzaC1yc2E"), "{err}");
         assert_eq!(f.file(setup::TRUST).unwrap(), hand);
     }
 
@@ -777,9 +842,11 @@ mod tests {
         let a = audit_lines(&f);
         assert_eq!(a.last().unwrap()["event"], "admin-revoke-cert");
         assert_eq!(a.last().unwrap()["serial"], 12);
-        // twice: no second line in the list, no second call to ssh-keygen
+        assert_eq!(a.last().unwrap()["sshd_list"], "ok");
+        // twice: no second line in the plain list; sshd's list is tried again (that is how a half-done revoke heals) and it is audited again
         let again = revoke_cert(&f, false, 12, &signer, NOW, Lang::En).unwrap();
         assert_eq!(again.result(), "already_revoked");
+        assert!(again.warning.is_none());
         assert_eq!(
             crate::agent_shell::parse_revoked(&f.file(setup::REVOKED_SERIALS).unwrap()).len(),
             1
@@ -789,8 +856,9 @@ mod tests {
                 .iter()
                 .filter(|c| c.starts_with("ssh-keygen"))
                 .count(),
-            1
+            2
         );
+        assert_eq!(audit_lines(&f).last().unwrap()["changed"], false);
     }
 
     #[test]
@@ -824,7 +892,7 @@ mod tests {
 
     #[test]
     fn a_failing_standard_list_is_a_warning_but_the_plain_list_is_written() {
-        struct Failing(Fake);
+        struct Failing(Fake, std::cell::Cell<bool>);
         impl Sys for Failing {
             fn read(&self, p: &str) -> Option<String> {
                 self.0.read(p)
@@ -845,7 +913,7 @@ mod tests {
                 self.0.remove(p)
             }
             fn run(&self, cmd: &str, args: &[&str]) -> setup::Run {
-                if cmd == "ssh-keygen" {
+                if cmd == "ssh-keygen" && self.1.get() {
                     return setup::Run {
                         ok: false,
                         out: "ssh-keygen: not found".into(),
@@ -869,7 +937,7 @@ mod tests {
                 self.0.chmod_file(p, m)
             }
         }
-        let f = Failing(server());
+        let f = Failing(server(), std::cell::Cell::new(true));
         let k = key(1, "Sam admin");
         trust(&f, false, &k, NOW, Lang::En).unwrap();
         let d = revoke_cert(&f, false, 2, &fingerprint_of(&k), NOW, Lang::En).unwrap();
@@ -886,6 +954,45 @@ mod tests {
                 .unwrap()
                 .contains("2 SHA256:")
         );
+        // the failed step is in the audit line, which is there all the same
+        let a = audit_lines(&f.0);
+        let last = a.last().unwrap();
+        assert_eq!(last["event"], "admin-revoke-cert");
+        assert_eq!(last["serial"], 2);
+        assert_eq!(last["sshd_list"], "failed");
+        // running it again, with ssh-keygen working: the serial is already on the plain list, sshd's list is tried again and the state heals
+        f.1.set(false);
+        f.0.clear_log();
+        let again = revoke_cert(&f, false, 2, &fingerprint_of(&k), NOW, Lang::En).unwrap();
+        assert_eq!(again.result(), "already_revoked");
+        assert!(again.warning.is_none(), "{:?}", again.warning);
+        assert_eq!(again.exit_code(), 0);
+        assert!(
+            f.0.commands()
+                .iter()
+                .any(|c| c.starts_with("ssh-keygen -q -k -f ")),
+            "{:?}",
+            f.0.commands()
+        );
+        assert_eq!(audit_lines(&f.0).last().unwrap()["sshd_list"], "ok");
+    }
+
+    #[test]
+    fn a_damaged_list_of_revoked_certificates_is_named_by_list_and_never_rewritten() {
+        let f = server();
+        let text = format!("# header\n5 {}\nthis is damaged\n", fp(1));
+        f.set_file(setup::REVOKED_SERIALS, &text, 0o644, "root", "root");
+        let l = list(&f);
+        assert_eq!(l.revoked, vec![(5, fp(1))]);
+        assert_eq!(l.revoked_unreadable_lines, vec![3]);
+        assert_eq!(list_json(&l, NOW)["revoked_unreadable_lines"], json!([3]));
+        assert!(list_text(&l, Lang::En).contains("(3)"));
+        let err = revoke_cert(&f, false, 6, &fp(1), NOW, Lang::En).unwrap_err();
+        assert!(
+            err.contains("line(s) 3") && !err.contains("damaged"),
+            "{err}"
+        );
+        assert_eq!(f.file(setup::REVOKED_SERIALS).unwrap(), text);
     }
 
     #[test]

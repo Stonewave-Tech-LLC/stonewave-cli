@@ -63,18 +63,40 @@ pub fn trusted_fingerprints(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The lines of the list of revoked certificates: `<serial> <fingerprint of the signer>`, then maybe a note. `#` starts a comment.
-pub fn parse_revoked(text: &str) -> Vec<(u64, String)> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
+/// The lines of the list of revoked certificates: `<serial> <fingerprint of the signer>`, then maybe a note. `#` starts a comment. Besides the
+/// entries it gives the numbers (from 1) of the lines it could not read.
+pub fn revoked_lines(text: &str) -> (Vec<(u64, String)>, Vec<usize>) {
+    let (mut entries, mut bad) = (Vec::new(), Vec::new());
+    for (i, l) in text.lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut w = l.split_whitespace();
+        let entry = (|| {
             let serial = w.next()?.parse().ok()?;
             let fp = w.next()?;
             ssh_cert::is_fingerprint(fp).then(|| (serial, fp.to_owned()))
-        })
-        .collect()
+        })();
+        match entry {
+            Some(e) => entries.push(e),
+            None => bad.push(i + 1),
+        }
+    }
+    (entries, bad)
+}
+
+/// The readable entries of the list of revoked certificates, for the tests (the commands use [`revoked_lines`], the shell [`revoked_strict`]).
+#[cfg(test)]
+pub fn parse_revoked(text: &str) -> Vec<(u64, String)> {
+    revoked_lines(text).0
+}
+
+/// The list as the forced command needs it: `None` when any line cannot be read. A damaged entry must not quietly stop revoking, so the
+/// list as a whole counts as unreadable (every call is refused until an admin fixes the line; `admin list` names it).
+pub fn revoked_strict(text: &str) -> Option<Vec<(u64, String)>> {
+    let (entries, bad) = revoked_lines(text);
+    bad.is_empty().then_some(entries)
 }
 
 impl CertPolicy {
@@ -100,7 +122,8 @@ impl CertPolicy {
             .symlink_metadata()
             .is_ok()
         {
-            read_trusted_file(&revoked_file, user_too).map(|t| parse_revoked(&t))
+            read_trusted_file_max(&revoked_file, user_too, MAX_REVOKED_FILE)
+                .and_then(|t| revoked_strict(&t))
         } else {
             Some(Vec::new())
         };
@@ -152,6 +175,13 @@ fn judge(cert: &ssh_cert::Cert, now: u64, policy: &CertPolicy) -> Result<(), Str
     }
     if cert.window() > ssh_cert::MAX_VALID_SECS {
         return Err("this certificate is valid for more than one hour".to_owned());
+    }
+    // sshd refuses a certificate with a critical option it does not know; so does this, for a certificate that reached it another way
+    if let Some(name) = cert.unknown_critical_option() {
+        return Err(format!(
+            "this certificate carries the critical option {} that this server cannot honour",
+            name.chars().take(60).collect::<String>()
+        ));
     }
     for p in &cert.principals {
         match ssh_cert::principal_allowed(p) {
@@ -295,8 +325,10 @@ impl Executor for Builtin<'_> {
 
 // ---------------------------------------------------------------- one call
 
-/// Reads the line and checks everything, in this order: the words and the argument (strictly), the principals of the certificate, the
-/// server's list of roles (the ceiling), the allow list, the discovery. The first thing that is wrong is the refusal; nothing has run yet.
+/// Reads the line and checks everything, in this order: the words and the argument (strictly), the certificate as a whole (
+/// [`check_certificate`]: a user certificate, valid now and for at most an hour, only allowed principals, a signer that is trusted now, a
+/// serial that is not revoked; `run_with` does this first, on every call), the principals of the certificate for this call, the server's list
+/// of roles (the ceiling), the allow list, the discovery. The first thing that is wrong is the refusal; nothing has run yet.
 #[cfg(test)]
 pub fn authorize(
     asked: &str,
@@ -517,10 +549,17 @@ pub fn run_with(
 
 /// The most a file that decides about rights may be.
 const MAX_TRUSTED_FILE: u64 = 64 * 1024;
+/// The list of revoked certificates may be longer than the others (one line per certificate; about 10,000), and is still bounded.
+pub const MAX_REVOKED_FILE: u64 = 1024 * 1024;
 
 /// Reads a small file that is not a link and belongs to root or (when `user_too`) to this user. None when anything is off: the caller then
 /// fails closed.
 pub fn read_trusted_file(path: &str, user_too: bool) -> Option<String> {
+    read_trusted_file_max(path, user_too, MAX_TRUSTED_FILE)
+}
+
+/// [`read_trusted_file`] with another size limit.
+pub fn read_trusted_file_max(path: &str, user_too: bool, max: u64) -> Option<String> {
     use std::io::Read;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -533,7 +572,7 @@ pub fn read_trusted_file(path: &str, user_too: bool) -> Option<String> {
     let _ = user_too;
     let f = opts.open(path).ok()?;
     let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_TRUSTED_FILE {
+    if !meta.is_file() || meta.len() > max {
         return None;
     }
     #[cfg(unix)]
@@ -548,7 +587,7 @@ pub fn read_trusted_file(path: &str, user_too: bool) -> Option<String> {
         }
     }
     let mut text = String::new();
-    f.take(MAX_TRUSTED_FILE).read_to_string(&mut text).ok()?;
+    f.take(max).read_to_string(&mut text).ok()?;
     Some(text)
 }
 
@@ -2066,6 +2105,118 @@ docker.service loaded active running Example
         }
     }
 
+    /// The shape the certificates of Wave will have: signed by an ECDSA P-256 key, short, the rights of an agent, force-command and
+    /// source-address as critical options, an extension that names the server, and a key id that names the grant, the person and the agent.
+    fn aap_shaped(now: u64) -> (Spec, CertPolicy) {
+        let mut ca = Vec::new();
+        for part in [&b"ecdsa-sha2-nistp256"[..], b"nistp256", &[4u8; 65]] {
+            ca.extend((part.len() as u32).to_be_bytes());
+            ca.extend(part);
+        }
+        let mut spec = Spec::new(
+            now,
+            &[
+                "sw.read",
+                "sw.logs",
+                "sw.health",
+                "sw.restart@systemd:caddy.service",
+                "sw.deploy@systemd:caddy.service",
+            ],
+        );
+        spec.serial = 41;
+        spec.key_id = "aap:grant-7:by=sam:agent=agent-1".into();
+        spec.valid_after = now - 10;
+        spec.valid_before = now - 10 + 3600;
+        spec.critical = vec![
+            ("force-command".into(), "agent-shell".into()),
+            ("source-address".into(), "127.0.0.1".into()),
+        ];
+        spec.extensions = vec![("aap-server@example.com".into(), "server-1".into())];
+        let policy = CertPolicy {
+            trusted_signers: Some(vec![ssh_cert::fingerprint(&ca)]),
+            revoked: Some(Vec::new()),
+        };
+        spec.signer_blob = Some(ca);
+        (spec, policy)
+    }
+
+    #[test]
+    fn a_certificate_of_the_shape_wave_will_issue_is_accepted_and_its_key_id_is_audited_as_it_is() {
+        let (spec, policy) = aap_shaped(NOW);
+        {
+            let asked = "health";
+            let x = FakeExec::new(true);
+            let (code, _, err, audit) = cert_call(asked, &spec, &policy, &x);
+            assert_eq!(code, 0, "{asked}: {err}");
+            assert_eq!(audit[0]["cert_key_id"], "aap:grant-7:by=sam:agent=agent-1");
+            assert_eq!(audit[0]["cert_serial"], 41);
+            assert_eq!(
+                audit[0]["cert_signer"],
+                policy.trusted_signers.as_ref().unwrap()[0]
+            );
+            // nothing of the certificate but the facts above: no key, no signature, no option value
+            let line = audit[0].to_string();
+            assert!(
+                !line.contains("127.0.0.1") && !line.contains("server-1"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_certificate_is_refused_when_the_signer_is_not_trusted_or_it_is_too_long_or_has_a_right_that_never_exists()
+     {
+        let (spec, policy) = aap_shaped(NOW);
+        let other = CertPolicy {
+            trusted_signers: Some(vec![fake::signer_fingerprint(2)]),
+            revoked: Some(Vec::new()),
+        };
+        assert_refused_everywhere(&spec, &other, "does not trust");
+        let mut long = spec.clone();
+        long.valid_before = long.valid_after + 3601;
+        assert_refused_everywhere(&long, &policy, "more than one hour");
+        for never in ["sw.elevate", "sw.shell"] {
+            let mut s = spec.clone();
+            s.principals.push(never.to_owned());
+            assert_refused_everywhere(&s, &policy, never);
+        }
+        // a one-time certificate of five minutes with `sw.elevate` is refused too: this server never has that right
+        let mut once = spec.clone();
+        once.valid_before = once.valid_after + 300;
+        once.principals = vec!["sw.elevate".to_owned()];
+        assert_refused_everywhere(&once, &policy, "sw.elevate");
+    }
+
+    #[test]
+    fn critical_options_and_extensions_that_openssh_knows_are_no_reason_to_refuse_but_an_unknown_critical_option_is()
+     {
+        let (mut spec, policy) = aap_shaped(NOW);
+        spec.critical
+            .push(("verify-required".into(), String::new()));
+        spec.extensions.push(("permit-pty".into(), String::new()));
+        spec.extensions
+            .push(("something-new@example.com".into(), "x".into()));
+        let x = FakeExec::new(true);
+        assert_eq!(cert_call("health", &spec, &policy, &x).0, 0);
+        // a critical option nobody can honour: sshd would not have let it in, and this does not serve it either
+        let mut bad = spec.clone();
+        bad.critical
+            .push(("require-hardware@example.com".into(), "yes".into()));
+        assert_refused_everywhere(
+            &bad,
+            &policy,
+            "critical option require-hardware@example.com",
+        );
+        // the same name as an extension is only an extension
+        let mut ext = spec.clone();
+        ext.extensions
+            .push(("require-hardware@example.com".into(), "yes".into()));
+        assert_eq!(
+            cert_call("health", &ext, &policy, &FakeExec::new(true)).0,
+            0
+        );
+    }
+
     #[test]
     fn a_revoked_certificate_is_refused_but_only_that_serial_of_that_signer() {
         let spec = Spec::new(NOW, &["sw.read"]);
@@ -2167,6 +2318,65 @@ docker.service loaded active running Example
         let revoked = parse_revoked(&format!(
             "# header\n12 {a}\n13 {a} a note\nx {a}\n14 not-a-fingerprint\n15\n"
         ));
-        assert_eq!(revoked, vec![(12, a.clone()), (13, a)]);
+        assert_eq!(revoked, vec![(12, a.clone()), (13, a.clone())]);
+        // the shell's reading is strict: one line it cannot read makes the whole list unreadable, and it says which lines
+        let text = format!("# header\n12 {a}\nx {a}\n14 not-a-fingerprint\n15\n");
+        assert_eq!(revoked_strict(&text), None);
+        assert_eq!(revoked_lines(&text).1, vec![3, 4, 5]);
+        assert_eq!(
+            revoked_strict(&format!("# header\n\n12 {a}\n13 {a} a note\n")),
+            Some(vec![(12, a.clone()), (13, a)])
+        );
+        assert_eq!(revoked_strict(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_list_of_revoked_certificates_with_a_damaged_line_refuses_every_call() {
+        let spec = Spec::new(NOW, &["sw.read"]);
+        // the policy as `CertPolicy::read` makes it from a damaged file: the list is unreadable (None)
+        let damaged = format!("12 {}\nthis line is damaged\n", fake::signer_fingerprint(1));
+        let policy = CertPolicy {
+            trusted_signers: Some(vec![fake::signer_fingerprint(1)]),
+            revoked: revoked_strict(&damaged),
+        };
+        assert!(policy.revoked.is_none());
+        assert_refused_everywhere(
+            &spec,
+            &policy,
+            "list of revoked certificates cannot be read",
+        );
+    }
+
+    #[test]
+    fn the_list_of_revoked_certificates_may_hold_thousands_of_entries_and_is_still_bounded() {
+        use std::io::Write;
+        let a = fake::signer_fingerprint(1);
+        let dir = std::env::temp_dir().join(format!("sw-revoked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big");
+        let mut f = std::fs::File::create(&big).unwrap();
+        for n in 1..=5000u64 {
+            writeln!(f, "{n} {a}").unwrap();
+        }
+        drop(f);
+        // far past the 64 KiB of the other lists, inside the limit of this one
+        let len = std::fs::metadata(&big).unwrap().len();
+        assert!(len > MAX_TRUSTED_FILE && len < MAX_REVOKED_FILE, "{len}");
+        let path = big.to_str().unwrap();
+        // (a file of the test's own user: the test passes `user_too`)
+        let text = read_trusted_file_max(path, true, MAX_REVOKED_FILE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&big).unwrap().permissions().mode() & 0o022;
+            if mode == 0 {
+                assert_eq!(revoked_strict(&text.unwrap()).unwrap().len(), 5000);
+            }
+        }
+        #[cfg(not(unix))]
+        assert_eq!(revoked_strict(&text.unwrap()).unwrap().len(), 5000);
+        // the bound still holds: the same file is refused when the limit is lower
+        assert_eq!(read_trusted_file_max(path, true, 1000), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

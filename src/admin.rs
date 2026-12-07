@@ -112,6 +112,33 @@ impl Paths {
     }
 }
 
+/// How far before the moment of signing a certificate starts (clock skew between this PC and the server). Not part of the validity.
+pub const BACKDATE_SECS: u64 = 60;
+
+/// The path with the folder resolved (the file does not have to exist yet) and a link followed, so that another spelling of the same
+/// place (`./`, `..`, a link, another case on Windows) compares equal.
+fn resolved(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let dir = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => std::fs::canonicalize(d),
+        _ => std::fs::canonicalize("."),
+    };
+    match (dir, p.file_name()) {
+        (Ok(d), Some(n)) => d.join(n),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Whether writing the certificate to `out` would replace a key file: the agent's key, or anything of the admin folder (the private key,
+/// its public half, the serial and its lock), however the path is spelled.
+fn protects_a_key_file(out: &Path, agent_key: &Path, paths: &Paths) -> bool {
+    let target = resolved(out);
+    let admin_dir = resolved(&paths.dir);
+    target == resolved(agent_key) || target.starts_with(&admin_dir)
+}
+
 fn exists(p: &Path) -> bool {
     p.symlink_metadata().is_ok()
 }
@@ -686,7 +713,7 @@ pub fn sign(
         .out
         .clone()
         .unwrap_or_else(|| default_out(&req.agent_key));
-    if out == req.agent_key || out == paths.key() || out == paths.public() {
+    if protects_a_key_file(&out, &req.agent_key, paths) {
         return Err(fail(
             E_USAGE,
             lang.pick(
@@ -731,7 +758,10 @@ pub fn sign(
     }
     // 3. the serial, kept on disk before it is used; and the window of time
     let serial = next_serial(paths, now, lang)?;
-    let (valid_after, valid_before) = (now, now + req.valid_secs);
+    // the start is a minute early, so that a server whose clock is a few seconds behind does not refuse a fresh certificate; the LENGTH is
+    // what was asked for (at most an hour), so the one-hour rule of the agent shell holds for the certificate's own window
+    let valid_after = now.saturating_sub(BACKDATE_SECS);
+    let valid_before = valid_after + req.valid_secs;
     let key_id = format!("{identity} serial={serial} at={}", ssh_cert::iso(now));
     // 4. ssh-keygen, in a folder of its own: it writes `<name>-cert.pub` next to the key it signs, and that must not be the person's folder
     let work = unique_work_dir(paths, now);
