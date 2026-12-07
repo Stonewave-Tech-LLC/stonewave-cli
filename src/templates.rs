@@ -9,8 +9,8 @@
 //! Parameters are typed ([`ParamType`]) and validated strictly before anything uses them; text with `;`, spaces, newlines, `{{`, `..` or `/`
 //! never passes. A value only ever reaches a file template (`{{name}}`), never a command.
 //!
-//! This version describes, checks and plans. It has no `apply` and no `remove`: `on_remove` in a step only says what a removal would take
-//! down (data stays), so that the plan a person signs later already contains it.
+//! This file describes, checks and plans. Changing a machine is in `apply.rs` (`module apply` and `module remove`): it takes the same
+//! [`plan_hash`] and applies exactly that plan. `on_remove` in a step says what a removal does with what the apply set up (data stays).
 //!
 //! The plan has a stable hash ([`plan_hash`]); the exact bytes are described there and in `docs/json.md`.
 
@@ -462,7 +462,7 @@ fn parse_mode(s: &str) -> Option<u32> {
     (m & 0o002 == 0).then_some(m)
 }
 
-fn mode_str(m: u32) -> String {
+pub(crate) fn mode_str(m: u32) -> String {
     format!("{m:04o}")
 }
 
@@ -1095,7 +1095,10 @@ impl Step {
         Value::Object(m)
     }
 
-    fn rendered(&self, params: &BTreeMap<String, String>) -> Result<Option<String>, Vec<String>> {
+    pub(crate) fn rendered(
+        &self,
+        params: &BTreeMap<String, String>,
+    ) -> Result<Option<String>, Vec<String>> {
         match &self.kind {
             StepKind::File {
                 source: FileSource::Template { body, .. },
@@ -1145,6 +1148,45 @@ pub fn plan_input(
         "steps": steps,
     });
     Ok(canonical_json(&v))
+}
+
+/// The schema name that goes into the remove-plan hash (see [`remove_plan_hash`]).
+pub const REMOVE_PLAN_HASH_SCHEMA: &str = "stonewave.remove_plan/1";
+
+/// The exact text that [`remove_plan_hash`] hashes: the canonical JSON of
+///
+/// ```text
+/// {"module": <name>, "schema": "stonewave.remove_plan/1",
+///  "steps": [<every step, in REVERSE manifest order: {"id", "kind", "on_remove", "touches"}>], "version": <module version>}
+/// ```
+///
+/// It comes from the manifest alone (no parameters, no state file, nothing of the machine), so a person or a device can sign it before anything
+/// is set up. What a removal really does is narrower: only what the state file of an apply says, see `apply.rs`.
+pub fn remove_plan_input(module: &Module) -> String {
+    let steps: Vec<Value> = module
+        .steps
+        .iter()
+        .rev()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "kind": s.kind_name(),
+                "on_remove": s.on_remove,
+                "touches": s.touches(),
+            })
+        })
+        .collect();
+    canonical_json(&json!({
+        "schema": REMOVE_PLAN_HASH_SCHEMA,
+        "module": module.name,
+        "version": module.version,
+        "steps": steps,
+    }))
+}
+
+/// SHA-256, as lower case hex, of [`remove_plan_input`].
+pub fn remove_plan_hash(module: &Module) -> String {
+    crate::relay::sha256_hex(remove_plan_input(module).as_bytes())
 }
 
 // ---------------------------------------------------------------- check
@@ -1227,7 +1269,7 @@ fn ran(p: &dyn Probe, cmd: &str, args: &[&str]) -> Option<Ran> {
 }
 
 /// The primary keys in `gpg --show-keys --with-colons` output: the fingerprint and the validity letter gpg gives (`e` expired, `r` revoked).
-fn primary_keys(text: &str) -> Vec<(String, char)> {
+pub(crate) fn primary_keys(text: &str) -> Vec<(String, char)> {
     let mut out = Vec::new();
     let mut validity: Option<char> = None;
     for line in text.lines() {
@@ -1246,23 +1288,60 @@ fn primary_keys(text: &str) -> Vec<(String, char)> {
     out
 }
 
-/// What one row of `ufw status` says about a port.
-enum UfwRow {
-    /// The row is about this port: allowed (`true`) or blocked (`false`).
-    Port(bool),
-    /// The row is about other ports.
+/// What the primary keys of a key file say about the pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyVerdict {
+    /// Every primary key in the file is the pinned one, and none is expired or revoked.
+    Pinned,
+    /// No primary key could be read from the output.
+    Empty,
+    /// A primary key with another fingerprint is in the file (also next to the pinned one).
     Other,
-    /// The "To" column is not a port form that is understood (an app profile, a name).
+    /// The pinned primary key has expired or was revoked.
+    Expired,
+}
+
+/// Judges the output of `gpg --show-keys --with-colons` against the pinned primary fingerprint. The set of primary keys has to be exactly
+/// the pin (the same key listed twice is still only that key).
+pub(crate) fn key_verdict(colons: &str, pin: &str) -> KeyVerdict {
+    let keys = primary_keys(colons);
+    if keys.is_empty() {
+        KeyVerdict::Empty
+    } else if keys.iter().any(|(f, _)| f != pin) {
+        KeyVerdict::Other
+    } else if keys.iter().any(|(_, v)| matches!(v, 'e' | 'r')) {
+        KeyVerdict::Expired
+    } else {
+        KeyVerdict::Pinned
+    }
+}
+
+/// What one row of `ufw status` says about a port.
+#[derive(Debug, PartialEq, Eq)]
+enum UfwRow {
+    /// The row is about this port. `allow` is false for `DENY` and `REJECT` (`LIMIT` admits connections, so it allows), `v6` for the IPv6 twin
+    /// of a rule, `everyone` when the "From" column is `Anywhere` (a rule for one source does not open the port to everybody).
+    Port {
+        allow: bool,
+        v6: bool,
+        everyone: bool,
+    },
+    /// The row is about other ports, or about outbound or routed traffic (`OUT`, `FWD`).
+    Other,
+    /// The "To" column is not a port form that is understood (an app profile, a name, an interface).
     Profile,
 }
 
 /// `80/tcp`, `80`, `80,443/tcp`, `8000:9000/tcp`, `80 (v6)`; anything else in the "To" column (an app profile like `Caddy HTTPS`) is not understood.
+/// The "From" column is read too: `Anywhere` (also `Anywhere (v6)`) is everybody, anything else is one source. `ALLOW OUT` and `ALLOW FWD` are
+/// not inbound and do not count.
 fn ufw_row(line: &str, port: u16, proto: Proto) -> Option<UfwRow> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let at = words
         .iter()
         .position(|w| matches!(*w, "ALLOW" | "DENY" | "REJECT" | "LIMIT"))?;
-    let allow = words[at] == "ALLOW";
+    let allow = matches!(words[at], "ALLOW" | "LIMIT");
+    let v6 = words[..at].contains(&"(v6)");
     let to: Vec<&str> = words[..at]
         .iter()
         .copied()
@@ -1295,14 +1374,33 @@ fn ufw_row(line: &str, port: u16, proto: Proto) -> Option<UfwRow> {
         }
         None => i.parse::<u16>() == Ok(port),
     });
-    Some(if hit {
-        UfwRow::Port(allow)
-    } else {
-        UfwRow::Other
+    if !hit {
+        return Some(UfwRow::Other);
+    }
+    // after the action: an optional direction, then the source
+    let mut from: Vec<&str> = words[at + 1..]
+        .iter()
+        .copied()
+        .filter(|w| *w != "(v6)")
+        .collect();
+    match from.first().copied() {
+        Some("OUT" | "FWD") => return Some(UfwRow::Other),
+        Some("IN") => {
+            from.remove(0);
+        }
+        _ => {}
+    }
+    Some(UfwRow::Port {
+        allow,
+        v6,
+        everyone: from == ["Anywhere"],
     })
 }
 
-fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> Finding {
+/// The ufw program (checked with `presence`).
+pub(crate) const UFW: &str = "/usr/sbin/ufw";
+
+pub(crate) fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> Finding {
     match &step.kind {
         StepKind::AptRepo {
             key_fingerprint,
@@ -1364,26 +1462,19 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                 "gpg",
                 &["--show-keys", "--with-colons", keyring_path.as_str()],
             ) {
-                Some(r) if r.code == Some(0) => {
-                    let keys = primary_keys(&r.stdout);
-                    let only_pinned =
-                        !keys.is_empty() && keys.iter().all(|(f, _)| f == key_fingerprint);
-                    if !only_pinned {
-                        found(
-                            Status::Differs,
-                            "the key file is not exactly the one key with the pinned fingerprint (another key is in it, or it is not there)",
-                            "die Schlüsseldatei ist nicht genau der eine Schlüssel mit dem festgelegten Fingerabdruck (ein anderer Schlüssel steckt darin, oder er fehlt)",
-                        )
-                    } else if keys.iter().any(|(_, v)| matches!(v, 'e' | 'r')) {
-                        found(
-                            Status::Differs,
-                            "the pinned signing key has expired or was revoked",
-                            "der festgelegte Signaturschlüssel ist abgelaufen oder widerrufen",
-                        )
-                    } else {
-                        plain_ok()
-                    }
-                }
+                Some(r) if r.code == Some(0) => match key_verdict(&r.stdout, key_fingerprint) {
+                    KeyVerdict::Pinned => plain_ok(),
+                    KeyVerdict::Expired => found(
+                        Status::Differs,
+                        "the pinned signing key has expired or was revoked",
+                        "der festgelegte Signaturschlüssel ist abgelaufen oder widerrufen",
+                    ),
+                    KeyVerdict::Empty | KeyVerdict::Other => found(
+                        Status::Differs,
+                        "the key file is not exactly the one key with the pinned fingerprint (another key is in it, or it is not there)",
+                        "die Schlüsseldatei ist nicht genau der eine Schlüssel mit dem festgelegten Fingerabdruck (ein anderer Schlüssel steckt darin, oder er fehlt)",
+                    ),
+                },
                 _ => gap(
                     "the fingerprint of the signing key could not be read",
                     "der Fingerabdruck des Signaturschlüssels ließ sich nicht lesen",
@@ -1570,12 +1661,23 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
             }
         }
         StepKind::FirewallAllow { port, proto } => {
-            if !p.exists("/usr/sbin/ufw") {
-                return found(
-                    Status::Ok,
-                    "ufw is not installed: nothing this module manages blocks the port",
-                    "ufw ist nicht installiert: nichts, was dieses Modul verwaltet, sperrt den Port",
-                );
+            match p.presence(UFW) {
+                Presence::Absent => {
+                    return found(
+                        Status::Ok,
+                        "ufw is not installed: nothing this module manages blocks the port",
+                        "ufw ist nicht installiert: nichts, was dieses Modul verwaltet, sperrt den Port",
+                    );
+                }
+                Presence::Unknown => {
+                    return gap(
+                        "whether ufw is installed could not be looked at (no right to enter a folder)",
+                        "ob ufw installiert ist, ließ sich nicht ansehen (kein Recht, einen Ordner zu betreten)",
+                        "root",
+                        "root",
+                    );
+                }
+                Presence::Present => {}
             }
             let Some(r) = ran(p, "ufw", &["status"]) else {
                 return gap(
@@ -1609,24 +1711,56 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                     "ein ufw, das `Status: active` ausgibt",
                 );
             }
-            let mut allowed = false;
-            let mut blocked = false;
-            let mut profile = false;
+            // IPv4 is what the step wants: a rule that exists only as `(v6)` does not open it. A rule for one source does not open it for everybody.
+            let (mut allowed, mut blocked, mut one_source, mut v6_only, mut profile) =
+                (false, false, false, false, false);
             for line in r.stdout.lines().skip(1) {
                 match ufw_row(line, *port, *proto) {
-                    Some(UfwRow::Port(true)) => allowed = true,
-                    Some(UfwRow::Port(false)) => blocked = true,
+                    Some(UfwRow::Port {
+                        allow: true,
+                        v6: false,
+                        everyone: true,
+                    }) => allowed = true,
+                    Some(UfwRow::Port {
+                        allow: true,
+                        v6: false,
+                        everyone: false,
+                    }) => one_source = true,
+                    Some(UfwRow::Port {
+                        allow: true,
+                        v6: true,
+                        everyone: true,
+                    }) => v6_only = true,
+                    Some(UfwRow::Port {
+                        allow: false,
+                        v6: false,
+                        everyone: true,
+                    }) => blocked = true,
+                    // a deny for one source or for IPv6 only does not close the port for everybody on IPv4
+                    Some(UfwRow::Port { .. }) => {}
                     Some(UfwRow::Profile) => profile = true,
                     Some(UfwRow::Other) | None => {}
                 }
             }
-            if allowed && !blocked {
-                plain_ok()
-            } else if blocked {
+            if blocked {
                 found(
                     Status::Differs,
                     "a rule denies the port",
                     "eine Regel sperrt den Port",
+                )
+            } else if allowed {
+                plain_ok()
+            } else if one_source {
+                found(
+                    Status::Differs,
+                    "the port is allowed only from certain sources, not from everywhere",
+                    "der Port ist nur von bestimmten Quellen erlaubt, nicht von überall",
+                )
+            } else if v6_only {
+                found(
+                    Status::Missing,
+                    "the port is allowed for IPv6 only: no rule allows it for IPv4",
+                    "der Port ist nur für IPv6 erlaubt: keine Regel erlaubt ihn für IPv4",
                 )
             } else if profile {
                 found(
@@ -1797,8 +1931,8 @@ pub fn list_text(lang: Lang) -> String {
     out.push_str(&format!(
         "\n{}\n",
         lang.pick(
-            "Nur lesen: `stonewave module check <modul>` und `stonewave module plan <modul> --param name=wert`. Einrichten und Abbauen gibt es in dieser Version noch nicht.",
-            "Read only: `stonewave module check <module>` and `stonewave module plan <module> --param name=value`. Setting up and taking down do not exist in this version yet."
+            "Lesen: `stonewave module check <modul>` und `stonewave module plan <modul> --param name=wert`. Ändern (als root, mit dem plan_hash): `stonewave module apply <modul> --param name=wert --plan-hash <hash>` und `stonewave module remove <modul> --plan-hash <hash>`.",
+            "Read: `stonewave module check <module>` and `stonewave module plan <module> --param name=value`. Change (as root, with the plan_hash): `stonewave module apply <module> --param name=value --plan-hash <hash>` and `stonewave module remove <module> --plan-hash <hash>`."
         )
     ));
     out
@@ -2003,6 +2137,7 @@ pub fn plan_json(now: u64, m: &Module, params: &BTreeMap<String, String>, pl: &P
         "version": m.version,
         "params": params_json(params),
         "plan_hash": pl.hash,
+        "remove_plan_hash": remove_plan_hash(m),
         "service": service_json(&pl.run.service),
         "needs_root": pl.run.steps.iter().any(|c| c.step.needs_root() && c.finding.status != Status::Ok),
         "steps": steps,
@@ -2017,8 +2152,8 @@ pub fn plan_text(m: &Module, params: &BTreeMap<String, String>, pl: &Plan, lang:
         m.name,
         m.version,
         lang.pick(
-            "Es wird nur gelesen und gezeigt: Dieser Befehl ändert nichts. Einrichten gibt es in dieser Version noch nicht.",
-            "Read and show only: this command changes nothing. Setting up does not exist in this version yet."
+            "Es wird nur gelesen und gezeigt: Dieser Befehl ändert nichts. Eingerichtet wird mit `stonewave module apply <modul> --plan-hash <hash>` (als root).",
+            "Read and show only: this command changes nothing. To set it up: `stonewave module apply <module> --plan-hash <hash>` (as root)."
         )
     );
     out.push_str(&service_line(&pl.run.service, lang));
@@ -2028,7 +2163,8 @@ pub fn plan_text(m: &Module, params: &BTreeMap<String, String>, pl: &Plan, lang:
         lang.pick("Parameter", "Parameters"),
         p.join(", ")
     ));
-    out.push_str(&format!("plan_hash: {}\n\n", pl.hash));
+    out.push_str(&format!("plan_hash: {}\n", pl.hash));
+    out.push_str(&format!("remove_plan_hash: {}\n\n", remove_plan_hash(m)));
     for (i, c) in pl.run.steps.iter().enumerate() {
         let what = if c.finding.status == Status::Ok {
             lang.pick(
@@ -2656,6 +2792,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_remove_plan_hash_comes_from_the_manifest_alone_in_reverse_order() {
+        let m = web();
+        let input = remove_plan_input(&m);
+        assert!(input.starts_with(r#"{"module":"web","schema":"stonewave.remove_plan/1","steps":[{"id":"firewall-https","kind":"firewall_allow","on_remove":"delete_rule","touches":["port:443/tcp"]},"#), "{input}");
+        assert!(input.ends_with(r#"{"id":"apt-repo","kind":"apt_repo","on_remove":"delete","touches":["path:/usr/share/keyrings/caddy-stable-archive-keyring.gpg","path:/etc/apt/sources.list.d/caddy-stable.list"]}],"version":"1"}"#), "{input}");
+        assert_eq!(
+            remove_plan_hash(&m),
+            crate::relay::sha256_hex(input.as_bytes())
+        );
+        // no parameter is in it, and it is not the apply hash
+        assert!(!input.contains("example.com"));
+        assert_ne!(remove_plan_hash(&m), plan_hash(&m, &params(&[])).unwrap().0);
+        // a changed `on_remove` is another plan
+        let mut m2 = web();
+        m2.steps[1].on_remove = "keep".into();
+        assert_ne!(remove_plan_hash(&m2), remove_plan_hash(&m));
+        // `module plan` prints it
+        let ps = params(&[]);
+        let pl = plan(&complete(&ps), &m, &ps).unwrap();
+        assert_eq!(
+            plan_json(1, &m, &ps, &pl)["remove_plan_hash"],
+            remove_plan_hash(&m)
+        );
+        assert!(plan_text(&m, &ps, &pl, Lang::En).contains(&remove_plan_hash(&m)));
+    }
+
     // ---- check against made-up servers
 
     #[test]
@@ -2892,9 +3055,43 @@ mod tests {
             run("80,443/tcp                 ALLOW       Anywhere\n"),
             (Status::Ok, Status::Ok)
         );
+        // an IPv6 row alone does not open the port for IPv4
         assert_eq!(
             run("80,443/tcp (v6)            ALLOW       Anywhere (v6)\n"),
+            (Status::Missing, Status::Missing)
+        );
+        assert_eq!(
+            run(
+                "80,443/tcp                 ALLOW       Anywhere\n80,443/tcp (v6)            ALLOW       Anywhere (v6)\n"
+            ),
             (Status::Ok, Status::Ok)
+        );
+        // an allow for one source is not open to everybody
+        assert_eq!(
+            run(
+                "80/tcp                     ALLOW       192.0.2.1\n443/tcp                    ALLOW       203.0.113.0/24\n"
+            ),
+            (Status::Differs, Status::Differs)
+        );
+        // outbound and routed rules are not inbound
+        assert_eq!(
+            run(
+                "80/tcp                     ALLOW OUT   Anywhere\n443/tcp                    ALLOW FWD   Anywhere\n"
+            ),
+            (Status::Missing, Status::Missing)
+        );
+        // `ALLOW IN` is inbound, and `LIMIT` admits connections (it is not a block)
+        assert_eq!(
+            run(
+                "80/tcp                     ALLOW IN    Anywhere\n443/tcp                    LIMIT       Anywhere\n"
+            ),
+            (Status::Ok, Status::Ok)
+        );
+        // a deny for one source does not close the port for everybody
+        assert_eq!(
+            run("80/tcp                     DENY        198.51.100.7\n80/tcp                     ALLOW       Anywhere\n")
+            .0,
+            Status::Ok
         );
         // a range
         assert_eq!(
@@ -2929,6 +3126,23 @@ mod tests {
         let f = check(&p, &m, &ps).steps[4].finding.clone();
         assert_eq!(f.status, Status::Missing);
         assert!(f.detail.unwrap().0.contains("app profile"));
+    }
+
+    #[test]
+    fn whether_ufw_is_installed_is_asked_with_presence() {
+        let ps = params(&[]);
+        let m = web();
+        // not installed: ok, and the sentence says so
+        let mut p = complete(&ps);
+        p.files.remove("/usr/sbin/ufw");
+        let f = check(&p, &m, &ps).steps[4].finding.clone();
+        assert_eq!(f.status, Status::Ok);
+        assert!(f.detail.unwrap().0.contains("not installed"));
+        // a folder that cannot be entered is not "not installed"
+        let p = complete(&ps).deny("/usr/sbin/ufw");
+        let f = check(&p, &m, &ps).steps[4].finding.clone();
+        assert_eq!(f.status, Status::NotCollected);
+        assert_eq!(f.needs.unwrap().0, "root");
     }
 
     #[test]

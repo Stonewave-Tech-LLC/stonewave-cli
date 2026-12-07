@@ -325,9 +325,20 @@ fn run_with_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Option<Strin
 
 /// The same, with stdout, stderr and the exit code kept apart.
 fn run_with_timeout_split(cmd: &str, args: &[&str], timeout: Duration) -> Option<Ran> {
+    run_with_env(cmd, args, &[], timeout)
+}
+
+/// [`run_with_timeout_split`] with extra environment variables (`apply.rs` runs its changing commands through it).
+pub(crate) fn run_with_env(
+    cmd: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<Ran> {
     let mut child = Command::new(cmd)
         .args(args)
         .env("LC_ALL", "C")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

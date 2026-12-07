@@ -1,8 +1,8 @@
 # Templates
 
-Each folder here is one **module**: a declarative recipe for a service that a server may be missing. `stonewave module list` shows them, `stonewave module check <module>` says what is already in place, and `stonewave module plan <module> --param name=value` shows what a setup would change.
+Each folder here is one **module**: a declarative recipe for a service that a server may be missing. `stonewave module list` shows them, `stonewave module check <module>` says what is already in place, and `stonewave module plan <module> --param name=value` shows what a setup would change. `stonewave module apply <module> --param name=value --plan-hash <hash>` does it.
 
-The manifests are embedded into the program (`src/templates.rs`), so they ship in the same signed release with the same checksums. There is no `apply` and no `remove` command in this version: modules are described, checked and planned, nothing more.
+The manifests are embedded into the program (`src/templates.rs`), so they ship in the same signed release with the same checksums. `stonewave module apply` sets a module up and `stonewave module remove` takes back what the apply set up (both need root, see "Apply and remove" below); `list`, `check` and `plan` only read.
 
 ## Rules
 
@@ -29,7 +29,7 @@ A template file (next to `module.json`) may use `{{name}}` for a declared parame
 
 ## The step kinds
 
-Every step has `id`, `kind`, `description` (`en` and `de`) and `on_remove`. `on_remove` says what a later removal would do (data always stays): `keep`, or one value per kind.
+Every step has `id`, `kind`, `description` (`en` and `de`) and `on_remove`. `on_remove` says what `module remove` does with what the apply set up (data always stays): `keep`, or one value per kind.
 
 | Kind | Fields | Check (read only) | Needs root to apply | Touches |
 |---|---|---|---|---|
@@ -37,7 +37,7 @@ Every step has `id`, `kind`, `description` (`en` and `de`) and `on_remove`. `on_
 | `apt_package` | `package` | `dpkg-query -W -f=${Status}` | yes | the package |
 | `file` | `path`, `mode`, `owner`, and `template` or `secret` (`{"bytes": 32, "encoding": "hex"}`) | content equals the rendered template; `stat` for mode and owner. A secret is only checked for existing with the right mode | yes | the path |
 | `systemd_unit_enabled` | `unit`, `start` | `systemctl is-enabled`, and with `start` also `is-active` | yes | the unit |
-| `firewall_allow` | `port`, `proto` | `ufw status`: only ufw is managed; where ufw is absent or inactive nothing blocks the port | yes | the port |
+| `firewall_allow` | `port`, `proto` | `ufw status`: only ufw is managed; where ufw is absent or inactive nothing blocks the port. A rule counts only when it allows the port for IPv4 from everywhere (`Anywhere`): a rule for one source, an IPv6-only row, `ALLOW OUT` and `ALLOW FWD` do not. `LIMIT` counts as allowed | yes | the port |
 
 `on_remove` values: `apt_repo` keep/delete, `apt_package` keep/uninstall, `file` keep/delete (a secret: keep), `systemd_unit_enabled` keep/disable, `firewall_allow` keep/delete_rule.
 
@@ -45,15 +45,47 @@ Every step has `id`, `kind`, `description` (`en` and `de`) and `on_remove`. `on_
 
 A check gives each step `ok`, `missing`, `differs` or `not_collected`. `not_collected` means it could not be looked at (no root, a command that did not answer, a missing parameter) and is never "ok" and never "missing".
 
+## Apply and remove
+
+`stonewave module apply <module> [--param name=value ...] --plan-hash <sha256>` (root, Linux only):
+
+1. It recomputes the plan on this machine and **refuses unless its hash is the one given** (exit `3`, nothing changed). So the person, or the device that signs the hash, applies exactly the plan they saw. Without root it refuses too (exit `4`). `--dry-run` prints the plan and changes nothing; the hash is then optional.
+2. It walks the steps in manifest order. Right before each step it looks at the machine (an earlier step changes what a later one finds) and does only what is not yet in the wanted state. It stops at the first failure with an error, and the steps after it are `not_run`. It ends with a `check` of every step and reports it.
+3. A second apply changes nothing.
+
+What each step kind does:
+
+| Kind | Apply |
+|---|---|
+| `apt_repo` | Downloads the key with `curl -fsSL --proto =https --proto-redir =https` into a temp file in a new folder of mode 0700, with a **throw-away `GNUPGHOME`** in that folder (never `~/.gnupg`). `gpg --show-keys --with-colons` must show **only** primary keys equal to the pinned fingerprint (any other primary key, two primaries, an expired or revoked one, or no key at all fails the step before anything is installed). Only then `gpg --dearmor`, the result is checked again, and written atomically (temp file and rename) to `keyring_path` with mode 0644. The list file is written exactly as `list_content`, mode 0644. Then **`apt-get update`**: if it fails the step fails (an expired signing subkey shows up only here). The temp folder is deleted in every case. |
+| `apt_package` | `DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends <package>` |
+| `file` | Renders the template and writes it atomically with the manifest mode and owner, only to a path on `allowed_paths`. A secret is generated on the machine, written once with mode 0600 and never printed, hashed, logged or stored in the state file; a secret file with the wrong mode only gets its mode repaired, its content is never written again. |
+| `systemd_unit_enabled` | `systemctl enable --now <unit>` (`enable` when `start` is false). When a file step changed a file and the unit already runs, `systemctl reload-or-restart <unit>` instead. |
+| `firewall_allow` | If ufw is not installed it does **not** install it: the step is `skipped` with the note that no firewall is managed, and does not fail. If ufw is installed, `ufw allow <port>/<proto>`. |
+
+Every command is a fixed argument list built from manifest fields, with no shell. A parameter only ever reaches the content of a file.
+
+**State.** An apply writes what **it** changed to `/var/lib/stonewave/modules/<module>.json` (mode 0600, root; schema `stonewave.module_state/1`), after each change: the packages it installed (not those that were already there), the files it created or replaced (the old content of a replaced file is kept in `/var/lib/stonewave/modules/<module>.backups/`, mode 0600), the ufw rules it added (a rule that ufw says it already had is not recorded), and the units it enabled or started. A run that changes nothing writes nothing. A state file of another module version, or one that cannot be read, stops both commands.
+
+`stonewave module remove <module> --plan-hash <sha256>` (root) undoes **only what the state file says**, in reverse manifest order, and then deletes the state file and the backups. Its hash is the **remove-plan hash**, which `module plan` prints next to `plan_hash` (and `module remove --dry-run` too). It is the SHA-256 of a canonical JSON of the manifest's steps in reverse order (`id`, `kind`, `on_remove`, `touches`); it does not depend on parameters, the machine or the state file, so it can be signed before anything is set up. Per kind, following the step's `on_remove`:
+
+- a file the apply created is deleted, a file it replaced is restored from the backup with its old mode and owner; a file that is not what the apply wrote any more (changed by hand since) is **left in place** and said so; a generated secret is never deleted;
+- a package the apply installed is removed with **`apt-get remove`, not `purge`**: configuration files the package keeps stay, as do packages it pulled in (no `autoremove`);
+- a unit the apply enabled is disabled, one it started is stopped;
+- a ufw rule the apply added is deleted with `ufw --force delete allow <port>/<proto>`;
+- `on_remove: keep` leaves the step alone.
+
+It never deletes anything the apply did not create. With no state file it says **"nothing to remove"** (exit `0`), so a second remove changes nothing. If a step fails, what is not yet undone stays in the state file, and a second `remove` finishes the job.
+
 ## Pins and what they do not promise
 
-The `web` module pins Caddy's primary signing key fingerprint `65760C51EDEA2017CEA2CA15155B6D79CA56EA34`. It is **corroborated by public sources** (<https://github.com/caddyserver/dist/issues/83>, <https://caddy.community/t/cloudsmith-debian-repository-signing-key-expired/33954>), **not yet verified against the key file**. Caddy's install page does not print a fingerprint. A human has to compare it with a key file they fetched over TLS and inspected (`gpg --show-keys --with-colons`) before any apply relies on it. The pin protects against a swapped key; it does not promise that apt accepts the repository (the signing subkey has expired before).
+The `web` module pins Caddy's primary signing key fingerprint `65760C51EDEA2017CEA2CA15155B6D79CA56EA34`. It is corroborated by public sources (<https://github.com/caddyserver/dist/issues/83>, <https://caddy.community/t/cloudsmith-debian-repository-signing-key-expired/33954>) and was compared with the key file served at the module's `key_url` (fetched over TLS, inspected with `gpg --show-keys --with-colons` in a throw-away `GNUPGHOME`): the only primary key in it has this fingerprint. Caddy's install page does not print a fingerprint, so anyone who relies on the pin should repeat that comparison from a machine that is not the target. The pin protects against a swapped key; it does not promise that apt accepts the repository (the signing subkey has expired before).
 
 `upstream` accepts any IPv4 address or lower case host name with a port: it is a proxy target chosen by whoever supplies the parameter, so whoever approves a plan should read it.
 
 ## The plan hash
 
-`module plan` prints a `plan_hash`: SHA-256 over a canonical JSON of the schema name, module, version, the resolved parameters and every step with its content already rendered. The exact bytes are described in [docs/json.md](../docs/json.md). It does not depend on the machine, so an admin device can sign it before anything is set up.
+`module plan` prints a `plan_hash`: SHA-256 over a canonical JSON of the schema name, module, version, the resolved parameters and every step with its content already rendered. The exact bytes are described in [docs/json.md](../docs/json.md). It does not depend on the machine, so an admin device can sign it before anything is set up. `module plan` also prints the `remove_plan_hash` that `module remove` takes (see "Apply and remove").
 
 ## Adding a module
 

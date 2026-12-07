@@ -121,10 +121,10 @@ The commands that are for people only today are these. The test compares the lis
 - Sign-in and own security: `account.login`, `account.logout`, `this_computer.connect_server`, `this_computer.connect_pc`, `agents.connect`, `agents.rotate`, `agents.run`
 - Team, company and billing: `account.show`
 - Mandates and the kill switch: `this_computer.setup_server`, `this_computer.revoke_server`, `this_computer.disconnect_pc`, `agents.disconnect`, `agents.station_run`, `agents.station_pause`, `agents.station_resume`
-- Not released: `this_computer.update_install`
+- Not released: `this_computer.update_install`, `this_computer.module_apply`, `this_computer.module_remove` (they install software, write files and open ports; a person gives the plan hash)
 <!-- human-only:end -->
 
-In words: `login`, `logout`, `account`, `connect`, `setup`, `revoke`, `update` (without `--check`), `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
+In words: `login`, `logout`, `account`, `connect`, `setup`, `revoke`, `update` (without `--check`), `module apply`, `module remove`, `agent connect`, `agent rotate`, `agent run`, `agent disconnect`
 and `agent station run|pause|resume`. Everything else the table lists reads only.
 
 ## Company agents and personal agents
@@ -410,7 +410,7 @@ See [json.md](json.md) for their fields and for the exit codes of each.
 
 ## Template modules
 
-`module list`, `module check` and `module plan` are read-only commands. In `stonewave actions --json` they are CLI actions (`this_computer.module_list`, `this_computer.module_check`, `this_computer.module_plan`), released for agents like the other reads; they are **not** operations of `agent-shell`. The argv of `module_check` and `module_plan` in the catalogue (`web`, `domain=example.com`) is only a placeholder that shows the shape: call them with the module and parameters you mean (`stonewave module list` shows them). There is no `apply` or `remove` command.
+`module list`, `module check` and `module plan` are read-only commands. In `stonewave actions --json` they are CLI actions (`this_computer.module_list`, `this_computer.module_check`, `this_computer.module_plan`), released for agents like the other reads; they are **not** operations of `agent-shell`. `module apply` and `module remove` change the machine (they install software, write files, open ports) and need root and a `--plan-hash` that a person has seen: they are the CLI actions `this_computer.module_apply` and `this_computer.module_remove`, marked `risky: true` and **`human_only: true`**. Agent mode refuses every `module apply` and `module remove` line (exit 4, reason `human_only` or `not_released`, nothing happens), and neither is an operation of `agent-shell`. The argv of `module_check` and `module_plan` in the catalogue (`web`, `domain=example.com`) is only a placeholder that shows the shape: call the read-only ones with the module and parameters you mean (`stonewave module list` shows them). The argv of `module_apply` and `module_remove` is a placeholder that shows the shape (the hash is made of zeros).
 
 ## Named server operations (agent SSH)
 
