@@ -1019,7 +1019,7 @@ fn apt_args<'a>(verb: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
 
 /// Mode and owner of a file as `stat` says it.
 fn meta_of(host: &dyn Host, path: &str) -> Option<(u32, String)> {
-    let r = host.run_checked("stat", &["-c", "%a:%U:%G", path])?;
+    let r = host.run_fixed("stat", &["-c", "%a:%U:%G", path])?;
     if r.code != Some(0) {
         return None;
     }
@@ -1041,7 +1041,7 @@ fn plain(step: &Step) -> StepResult {
 /// `(enabled, active)` of a unit as systemd says it now.
 fn unit_state(host: &dyn Host, unit: &str) -> (bool, bool) {
     let word = |args: &[&str]| {
-        host.run_checked("systemctl", args)
+        host.run_fixed("systemctl", args)
             .and_then(|r| r.stdout.split_whitespace().next().map(str::to_owned))
     };
     (
@@ -1894,7 +1894,7 @@ fn undo(host: &dyn Host, module: &Module, step: &Step, s: &StepState) -> Result<
                 _ => None,
             }) {
                 let masked = host
-                    .run_checked("systemctl", &["is-enabled", u])
+                    .run_fixed("systemctl", &["is-enabled", u])
                     .is_some_and(|r| r.stdout.split_whitespace().next() == Some("masked"));
                 if masked {
                     exec_ok(host, "systemctl unmask", "systemctl", &["unmask", u], &[])?;
@@ -2226,6 +2226,8 @@ mod tests {
         curl_fails: bool,
         update_fails: bool,
         install_fails: bool,
+        /// `systemctl enable` fails
+        enable_fails: bool,
         remove_fails: bool,
         /// folders that are not safe (not root's alone)
         bad_dirs: BTreeSet<String>,
@@ -2264,6 +2266,7 @@ mod tests {
                 curl_fails: false,
                 update_fails: false,
                 install_fails: false,
+                enable_fails: false,
                 remove_fails: false,
                 bad_dirs: BTreeSet::new(),
                 symlinks: BTreeSet::new(),
@@ -2521,6 +2524,9 @@ mod tests {
                     let unit = args.last()?.to_string();
                     match args[0] {
                         "enable" => {
+                            if w.enable_fails {
+                                return Some(ran(1, "", "Failed to enable unit"));
+                            }
                             w.enabled.insert(unit.clone());
                             if args.contains(&"--now") {
                                 w.active.insert(unit);
@@ -3548,6 +3554,48 @@ mod tests {
             "the rule the first run added stays recorded"
         );
         assert_eq!(flag(&sim, "firewall-https", "rule_added"), Some(true));
+    }
+
+    #[test]
+    fn a_unit_an_earlier_run_enabled_stays_recorded_when_a_later_enable_fails() {
+        let sim = Sim::new().with(|w| w.postinst_starts = false);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        // the admin stops the unit; the second run tries to start it again and `systemctl enable` fails
+        {
+            let mut w = sim.w();
+            w.active.remove("caddy.service");
+            w.enable_fails = true;
+        }
+        sim.clear_log();
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Failed, "{:?}", r.steps);
+        assert!(
+            sim.log()
+                .contains(&"systemctl enable --now caddy.service".to_owned())
+        );
+        assert_eq!(flag(&sim, "service", "unit_enabled"), Some(true));
+        assert_eq!(flag(&sim, "service", "unit_started"), Some(true));
+        // a first run whose enable fails records nothing for the unit
+        let fresh = Sim::new().with(|w| {
+            w.postinst_starts = false;
+            w.enable_fails = true;
+        });
+        assert_eq!(do_apply(&fresh).result, Finish::Failed);
+        assert_eq!(flag(&fresh, "service", "unit_enabled"), None);
+    }
+
+    #[test]
+    fn the_probes_of_apply_never_use_the_callers_environment() {
+        // every read-only probe in this file goes through `run_fixed` (fixed PATH and a cleared environment on a real machine); the only
+        // `run_checked` left outside the tests is the trait wiring of `RealHost`
+        let src = include_str!("apply.rs");
+        let code = src.split("mod tests {").next().unwrap();
+        let left: Vec<&str> = code
+            .lines()
+            .filter(|l| l.contains("run_checked"))
+            .filter(|l| !l.contains("fn run_checked") && !l.contains("SYSTEM.run_checked"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
