@@ -344,7 +344,7 @@ jobs:
       - name: the agent reads the logs over the agent sshd (certificate made here)
         run: |
           set -eu
-          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
+          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent -n sw.logs -V +30m "$RUNNER_TEMP/user.pub"
           ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 logs > agent-logs.json
           python3 -m json.tool agent-logs.json | head -80
@@ -373,7 +373,7 @@ jobs:
         run: |
           set -eu
           # a real agent login and a process of the agent user, so revoke has something to end
-          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-revoke -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
+          ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-revoke -n sw.logs -V +30m "$RUNNER_TEMP/user.pub"
           timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
           sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
@@ -402,7 +402,7 @@ jobs:
             rc=0; sudo stonewave setup --yes --own-logs --trust-file "$RUNNER_TEMP/ca.pub" > setup-$i.txt 2>&1 || rc=$?
             cat setup-$i.txt
             if [ "$rc" -ne 0 ]; then echo "round $i: setup exited with status $rc"; exit 1; fi
-            ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-round-$i -n sw.logs -V +1h "$RUNNER_TEMP/user.pub"
+            ssh-keygen -q -s "$RUNNER_TEMP/ca" -I ci-agent-round-$i -n sw.logs -V +30m "$RUNNER_TEMP/user.pub"
             timeout 60 ssh -p 2222 -i "$RUNNER_TEMP/user" -o CertificateFile="$RUNNER_TEMP/user-cert.pub" -o IdentitiesOnly=yes -o BatchMode=yes \
               -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null stonewave-agent@127.0.0.1 health >/dev/null
             sudo -u stonewave-agent setsid nohup sleep 600 >/dev/null 2>&1 &
