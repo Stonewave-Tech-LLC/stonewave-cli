@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::doctor::{Probe, Ran};
+use crate::doctor::{Presence, Probe, Ran};
 use crate::lang::Lang;
 use crate::services::{self, Kind};
 
@@ -44,8 +44,10 @@ pub struct Embedded {
 /// `web`: the apt repository, key path and list path are those of Caddy's official install guide for Debian and Ubuntu,
 /// <https://caddyserver.com/docs/install#debian-ubuntu-raspbian> (key `https://dl.cloudsmith.io/public/caddy/stable/gpg.key`, keyring
 /// `/usr/share/keyrings/caddy-stable-archive-keyring.gpg`, list `/etc/apt/sources.list.d/caddy-stable.list`). The guide does not print the
-/// key fingerprint. The pinned primary-key fingerprint `65760C51EDEA2017CEA2CA15155B6D79CA56EA34` is the one the repository host's engineer
-/// quotes in <https://github.com/caddyserver/dist/issues/83> (the signing subkey there is `2F5C3BE9886ACD2913299EFBABA1F9B8875A6661`).
+/// key fingerprint. The pinned primary-key fingerprint `65760C51EDEA2017CEA2CA15155B6D79CA56EA34` is corroborated by public sources, **not yet
+/// verified against the key file**: <https://github.com/caddyserver/dist/issues/83> (the signing subkey there is
+/// `2F5C3BE9886ACD2913299EFBABA1F9B8875A6661`) and <https://caddy.community/t/cloudsmith-debian-repository-signing-key-expired/33954>.
+/// A human has to compare it with a key file they fetched and inspected before any apply relies on it.
 /// JSON has no comments, so the sources are cited here.
 pub static EMBEDDED: &[Embedded] = &[Embedded {
     name: "web",
@@ -508,8 +510,13 @@ fn check_template(body: &str, params: &[Param]) -> Result<BTreeSet<String>, Stri
             if open.is_some() {
                 return Err(format!("line {at}: blocks do not nest"));
             }
-            if find(name).is_none() {
+            let Some(p) = find(name) else {
                 return Err(format!("line {at}: parameter `{name}` is not declared"));
+            };
+            if p.required {
+                return Err(format!(
+                    "line {at}: `{name}` is required, so a block on it is pointless: use it outside a block"
+                ));
             }
             used.insert(name.to_owned());
             open = Some(name.to_owned());
@@ -533,6 +540,11 @@ fn check_template(body: &str, params: &[Param]) -> Result<BTreeSet<String>, Stri
             }
             let p = find(name)
                 .ok_or_else(|| format!("line {at}: parameter `{name}` is not declared"))?;
+            if open.is_some() && p.required {
+                return Err(format!(
+                    "line {at}: required parameter `{name}` stands inside an optional block, where a missing value would be skipped silently"
+                ));
+            }
             if !p.required && p.default.is_none() && open.as_deref() != Some(name) {
                 return Err(format!(
                     "line {at}: optional parameter `{name}` has no default and has to be used inside `{{{{?{name}}}}}` ... `{{{{/}}}}`"
@@ -1214,25 +1226,80 @@ fn ran(p: &dyn Probe, cmd: &str, args: &[&str]) -> Option<Ran> {
     p.run_checked(cmd, args)
 }
 
-/// The fingerprints of the primary keys in `gpg --show-keys --with-colons` output.
-fn primary_fingerprints(text: &str) -> Vec<String> {
+/// The primary keys in `gpg --show-keys --with-colons` output: the fingerprint and the validity letter gpg gives (`e` expired, `r` revoked).
+fn primary_keys(text: &str) -> Vec<(String, char)> {
     let mut out = Vec::new();
-    let mut want = false;
+    let mut validity: Option<char> = None;
     for line in text.lines() {
         let f: Vec<&str> = line.split(':').collect();
         match f.first().copied() {
-            Some("pub") => want = true,
-            Some("sub") => want = false,
-            Some("fpr") if want => {
-                if let Some(fp) = f.get(9) {
-                    out.push(fp.to_ascii_uppercase());
+            Some("pub") => validity = Some(f.get(1).and_then(|v| v.chars().next()).unwrap_or('-')),
+            Some("sub") => validity = None,
+            Some("fpr") => {
+                if let (Some(v), Some(fp)) = (validity.take(), f.get(9)) {
+                    out.push((fp.to_ascii_uppercase(), v));
                 }
-                want = false;
             }
             _ => {}
         }
     }
     out
+}
+
+/// What one row of `ufw status` says about a port.
+enum UfwRow {
+    /// The row is about this port: allowed (`true`) or blocked (`false`).
+    Port(bool),
+    /// The row is about other ports.
+    Other,
+    /// The "To" column is not a port form that is understood (an app profile, a name).
+    Profile,
+}
+
+/// `80/tcp`, `80`, `80,443/tcp`, `8000:9000/tcp`, `80 (v6)`; anything else in the "To" column (an app profile like `Caddy HTTPS`) is not understood.
+fn ufw_row(line: &str, port: u16, proto: Proto) -> Option<UfwRow> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let at = words
+        .iter()
+        .position(|w| matches!(*w, "ALLOW" | "DENY" | "REJECT" | "LIMIT"))?;
+    let allow = words[at] == "ALLOW";
+    let to: Vec<&str> = words[..at]
+        .iter()
+        .copied()
+        .filter(|w| *w != "(v6)")
+        .collect();
+    let [spec] = to.as_slice() else {
+        return Some(UfwRow::Profile);
+    };
+    let (ports, p) = match spec.split_once('/') {
+        Some((ports, p)) => (ports, Some(p)),
+        None => (*spec, None),
+    };
+    let item_ok = |i: &str| match i.split_once(':') {
+        Some((a, b)) => a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok(),
+        None => i.parse::<u16>().is_ok(),
+    };
+    if ports.is_empty()
+        || !ports.split(',').all(item_ok)
+        || !p.is_none_or(|p| p == "tcp" || p == "udp")
+    {
+        return Some(UfwRow::Profile);
+    }
+    if p.is_some_and(|p| p != proto.as_str()) {
+        return Some(UfwRow::Other);
+    }
+    let hit = ports.split(',').any(|i| match i.split_once(':') {
+        Some((a, b)) => {
+            let (a, b) = (a.parse::<u16>().unwrap_or(1), b.parse::<u16>().unwrap_or(0));
+            a <= port && port <= b
+        }
+        None => i.parse::<u16>() == Ok(port),
+    });
+    Some(if hit {
+        UfwRow::Port(allow)
+    } else {
+        UfwRow::Other
+    })
 }
 
 fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> Finding {
@@ -1244,8 +1311,16 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
             list_content,
             ..
         } => {
-            let key = p.exists(keyring_path);
-            let list = p.exists(list_path);
+            let (key, list) = (p.presence(keyring_path), p.presence(list_path));
+            if key == Presence::Unknown || list == Presence::Unknown {
+                return gap(
+                    "the signing key or the source list could not be looked at (no right to enter a folder)",
+                    "Signaturschlüssel oder Quellenliste ließen sich nicht ansehen (kein Recht, einen Ordner zu betreten)",
+                    "root",
+                    "root",
+                );
+            }
+            let (key, list) = (key == Presence::Present, list == Presence::Present);
             if !key && !list {
                 return found(
                     Status::Missing,
@@ -1268,20 +1343,20 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                     "root",
                 );
             };
-            let have: BTreeSet<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .collect();
-            if !list_content
-                .lines()
-                .filter(|l| !l.starts_with('#'))
-                .all(|l| have.contains(l))
-            {
+            // every source line (`deb`, `deb-src`) has to be one of the wanted lines and every wanted line has to be there;
+            // comments and blank lines do not count
+            let effective = |t: &str| -> BTreeSet<String> {
+                t.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect()
+            };
+            if effective(&text) != effective(list_content) {
                 return found(
                     Status::Differs,
-                    "the source list does not have the wanted line",
-                    "der Quellenliste fehlt die gewünschte Zeile",
+                    "the source list is not exactly the wanted source line (a line is missing or another source is in it)",
+                    "die Quellenliste ist nicht genau die gewünschte Quellenzeile (eine fehlt oder eine andere Quelle steht darin)",
                 );
             }
             match ran(
@@ -1290,17 +1365,23 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                 &["--show-keys", "--with-colons", keyring_path.as_str()],
             ) {
                 Some(r) if r.code == Some(0) => {
-                    if primary_fingerprints(&r.stdout)
-                        .iter()
-                        .any(|f| f == key_fingerprint)
-                    {
-                        plain_ok()
-                    } else {
+                    let keys = primary_keys(&r.stdout);
+                    let only_pinned =
+                        !keys.is_empty() && keys.iter().all(|(f, _)| f == key_fingerprint);
+                    if !only_pinned {
                         found(
                             Status::Differs,
-                            "the signing key is not the one with the pinned fingerprint",
-                            "der Signaturschlüssel hat nicht den festgelegten Fingerabdruck",
+                            "the key file is not exactly the one key with the pinned fingerprint (another key is in it, or it is not there)",
+                            "die Schlüsseldatei ist nicht genau der eine Schlüssel mit dem festgelegten Fingerabdruck (ein anderer Schlüssel steckt darin, oder er fehlt)",
                         )
+                    } else if keys.iter().any(|(_, v)| matches!(v, 'e' | 'r')) {
+                        found(
+                            Status::Differs,
+                            "the pinned signing key has expired or was revoked",
+                            "der festgelegte Signaturschlüssel ist abgelaufen oder widerrufen",
+                        )
+                    } else {
+                        plain_ok()
                     }
                 }
                 _ => gap(
@@ -1359,8 +1440,19 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                 },
                 FileSource::Secret { .. } => None,
             };
-            if !p.exists(path) {
-                return found(Status::Missing, "the file is not there", "die Datei fehlt");
+            match p.presence(path) {
+                Presence::Present => {}
+                Presence::Absent => {
+                    return found(Status::Missing, "the file is not there", "die Datei fehlt");
+                }
+                Presence::Unknown => {
+                    return gap(
+                        "the file could not be looked at (no right to enter a folder)",
+                        "die Datei ließ sich nicht ansehen (kein Recht, einen Ordner zu betreten)",
+                        "root",
+                        "root",
+                    );
+                }
             }
             if let Some(want) = want {
                 let Some(have) = p.read(path) else {
@@ -1517,22 +1609,15 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                     "ein ufw, das `Status: active` ausgibt",
                 );
             }
-            let with = format!("{port}/{}", proto.as_str());
-            let bare = port.to_string();
             let mut allowed = false;
             let mut blocked = false;
+            let mut profile = false;
             for line in r.stdout.lines().skip(1) {
-                let mut w = line.split_whitespace();
-                let Some(to) = w.next() else { continue };
-                if to != with && to != bare {
-                    continue;
-                }
-                let rest: Vec<&str> = w.filter(|t| *t != "(v6)").collect();
-                let action = rest.first().copied().unwrap_or("");
-                match action {
-                    "ALLOW" => allowed = true,
-                    "DENY" | "REJECT" | "LIMIT" => blocked = true,
-                    _ => {}
+                match ufw_row(line, *port, *proto) {
+                    Some(UfwRow::Port(true)) => allowed = true,
+                    Some(UfwRow::Port(false)) => blocked = true,
+                    Some(UfwRow::Profile) => profile = true,
+                    Some(UfwRow::Other) | None => {}
                 }
             }
             if allowed && !blocked {
@@ -1542,6 +1627,12 @@ fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, String>) -> 
                     Status::Differs,
                     "a rule denies the port",
                     "eine Regel sperrt den Port",
+                )
+            } else if profile {
+                found(
+                    Status::Missing,
+                    "no rule allows the port (rules by app profile or in another form are not understood and do not count)",
+                    "keine Regel erlaubt den Port (Regeln per App-Profil oder in anderer Form werden nicht verstanden und zählen nicht)",
                 )
             } else {
                 found(
@@ -1985,6 +2076,8 @@ mod tests {
         files: HashMap<String, String>,
         /// existing files whose content is not readable
         hidden: BTreeSet<String>,
+        /// paths that cannot be looked at at all (no right to enter a folder on the way)
+        denied: BTreeSet<String>,
         cmds: HashMap<String, Ran>,
         asked: std::sync::Mutex<Vec<String>>,
     }
@@ -2010,6 +2103,10 @@ mod tests {
             self.files.insert(p.into(), t.into());
             self
         }
+        fn deny(mut self, p: &str) -> Self {
+            self.denied.insert(p.into());
+            self
+        }
         fn hide(mut self, p: &str) -> Self {
             self.hidden.insert(p.into());
             self
@@ -2029,6 +2126,15 @@ mod tests {
         }
         fn exists(&self, path: &str) -> bool {
             self.files.contains_key(path) || self.hidden.contains(path)
+        }
+        fn presence(&self, path: &str) -> Presence {
+            if self.denied.contains(path) {
+                Presence::Unknown
+            } else if self.exists(path) {
+                Presence::Present
+            } else {
+                Presence::Absent
+            }
         }
         fn run(&self, cmd: &str, args: &[&str]) -> Option<String> {
             self.run_checked(cmd, args).map(|r| r.stdout)
@@ -2079,7 +2185,7 @@ mod tests {
         Fake::default()
             .file("/proc/self/status", "Uid:\t0\t0\t0\t0\n")
             .file(KEYRING, "binary")
-            .file(LIST, &format!("{list}deb-src [signed-by={KEYRING}] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n"))
+            .file(LIST, &format!("# a comment\n\n{list}"))
             .file(CADDYFILE, &wanted_caddyfile(p))
             .file("/usr/sbin/ufw", "")
             .cmd(
@@ -2671,6 +2777,177 @@ mod tests {
         let mut p = complete(&ps);
         p.files.remove(LIST);
         assert_eq!(check(&p, &m, &ps).steps[0].finding.status, Status::Differs);
+    }
+
+    fn gpg_cmd() -> String {
+        format!("gpg --show-keys --with-colons {KEYRING}")
+    }
+
+    #[test]
+    fn the_key_file_has_to_hold_exactly_the_pinned_key() {
+        let ps = params(&[]);
+        let m = web();
+        let other = "pub:-:255:22:AAAA:1:::-:::scESC::::::23::0:\nfpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n";
+        let pinned =
+            format!("pub:-:255:22:155B6D79CA56EA34:1:::-:::scESC::::::23::0:\nfpr:::::::::{FP}:\n");
+        // the pinned key plus another one: apt would trust both
+        let p = complete(&ps).cmd(&gpg_cmd(), ok(&format!("{pinned}{other}")));
+        let f = check(&p, &m, &ps).steps[0].finding.clone();
+        assert_eq!(f.status, Status::Differs);
+        assert!(f.detail.unwrap().0.contains("exactly"));
+        // either order
+        let p = complete(&ps).cmd(&gpg_cmd(), ok(&format!("{other}{pinned}")));
+        assert_eq!(check(&p, &m, &ps).steps[0].finding.status, Status::Differs);
+        // an empty key file
+        let p = complete(&ps).cmd(&gpg_cmd(), ok(""));
+        assert_eq!(check(&p, &m, &ps).steps[0].finding.status, Status::Differs);
+        // the pinned key twice is still only the pinned key
+        let p = complete(&ps).cmd(&gpg_cmd(), ok(&format!("{pinned}{pinned}")));
+        assert_eq!(check(&p, &m, &ps).steps[0].finding.status, Status::Ok);
+    }
+
+    #[test]
+    fn an_expired_or_revoked_primary_key_differs_with_a_fixed_reason() {
+        let ps = params(&[]);
+        let m = web();
+        for v in ["e", "r"] {
+            let p = complete(&ps).cmd(
+                &gpg_cmd(),
+                ok(&format!(
+                    "pub:{v}:255:22:155B6D79CA56EA34:1:::-:::scESC::::::23::0:\nfpr:::::::::{FP}:\n"
+                )),
+            );
+            let f = check(&p, &m, &ps).steps[0].finding.clone();
+            assert_eq!(f.status, Status::Differs, "{v}");
+            assert!(f.detail.unwrap().0.contains("expired or was revoked"));
+        }
+    }
+
+    #[test]
+    fn an_extra_source_line_in_the_list_differs_but_comments_and_blank_lines_do_not() {
+        let ps = params(&[]);
+        let m = web();
+        let list = match &m.steps[0].kind {
+            StepKind::AptRepo { list_content, .. } => list_content.clone(),
+            _ => unreachable!(),
+        };
+        for extra in [
+            "deb https://packages.example.org/debian stable main\n",
+            "deb [trusted=yes] http://203.0.113.9/repo any main\n",
+            "deb-src [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n",
+        ] {
+            let p = complete(&ps).file(LIST, &format!("{list}{extra}"));
+            let f = check(&p, &m, &ps).steps[0].finding.clone();
+            assert_eq!(f.status, Status::Differs, "{extra}");
+        }
+        let p = complete(&ps).file(LIST, &format!("# one\n\n{list}\n# two\n"));
+        assert_eq!(check(&p, &m, &ps).steps[0].finding.status, Status::Ok);
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_looked_at_is_not_collected_and_a_missing_one_is_missing() {
+        let ps = params(&[]);
+        let m = web();
+        // the parent folder cannot be entered: not "missing"
+        let mut p = complete(&ps).deny(CADDYFILE).deny(KEYRING);
+        p.files.remove(CADDYFILE);
+        let run = check(&p, &m, &ps);
+        for i in [0, 2] {
+            let f = &run.steps[i].finding;
+            assert_eq!(f.status, Status::NotCollected, "{i}");
+            assert_eq!(f.needs.as_ref().unwrap().0, "root");
+        }
+        assert_eq!(run.steps[1].finding.status, Status::Ok);
+        // a path that is really not there stays missing
+        let mut p = complete(&ps);
+        p.files.remove(CADDYFILE);
+        assert_eq!(check(&p, &m, &ps).steps[2].finding.status, Status::Missing);
+    }
+
+    #[test]
+    fn the_real_probe_tells_no_such_path_from_a_path_that_is_there() {
+        let sys = &crate::doctor::SYSTEM;
+        let here = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert_eq!(sys.presence(here), Presence::Present);
+        let gone = concat!(env!("CARGO_MANIFEST_DIR"), "/no-such-folder-here/file");
+        assert_eq!(sys.presence(gone), Presence::Absent);
+    }
+
+    #[test]
+    fn ufw_rows_in_the_forms_ufw_prints_are_understood() {
+        let ps = params(&[]);
+        let m = web();
+        let status = |rows: &str| {
+            format!(
+                "Status: active\n\nTo                         Action      From\n--                         ------      ----\n{rows}"
+            )
+        };
+        let run = |rows: &str| {
+            let p = complete(&ps).cmd("ufw status", ok(&status(rows)));
+            let r = check(&p, &m, &ps);
+            (r.steps[4].finding.status, r.steps[5].finding.status)
+        };
+        // a list of ports in one rule
+        assert_eq!(
+            run("80,443/tcp                 ALLOW       Anywhere\n"),
+            (Status::Ok, Status::Ok)
+        );
+        assert_eq!(
+            run("80,443/tcp (v6)            ALLOW       Anywhere (v6)\n"),
+            (Status::Ok, Status::Ok)
+        );
+        // a range
+        assert_eq!(
+            run(
+                "70:90/tcp                  ALLOW       Anywhere\n443                        ALLOW       Anywhere\n"
+            ),
+            (Status::Ok, Status::Ok)
+        );
+        // the other protocol, or other ports, do not count
+        assert_eq!(
+            run(
+                "80/udp                     ALLOW       Anywhere\n443:500/udp             ALLOW       Anywhere\n"
+            ),
+            (Status::Missing, Status::Missing)
+        );
+        assert_eq!(
+            run("8000:9000/tcp              ALLOW       Anywhere\n"),
+            (Status::Missing, Status::Missing)
+        );
+        // a deny inside a range wins over nothing, and over an allow
+        assert_eq!(
+            run(
+                "400:500/tcp                DENY        Anywhere\n443/tcp                   ALLOW       Anywhere\n"
+            ),
+            (Status::Missing, Status::Differs)
+        );
+        // an app profile cannot be read: it does not match, and the note says so
+        let p = complete(&ps).cmd(
+            "ufw status",
+            ok(&status("Caddy HTTPS                ALLOW       Anywhere\n")),
+        );
+        let f = check(&p, &m, &ps).steps[4].finding.clone();
+        assert_eq!(f.status, Status::Missing);
+        assert!(f.detail.unwrap().0.contains("app profile"));
+    }
+
+    #[test]
+    fn a_required_parameter_may_not_sit_in_an_optional_block_or_be_one() {
+        let ps = web().params;
+        let e = check_template("{{?domain}}\nx\n{{/}}\n", &ps).unwrap_err();
+        assert!(e.contains("required"), "{e}");
+        let e = check_template("{{?email}}\n{{domain}}\n{{/}}\n", &ps).unwrap_err();
+        assert!(e.contains("required parameter `domain`"), "{e}");
+        // at manifest load as well
+        let bad = Module::parse(EMBEDDED[0].manifest, &|_| {
+            Some(
+                "{{?domain}}
+x
+{{/}}
+",
+            )
+        });
+        assert!(bad.unwrap_err().contains("required"));
     }
 
     #[test]

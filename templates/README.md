@@ -23,6 +23,8 @@ The manifests are embedded into the program (`src/templates.rs`), so they ship i
 | `params` | `name`, `type` (`domain`, `port`, `email`, `host_port`, `word`, `bool`), `required`, optional `default`, `description` |
 | `steps` | the steps, in order |
 
+A required parameter is used outside blocks only; a block `{{?name}}` is on an optional parameter (otherwise a missing value would be skipped silently, and the manifest does not load).
+
 A template file (next to `module.json`) may use `{{name}}` for a declared parameter. A line pair `{{?name}}` ... `{{/}}` (each alone on its line) keeps the lines in between only when the parameter has a value. An optional parameter without a default may only be used inside such a block.
 
 ## The step kinds
@@ -39,7 +41,15 @@ Every step has `id`, `kind`, `description` (`en` and `de`) and `on_remove`. `on_
 
 `on_remove` values: `apt_repo` keep/delete, `apt_package` keep/uninstall, `file` keep/delete (a secret: keep), `systemd_unit_enabled` keep/disable, `firewall_allow` keep/delete_rule.
 
+`apt_repo` is only `ok` when the list holds exactly the wanted source line (any other `deb` or `deb-src` line is `differs`) and the key file holds exactly the one pinned primary key (not expired or revoked). A path that cannot be looked at is `not_collected` (needs root), never `missing`. `gpg --show-keys` can create an empty `~/.gnupg` of the calling user on a machine where gpg never ran; there is no other write.
+
 A check gives each step `ok`, `missing`, `differs` or `not_collected`. `not_collected` means it could not be looked at (no root, a command that did not answer, a missing parameter) and is never "ok" and never "missing".
+
+## Pins and what they do not promise
+
+The `web` module pins Caddy's primary signing key fingerprint `65760C51EDEA2017CEA2CA15155B6D79CA56EA34`. It is **corroborated by public sources** (<https://github.com/caddyserver/dist/issues/83>, <https://caddy.community/t/cloudsmith-debian-repository-signing-key-expired/33954>), **not yet verified against the key file**. Caddy's install page does not print a fingerprint. A human has to compare it with a key file they fetched over TLS and inspected (`gpg --show-keys --with-colons`) before any apply relies on it. The pin protects against a swapped key; it does not promise that apt accepts the repository (the signing subkey has expired before).
+
+`upstream` accepts any IPv4 address or lower case host name with a port: it is a proxy target chosen by whoever supplies the parameter, so whoever approves a plan should read it.
 
 ## The plan hash
 

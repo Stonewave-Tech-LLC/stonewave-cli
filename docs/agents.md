@@ -408,6 +408,10 @@ See [json.md](json.md) for their fields and for the exit codes of each.
 
 `stonewave agent station status` and `stonewave agents --plain` have no JSON and print German text. They are for people. Do not use them.
 
+## Template modules
+
+`module list`, `module check` and `module plan` are read-only commands. In `stonewave actions --json` they are CLI actions (`this_computer.module_list`, `this_computer.module_check`, `this_computer.module_plan`), released for agents like the other reads; they are **not** operations of `agent-shell`. The argv of `module_check` and `module_plan` in the catalogue (`web`, `domain=example.com`) is only a placeholder that shows the shape: call them with the module and parameters you mean (`stonewave module list` shows them). There is no `apply` or `remove` command.
+
 ## Named server operations (agent SSH)
 
 Through the agent SSH (`stonewave agent-shell`, the forced command) there is no shell. An operation is a fixed word from one catalogue; `stonewave actions --json` lists it under `server_operations` (schema `stonewave.server_operations/1`, see [json.md](json.md#server_operations-the-catalogue-of-named-server-operations)). The line is read strictly: single spaces, the fixed words, at most one service `id` and an optional trailing `dry-run`. A path, an option, a shell character, a second word or an `id` of the wrong shape is refused.
