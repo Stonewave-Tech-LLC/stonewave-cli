@@ -2318,7 +2318,7 @@ fn a_refused_update_says_so_and_a_failed_check_is_shown_as_it_is() {
 // ------------------------------------------------------------------ the server area
 
 #[test]
-fn the_server_page_lists_the_seven_things_and_what_needs_root() {
+fn the_server_page_lists_the_eight_things_and_what_needs_root() {
     let mut r = Rig::start(snap());
     open_area(&mut r, 1);
     let screen = r.screen();
@@ -2327,6 +2327,7 @@ fn the_server_page_lists_the_seven_things_and_what_needs_root() {
         "Gesundheit",
         "Updates",
         "Logs",
+        "Dienste",
         "Zustand der Leitung",
         "Einrichten …",
         "Zugang sperren …",
@@ -2393,7 +2394,7 @@ fn something_that_is_not_the_expected_report_is_shown_as_it_is() {
 
 #[test]
 fn what_needs_root_starts_nothing_without_root_and_names_the_typed_command() {
-    for (down, typed) in [(5, "setup"), (6, "revoke")] {
+    for (down, typed) in [(6, "setup"), (7, "revoke")] {
         let mut r = Rig::start(snap());
         open_area(&mut r, 1);
         for _ in 0..down {
@@ -2437,6 +2438,44 @@ fn updates_shows_what_waits_and_starts_nothing_that_installs() {
     // the start page's note is only for the checks
     r.press(Key::Esc);
     assert!(!r.screen().contains("Problem"), "{}", r.screen());
+}
+
+#[test]
+fn services_lists_what_runs_and_marks_what_was_not_read() {
+    let mut r = Rig::start(snap());
+    let json = r#"{"schema":"stonewave.services/1","ts":1,"items":[{"kind":"caddy","id":"systemd:caddy.service","name":"caddy","version":"2.7.6","state":"running","units":["caddy.service"],"ports":[{"port":443,"scope":"public"},{"port":2019,"scope":"local"}]},{"kind":"nginx","id":"systemd:nginx.service","name":"nginx","version":null,"state":"failed","units":["nginx.service"],"ports":[]}],"not_collected":[{"what":"docker","reason":"no access to the Docker socket","needs":"root or docker group"}]}"#;
+    r.world.capture_map = vec![("server services --json".into(), 0, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    assert_eq!(r.calls(), ["capture server services --json"]);
+    let screen = r.screen();
+    for text in [
+        "Dienste auf diesem Server",
+        "✓ caddy",
+        "läuft · 2.7.6 · Ports 443 (außen), 2019",
+        "✗ nginx",
+        "fehlerhaft",
+        "○ Docker",
+        "braucht root oder die Gruppe docker",
+        "2 Dienste erkannt",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    r.press(Key::Esc);
+    assert!(matches!(r.app.top(), Screen::Server { .. }));
+    assert!(r.world.interactive_args.is_empty());
+}
+
+#[test]
+fn services_that_found_nothing_but_could_not_read_everything_never_say_nothing_runs() {
+    let mut r = Rig::start(snap());
+    let json = r#"{"schema":"stonewave.services/1","ts":1,"items":[],"not_collected":[{"what":"systemd units","reason":"x","needs":"systemd"}]}"#;
+    r.world.capture_map = vec![("server services --json".into(), 1, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    let screen = r.screen();
+    assert!(screen.contains("dass nichts läuft"), "{screen}");
+    assert!(screen.contains("○ systemd-Dienste"), "{screen}");
 }
 
 #[test]
@@ -2502,7 +2541,7 @@ fn the_line_status_needs_no_root_and_says_what_it_could_not_read() {
         vec![r#"{"readable":false,"set_up":null}"#.into()],
     )];
     open_area(&mut r, 1);
-    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, Key::Down, E]);
     assert_eq!(r.calls(), ["capture status --json"]);
     let screen = r.screen();
     for text in ["✗ Zustand", "nicht lesbar", "sudo stonewave server status"] {
@@ -2517,7 +2556,7 @@ fn the_line_status_runs_as_root_and_reads_the_json() {
     let json = r#"{"readable":true,"set_up":true,"connected":true,"access_revoked":false,"line":{"state":"connected"},"daemon":"active","agent_ssh":{"state":"active","trusted_devices":1},"health":null}"#;
     r.world.capture_map = vec![("status --json".into(), 0, vec![json.into()])];
     open_area(&mut r, 0); // as root the first area is the server
-    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, E]);
+    r.keys(&[Key::Down, Key::Down, Key::Down, Key::Down, Key::Down, E]);
     assert_eq!(r.calls(), ["capture status --json"]);
     let screen = r.screen();
     for text in ["✓ Leitung zu Wave", "verbunden", "○ Gesundheitsbericht"] {
@@ -2540,7 +2579,7 @@ fn setup_shows_the_preview_first_and_enter_on_the_question_changes_nothing() {
         "Würde einen Benutzer anlegen".into(),
         "Würde sshd starten".into(),
     ];
-    root_server(&mut r, 5);
+    root_server(&mut r, 6);
     assert_eq!(r.calls(), ["capture setup --dry-run"]);
     let screen = r.screen();
     for text in [
@@ -2561,7 +2600,7 @@ fn setup_shows_the_preview_first_and_enter_on_the_question_changes_nothing() {
 #[test]
 fn setup_starts_the_typed_command_only_after_a_yes() {
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 5);
+    root_server(&mut r, 6);
     r.press(Key::Char('j'));
     assert_eq!(
         r.world.interactive_args,
@@ -2576,7 +2615,7 @@ fn a_preview_that_fails_offers_no_question() {
     let mut r = Rig::start(root_snap());
     r.world.capture_code = 1;
     r.world.capture_lines = vec!["setup: openssh is too old".into()];
-    root_server(&mut r, 5);
+    root_server(&mut r, 6);
     let screen = r.screen();
     assert!(screen.contains("openssh is too old") && screen.contains("nichts geändert"));
     assert!(!screen.contains("Nein"), "{screen}");
@@ -2587,14 +2626,14 @@ fn a_preview_that_fails_offers_no_question() {
 fn revoke_asks_twice_and_enter_on_either_changes_nothing() {
     // Enter on the first question
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 6);
+    root_server(&mut r, 7);
     assert_eq!(r.calls(), ["capture revoke --dry-run"]);
     r.press(E);
     assert!(r.world.interactive_args.is_empty());
     assert!(matches!(r.app.top(), Screen::Server { .. }));
     // yes, then Enter on the second question
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 6);
+    root_server(&mut r, 7);
     r.press(Key::Char('j'));
     assert!(r.screen().contains("Wirklich sperren?"), "{}", r.screen());
     assert!(r.world.interactive_args.is_empty(), "not yet");
@@ -2603,7 +2642,7 @@ fn revoke_asks_twice_and_enter_on_either_changes_nothing() {
     assert!(matches!(r.app.top(), Screen::Server { .. }));
     // yes and yes
     let mut r = Rig::start(root_snap());
-    root_server(&mut r, 6);
+    root_server(&mut r, 7);
     r.keys(&[Key::Char('j'), Key::Char('j')]);
     assert_eq!(r.world.interactive_args, vec![vec!["revoke".to_owned()]]);
 }
@@ -4324,14 +4363,15 @@ fn not_here_json_lines(os: &str, message: &str) -> Vec<String> {
 fn a_command_that_says_not_here_is_shown_calmly_by_every_server_entry() {
     let message = "Das ist ein Windows-PC. Server-Befehle sind für Linux-Server.";
     // each entry on a rig that still reaches the commands (Linux, root where the entry needs it)
-    let cases: [(usize, &str); 7] = [
+    let cases: [(usize, &str); 8] = [
         (0, "doctor --json"),
         (1, "doctor --health --json"),
         (2, "server updates --json"),
         (3, "server logs --errors --since 1h --json"),
-        (4, "status --json"),
-        (5, "setup --dry-run"),
-        (6, "revoke --dry-run"),
+        (4, "server services --json"),
+        (5, "status --json"),
+        (6, "setup --dry-run"),
+        (7, "revoke --dry-run"),
     ];
     for (entry, command) in cases {
         for (code, lines) in [
@@ -4379,7 +4419,7 @@ fn a_failing_preview_that_is_not_not_here_still_says_so() {
     let mut r = Rig::start(root_snap());
     r.world.capture_map = vec![("setup --dry-run".into(), 1, vec!["kaputt".into()])];
     open_area(&mut r, 0);
-    for _ in 0..5 {
+    for _ in 0..6 {
         r.press(Key::Down);
     }
     r.press(E);

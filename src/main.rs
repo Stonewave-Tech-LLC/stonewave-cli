@@ -26,6 +26,7 @@ mod platform;
 mod realsys;
 mod redact;
 mod relay;
+mod services;
 mod setup;
 mod setup_flow;
 mod status;
@@ -59,6 +60,8 @@ enum Command {
     ServerUpdates,
     /// `stonewave server logs`: the last log lines (read only).
     ServerLogs,
+    /// `stonewave server services`: what runs on this server (read only).
+    ServerServices,
     Help,
     Version,
 }
@@ -118,9 +121,10 @@ Befehle:
   doctor         Prüft, ob sich dieser Server verbinden lässt (echt, nur lesen). Auf einem Windows-PC zeigt es die Prüfungen dieses Rechners (Windows-Version, CPU, curl, Verbindung zu Stonewave, Festplatte, verbunden ja/nein, Hintergrundaufgabe)
                  doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Festplatte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
   agents         Die Coding-Agenten auf diesem Computer (das Menü öffnet sich auf dieser Seite); `stonewave` allein im Terminal öffnet die Startseite mit allen Bereichen
-  server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
+  server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), services, status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
                  server updates: Welche Updates warten und ob ein Neustart nötig ist (nur lesen; installiert nichts, zeigt den Befehl, den ein Administrator tippen würde). Auf einem Windows-PC nur: ob ein Neustart nötig ist (Windows Update kümmert sich um die Updates)
                  server logs [<Dienst>] [--since 1h] [--errors]: Die letzten Log-Zeilen über journalctl (nur lesen, ohne sudo; bis zu 7d und 200 Zeilen). Auf einem Windows-PC die eigenen Dateien des PCs: `stonewaved` (die Hintergrundaufgabe) und `audit` (das Prüfprotokoll), mit geschwärzten Geheimnissen
+                 server services [--json]: Was läuft auf diesem Server? (Stalwart, nginx, Caddy, Kamal-Apps, Forgejo, PostgreSQL, Docker; nur lesen, ändert nichts; was ohne Rechte nicht lesbar ist, steht unter not_collected). Nur auf Linux-Servern
   connect        Mit deinem Stonewave-Konto anmelden, diesen Server bei Wave eintragen und einrichten (braucht sudo). Auf einem Windows-PC trägt es den PC bei Wave ein, legt den Schlüssel nur für dein Konto ab und startet eine Hintergrundaufgabe deines Benutzers (ohne Administratorrechte): Der PC ist online, solange du in Windows angemeldet bist, meldet jede Minute seinen Zustand und nimmt nichts von Wave an
   setup          Diesen Server einrichten: Agenten-Benutzer, Agenten-SSH, Daemon, Audit-Log (braucht sudo; --dry-run schaut nur)
   revoke         Allen Agenten den Zugang zu diesem Server nehmen, auch ohne Internet (braucht sudo). Auf einem Windows-PC: den PC von Wave trennen (ohne Administratorrechte)
@@ -142,7 +146,7 @@ Optionen:
   --health       doctor: die Gesundheitsprüfung statt der Verbindungsprüfung (Text, oder JSON mit --json)
   --since <Zeit> server logs: wie weit zurück: 30m, 1h oder 2d, bis zu 7d (Standard 1h)
   --errors       server logs: nur Fehler
-  --json         doctor, status, server updates, server logs: ein JSON-Objekt statt des Bildschirms (für Agenten und Skripte)
+  --json         doctor, status, server updates, server logs, server services: ein JSON-Objekt statt des Bildschirms (für Agenten und Skripte)
   --account <url>  connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); nur https
   --demo         connect, status: die erfundenen Bilder abspielen, niemanden kontaktieren
   --relay <url>  connect: Adresse des Wave-Relays (oder STONEWAVE_RELAY_URL); nur https
@@ -183,9 +187,10 @@ Commands:
   doctor         Check whether this server can be connected (real, read only). On a Windows PC it shows the checks of this computer (Windows version, CPU, curl, connection to Stonewave, disk, connected or not, background task)
                  doctor --health: is this server healthy? (failed units, updates, disk, RAID, SMART, ports; read only, no model)
   agents         The coding agents on this computer (the menu opens on that page); `stonewave` alone on a terminal opens the start page with all areas
-  server         Other names for the server commands: check (doctor), health (doctor --health), status, setup, revoke; same options, same exit codes
+  server         Other names for the server commands: check (doctor), health (doctor --health), services, status, setup, revoke; same options, same exit codes
                  server updates: which updates wait and whether a reboot is needed (read only; installs nothing, shows the command an admin would type). On a Windows PC only whether a restart is needed (Windows Update looks after the updates)
                  server logs [<service>] [--since 1h] [--errors]: the last log lines through journalctl (read only, no sudo; up to 7d and 200 lines). On a Windows PC the own files of the PC: `stonewaved` (the background task) and `audit` (the audit log), with secrets blacked out
+                 server services [--json]: what runs on this server? (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; read only, changes nothing; what cannot be read without rights is listed under not_collected). Linux servers only
   connect        Sign in with your Stonewave account, register this server with Wave and set it up (needs sudo). On a Windows PC it enrols the PC with Wave, keeps the key for your account only and starts a background task of your user (no administrator rights): the PC is online while you are signed in to Windows, reports its state every minute and accepts nothing from Wave
   setup          Set up this server: agent user, agent SSH, daemon, audit log (needs sudo; --dry-run only looks)
   revoke         Revoke all agent access on this server, also without internet (needs sudo). On a Windows PC: disconnect the PC from Wave (no administrator rights)
@@ -207,7 +212,7 @@ Options:
   --health       doctor: the health group instead of the connect checks (plain text, or JSON with --json)
   --since <time> server logs: how far back: 30m, 1h or 2d, up to 7d (default 1h)
   --errors       server logs: only errors
-  --json         doctor, status, server updates, server logs: print one JSON object instead of the screen (for agents and scripts)
+  --json         doctor, status, server updates, server logs, server services: print one JSON object instead of the screen (for agents and scripts)
   --account <url>  connect: address of the account (or STONEWAVE_ACCOUNT_URL); https only
   --demo         connect, status: play the made-up screens, talk to nobody
   --relay <url>  connect: address of the Wave relay (or STONEWAVE_RELAY_URL); https only
@@ -351,6 +356,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
                     // only reached through `stonewave server updates|logs` (see `expand_server`)
                     "server-updates" => Command::ServerUpdates,
                     "server-logs" => Command::ServerLogs,
+                    "server-services" => Command::ServerServices,
                     other => {
                         return Err(lang.pick(
                             format!("unbekannter Befehl {other}"),
@@ -378,14 +384,15 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
                 | Command::Status
                 | Command::ServerUpdates
                 | Command::ServerLogs
+                | Command::ServerServices
                 | Command::Help
                 | Command::Version
         )
     {
         return Err(lang
             .pick(
-                "--json geht nur mit doctor, status, server updates und server logs",
-                "--json only works with doctor, status, server updates and server logs",
+                "--json geht nur mit doctor, status, server updates, server logs und server services",
+                "--json only works with doctor, status, server updates, server logs and server services",
             )
             .into());
     }
@@ -480,7 +487,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
     Ok(args)
 }
 
-/// `stonewave server check|health|updates|logs|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
+/// `stonewave server check|health|updates|logs|services|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
 /// the words are rewritten before parsing, so options, checks and exit codes are exactly those of the old commands.
 fn expand_server(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
     if raw.first().map(String::as_str) != Some("server") {
@@ -496,13 +503,14 @@ fn expand_server(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
         Some("health") => vec!["doctor".into(), "--health".into()],
         Some("updates") => vec!["server-updates".into()],
         Some("logs") => vec!["server-logs".into()],
+        Some("services") => vec!["server-services".into()],
         Some(c @ ("status" | "setup" | "revoke")) => vec![c.to_owned()],
         Some("-h" | "--help" | "help") => return Ok(vec!["--help".into()]),
         _ => {
             return Err(lang
                 .pick(
-                    "server braucht eins von: check, health, updates, logs, status, setup, revoke",
-                    "server needs one of: check, health, updates, logs, status, setup, revoke",
+                    "server braucht eins von: check, health, updates, logs, services, status, setup, revoke",
+                    "server needs one of: check, health, updates, logs, services, status, setup, revoke",
                 )
                 .into());
         }
@@ -556,6 +564,8 @@ fn server_gate_in(
         | Command::Daemon
         | Command::AgentShell => None,
         Command::ServerUpdates => Some(updates::SCHEMA),
+        // no PC variant: a Windows PC says exit 4 like for `doctor --health`
+        Command::ServerServices => Some(services::SCHEMA),
         _ => return None,
     };
     // `status --demo` plays made-up screens and talks to nobody: it is for any machine
@@ -859,6 +869,15 @@ fn main() -> ExitCode {
             return ExitCode::from(updates::exit_code(&areas));
         }
         Command::ServerLogs => return server_logs(&args, lang),
+        Command::ServerServices => {
+            let report = services::collect(&doctor::SYSTEM);
+            if args.json {
+                println!("{}", services::to_json(daemon::now_secs(), &report));
+            } else {
+                print!("{}", services::to_text(&report, lang));
+            }
+            return ExitCode::from(services::exit_code(&report));
+        }
         Command::Status if args.json && platform::has_pc_status(&platform::Os::current()) => {
             return pc_status::print_json();
         }
@@ -984,7 +1003,8 @@ fn main() -> ExitCode {
         | Command::Daemon
         | Command::AgentShell
         | Command::ServerUpdates
-        | Command::ServerLogs => {
+        | Command::ServerLogs
+        | Command::ServerServices => {
             unreachable!("handled above")
         }
     };
@@ -1359,6 +1379,48 @@ mod tests {
             assert_eq!(gate_of(&win, args).0, None, "{args:?}");
         }
         assert_eq!(logs_gate_of(&win, false).0, None);
+    }
+
+    #[test]
+    fn server_services_is_a_linux_server_command_and_says_exit_4_everywhere_else() {
+        for args in [
+            &["server", "services"][..],
+            &["server", "services", "--json"],
+        ] {
+            assert_eq!(
+                gate_of(&platform::Os::Linux, args),
+                (None, String::new()),
+                "{args:?}"
+            );
+            let (code, out) = gate_of(&platform::Os::Windows, args);
+            assert_eq!(code, Some(4), "{args:?}");
+            assert!(out.contains("Das ist ein Windows-PC."), "{args:?}: {out}");
+            let (code, out) = gate_of(&platform::Os::Mac, args);
+            assert_eq!(code, Some(4), "{args:?}");
+            assert!(out.contains("Das ist ein Mac."), "{args:?}: {out}");
+            assert_eq!(
+                gate_of(&platform::Os::from_name("freebsd"), args).0,
+                Some(4)
+            );
+        }
+        // the JSON of a system that is not a server says so and names the schema
+        let (_, json) = gate_of(&platform::Os::Windows, &["server", "services", "--json"]);
+        assert!(
+            json.contains(r#""schema":"stonewave.services/1""#),
+            "{json}"
+        );
+        assert!(json.contains(r#""applicable":false"#), "{json}");
+        // it takes --json, nothing else that belongs to another command
+        let a = p(&["server-services", "--json"]).unwrap();
+        assert_eq!(a.command, Command::ServerServices);
+        assert!(a.json);
+        assert!(p(&["server-services", "--health"]).is_err());
+        assert!(p(&["server-services", "--demo"]).is_err());
+        let raw = ["server", "services", "--json"].map(str::to_owned).to_vec();
+        assert_eq!(
+            expand_server(raw, Lang::En).unwrap(),
+            ["server-services", "--json"]
+        );
     }
 
     #[test]

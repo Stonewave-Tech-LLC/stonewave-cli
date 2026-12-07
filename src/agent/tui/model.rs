@@ -414,7 +414,7 @@ pub enum Screen {
         area: HomeArea,
         cursor: usize,
     },
-    /// The server area: check, health, line status, set up, revoke.
+    /// The server area: check, health, updates, logs, services, line status, set up, revoke.
     Server {
         cursor: usize,
     },
@@ -1493,6 +1493,7 @@ impl App {
                     "this_computer.health" => Some(ServerWhat::Health),
                     "this_computer.updates" => Some(ServerWhat::Updates),
                     "this_computer.logs" => Some(ServerWhat::Logs),
+                    "this_computer.services" => Some(ServerWhat::Services),
                     "this_computer.connect_pc" => Some(ServerWhat::Connect),
                     "this_computer.setup_server" => Some(ServerWhat::Setup),
                     "this_computer.revoke_server" => Some(ServerWhat::Revoke),
@@ -1925,6 +1926,12 @@ impl App {
                 words(&["server", "updates", "--json"]),
                 Await::Report(ReportKind::Updates),
                 "Die Updates werden angesehen …",
+            ),
+            ServerWhat::Services => self.capture(
+                entry.title,
+                words(&["server", "services", "--json"]),
+                Await::Report(ReportKind::Services),
+                "Die Dienste werden angesehen …",
             ),
             ServerWhat::Logs => self.capture(
                 entry.title,
@@ -3341,6 +3348,7 @@ pub enum ServerWhat {
     Health,
     Updates,
     Logs,
+    Services,
     Status,
     Setup,
     Revoke,
@@ -3359,7 +3367,7 @@ pub struct ServerEntry {
 }
 
 /// The entries of the server area, in this order. Each starts a command that also exists typed.
-pub const SERVER_ENTRIES: [ServerEntry; 7] = [
+pub const SERVER_ENTRIES: [ServerEntry; 8] = [
     ServerEntry {
         what: ServerWhat::Check,
         label: crate::agent::words::SRV_CHECK,
@@ -3391,6 +3399,14 @@ pub const SERVER_ENTRIES: [ServerEntry; 7] = [
         typed: "logs",
         needs_root: false,
         about: "Die letzten Fehler der letzten Stunde. Es wird nur gelesen; was du nicht lesen darfst, bleibt zu.",
+    },
+    ServerEntry {
+        what: ServerWhat::Services,
+        label: crate::agent::words::SRV_SERVICES,
+        title: "Dienste auf diesem Server",
+        typed: "services",
+        needs_root: false,
+        about: "Was läuft hier? Mailserver, Webserver, Apps, Git, Datenbank, Docker. Es wird nur gelesen; was ohne Rechte nicht lesbar ist, steht dabei.",
     },
     ServerEntry {
         what: ServerWhat::Status,
@@ -3470,7 +3486,7 @@ pub const PC_ENTRIES: [ServerEntry; 6] = [
     },
 ];
 
-/// The entries of the server area on this system: those of a Windows PC, or the seven of a Linux server.
+/// The entries of the server area on this system: those of a Windows PC, or the eight of a Linux server.
 pub fn server_entries(os: Os) -> &'static [ServerEntry] {
     if os == Os::Windows {
         &PC_ENTRIES
@@ -3501,6 +3517,7 @@ pub enum ReportKind {
     Health,
     Updates,
     Logs,
+    Services,
     Status,
 }
 
@@ -3536,6 +3553,7 @@ pub fn read_report(kind: ReportKind, lines: &[String]) -> Option<Report> {
         ReportKind::Health => report::health(lines),
         ReportKind::Updates => report::updates(lines),
         ReportKind::Logs => report::logs(lines),
+        ReportKind::Services => report::services(lines),
         ReportKind::Status => report::status(lines),
     }
 }

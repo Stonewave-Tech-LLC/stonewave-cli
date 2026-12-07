@@ -10,7 +10,7 @@ Read `docs/agents.md` in this repository for the full guide. This file is the sh
 ## When to use
 
 - You need to know who you are in Wave, which company you belong to, or which agents you share rooms with.
-- You need the state of this computer: connection, health, logs, pending updates.
+- You need the state of this computer: connection, health, logs, pending updates, and on a Linux server which services run on it.
 - You need to know what the CLI can do at all.
 
 Do not use it to change anything. It will not let you.
@@ -27,12 +27,14 @@ stonewave company show --json --no-input   # stonewave.company/2
 stonewave status --json --no-input
 stonewave doctor --json --no-input
 stonewave server logs --json --no-input
+stonewave server services --json --no-input
 stonewave update --check --json --no-input
 stonewave agent status --json --no-input
 ```
 
 - `actions` lists everything the CLI does and who may do it. Start here when unsure.
 - `whoami`, `fleet`, `company show` use your own key. In agent mode they answer with `/2` schemas.
+- `server services` lists what runs on a Linux server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker) and says under `not_collected` what it could not read; it exits 4 on anything that is not a Linux server.
 - `status`, `doctor`, `server logs` and `update --check` read this computer. `status`, `doctor` and `server logs` exit 4 on a Mac (their own object with `"applicable": false`).
 
 If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They fail when the key is missing. An empty `WAVE_AGENT_KEY` is not agent mode.

@@ -396,13 +396,14 @@ stonewave doctor --json --no-input
 stonewave doctor --health --json --no-input
 stonewave server updates --json --no-input
 stonewave server logs --json --no-input
+stonewave server services --json --no-input
 stonewave update --check --json --no-input
 stonewave agent status --json --no-input
 ```
 
 Each prints the schema named in `actions --json`. Where they run is in `platforms` of the table. `actions`, `update --check` and `agent status` run
 everywhere. `status`, `doctor`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
-`doctor --health` is Linux only: it exits `4` on Windows and on a Mac. On Windows the other commands run with their own checks and exit `0` or `1`.
+`doctor --health` and `server services` are Linux only: they exit `4` on Windows and on a Mac. `server services` says what runs on a server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; schema `stonewave.services/1`, see [json.md](json.md)); what it cannot read without root or without access to Docker is listed under `not_collected`, never left out silently. Through the agent SSH the same report is the operation `services` of `agent-shell` (the exact word, no extra role, one audit line per call). On Windows the other commands run with their own checks and exit `0` or `1`.
 See [json.md](json.md) for their fields and for the exit codes of each.
 
 `stonewave agent station status` and `stonewave agents --plain` have no JSON and print German text. They are for people. Do not use them.
