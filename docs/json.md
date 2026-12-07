@@ -190,7 +190,7 @@ Each entry of `operations` has exactly these keys:
 | `result_schema` | the schema name and version of the answer (for `health`, `services` and `logs` the schema inside the answer; for the others a name reserved for the day they run) |
 | `runs_in_this_build` | `true` only for `health`, `services`, `logs` and `logs errors`. Every other operation passes the checks and then answers "not available in this build" |
 
-Adding an entry, an argument kind or a class does not change the version and is listed here; removing or renaming one, or changing what a key means, needs `stonewave.server_operations/2`. The rights, the allow list and the order of the checks are in [agents.md](agents.md#named-server-operations-agent-ssh).
+Adding an entry, an argument kind or a class does not change the version and is listed here; removing or renaming one, or changing what a key means, needs `stonewave.server_operations/2`. A reader that maps classes or operations to approvals must treat an unknown class, and any operation it does not know, as the most restrictive (a person decides), never as `read`. The rights, the allow list and the order of the checks are in [agents.md](agents.md#named-server-operations-agent-ssh).
 
 ## Agent mode: the same commands with an agent's own key
 

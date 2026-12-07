@@ -174,6 +174,7 @@ impl Executor for Builtin<'_> {
 
 /// Reads the line and checks everything, in this order: the words and the argument (strictly), the principals of the certificate, the
 /// server's list of roles (the ceiling), the allow list, the discovery. The first thing that is wrong is the refusal; nothing has run yet.
+#[cfg(test)]
 pub fn authorize(
     asked: &str,
     auth: Option<&str>,
@@ -182,6 +183,18 @@ pub fn authorize(
     exec: &dyn Executor,
 ) -> Result<Call, String> {
     let call = operations::parse(asked)?;
+    check(&call, auth, allowed, allow_list, exec)?;
+    Ok(call)
+}
+
+/// The checks after a successful parse (principals, ceiling, allow list, discovery).
+fn check(
+    call: &Call,
+    auth: Option<&str>,
+    allowed: Option<&[String]>,
+    allow_list: &AllowList,
+    exec: &dyn Executor,
+) -> Result<(), String> {
     let needed = call.op.required(call.id.as_deref());
     if !needed.is_empty() {
         let have = auth.and_then(principals);
@@ -210,7 +223,7 @@ pub fn authorize(
             None => return Err("the list of services could not be read".to_owned()),
         }
     }
-    Ok(call)
+    Ok(())
 }
 
 /// The audit line of one call. The command is cut and written as JSON text, so no character of it can break the line.
@@ -291,13 +304,16 @@ pub fn run_with(
     let not_written = |err: &mut dyn Write, e: &std::io::Error| {
         let _ = writeln!(err, "stonewave agent-shell: audit log not written: {e}");
     };
-    let call = match authorize(asked, auth, allowed, allow_list, exec) {
+    let parsed = operations::parse(asked).map_err(|why| (why, None));
+    let call = match parsed.and_then(|c| match check(&c, auth, allowed, allow_list, exec) {
+        Ok(()) => Ok(c),
+        Err(why) => Err((why, Some(c))),
+    }) {
         Ok(c) => c,
-        Err(why) => {
-            if let Err(e) = write_audit(
-                audit_path,
-                &line("refused", &[("reason", json!(why))], None),
-            ) {
+        Err((why, call)) => {
+            // a refusal after a good parse says what was refused
+            let event = line("refused", &[("reason", json!(why))], call.as_ref());
+            if let Err(e) = write_audit(audit_path, &event) {
                 not_written(err, &e);
             }
             let _ = writeln!(err, "stonewave agent-shell: {why}");
@@ -1656,5 +1672,77 @@ docker.service loaded active running Example
             .map(|o| o.name)
             .collect();
         assert_eq!(runs, ["health", "services", "logs", "logs errors"]);
+    }
+
+    #[test]
+    fn elevate_and_shell_principals_open_nothing() {
+        for o in OPERATIONS_FOR_TEST
+            .iter()
+            .filter(|o| !o.principals.is_empty())
+        {
+            let line = match o.arg {
+                operations::Arg::None => o.name.to_owned(),
+                operations::Arg::Service { .. } => format!("{} {ID}", o.name),
+            };
+            let x = FakeExec::new(true);
+            // even when the server's list names them too
+            let (code, out, _, audit) = op_call(
+                &line,
+                &["sw.elevate", "sw.shell"],
+                &["sw.elevate", "sw.shell"],
+                &format!("{} {ID}\n", o.name),
+                &x,
+            );
+            assert_eq!(code, 126, "{line}");
+            assert!(out.is_empty());
+            assert!(x.executed.lock().unwrap().is_empty());
+            assert_eq!(audit[0]["result"], "refused");
+        }
+    }
+
+    #[test]
+    fn a_prefix_principal_does_not_authorise_a_longer_id() {
+        let x = FakeExec::new(true);
+        let (code, _, err, _) = op_call(
+            "service.restart container:app-1",
+            &["sw.restart@container:app"],
+            &["sw.restart@container:app"],
+            "service.restart container:app-1\n",
+            &x,
+        );
+        assert_eq!(code, 126);
+        assert!(err.contains("does not carry the role"), "{err}");
+        assert!(x.executed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_refusal_after_a_good_parse_says_what_was_refused() {
+        let x = FakeExec::new(true);
+        let (code, _, _, audit) = op_call(&format!("service.restart {ID}"), &[], &[], "", &x);
+        assert_eq!(code, 126);
+        assert_eq!(audit[0]["result"], "refused");
+        assert_eq!(audit[0]["operation"], "service.restart");
+        assert_eq!(audit[0]["class"], "internal");
+        assert_eq!(audit[0]["id"], ID);
+        assert_eq!(audit[0]["dry_run"], false);
+        // a line that does not parse has no operation
+        let (_, _, _, audit) = op_call("rm -rf /", &[], &[], "", &x);
+        assert!(audit[0].get("operation").is_none());
+    }
+
+    #[test]
+    fn a_templated_service_can_be_restarted_with_its_own_right() {
+        let id = "systemd:postgresql@16-main.service";
+        let mut x = FakeExec::new(true);
+        x.ids = Some(vec![id.into()]);
+        let role = format!("sw.restart@{id}");
+        let (code, _, err, _) = op_call(
+            &format!("service.restart {id}"),
+            &[&role],
+            &[&role],
+            &format!("service.restart {id}\n"),
+            &x,
+        );
+        assert_eq!(code, 0, "{err}");
     }
 }

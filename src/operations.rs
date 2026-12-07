@@ -249,15 +249,16 @@ pub struct Call {
 }
 
 /// The shape of an `id`: what `server services` produces (`systemd:caddy.service`, `container:app-1`, `kamal:app:web:staging`) and nothing
-/// more. At most 100 characters, starts with a letter or digit, then letters, digits and `. _ : -`; no `..`.
+/// more. At most 100 characters, starts with a letter or digit, then letters, digits and `. _ : - @` (`@` for templated units such as `systemd:postgresql@16-main.service`); no `..`, no `@@`.
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty()
         && s != "dry-run"
         && s.len() <= 100
         && s.starts_with(|c: char| c.is_ascii_alphanumeric())
         && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '@'))
         && !s.contains("..")
+        && !s.contains("@@")
 }
 
 /// Reads the line strictly against the catalogue: single spaces only, the fixed words, the arguments the entry has, an optional trailing
@@ -367,7 +368,12 @@ impl AllowList {
 
     /// The file, read with the same checks as the principals file (root-owned, not a link, not writable by others). Missing or odd: empty.
     pub fn read() -> AllowList {
-        crate::agent_shell::read_trusted_file(ALLOW_LIST_FILE, false)
+        AllowList::read_from(ALLOW_LIST_FILE, false)
+    }
+
+    /// Like [`AllowList::read`] for another path (the tests); `user_too` also accepts a file of the current user.
+    pub fn read_from(path: &str, user_too: bool) -> AllowList {
+        crate::agent_shell::read_trusted_file(path, user_too)
             .map(|t| AllowList::parse(&t))
             .unwrap_or_default()
     }
@@ -497,7 +503,6 @@ mod tests {
             "a'b",
             "a\"b",
             "a>b",
-            "a@b",
             &"a".repeat(101),
         ] {
             assert!(!valid_id(bad), "{bad:?}");
@@ -674,5 +679,69 @@ mod tests {
         assert_eq!(restart["runs_in_this_build"], false);
         let health = ops.iter().find(|j| j["name"] == "health").unwrap();
         assert_eq!(health["runs_in_this_build"], true);
+    }
+
+    #[test]
+    fn templated_ids_are_accepted_but_not_a_leading_or_double_at() {
+        for good in [
+            "systemd:postgresql@16-main.service",
+            "systemd:a@b.service",
+            "container:a@b",
+        ] {
+            assert!(valid_id(good), "{good}");
+            let c = parse(&format!("service.restart {good}")).unwrap();
+            assert_eq!(c.id.as_deref(), Some(good));
+            // the principal is the plain text, matched by `==` only
+            assert_eq!(
+                c.op.required(c.id.as_deref()),
+                [format!("sw.restart@{good}")]
+            );
+        }
+        for bad in [
+            "@a",
+            "a@@b",
+            "systemd:a@@b.service",
+            "@",
+            "a@@",
+            "a@/b",
+            "a@ b",
+        ] {
+            assert!(!valid_id(bad), "{bad}");
+            assert!(parse(&format!("service.status {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_allow_list_file_is_read_with_its_checks() {
+        let dir = std::env::temp_dir().join(format!("sw-allow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("allowed-operations");
+        let path = file.to_str().unwrap();
+        // missing: nothing is allowed
+        assert_eq!(AllowList::read_from(path, true), AllowList::default());
+        std::fs::write(
+            &file,
+            "# Example Co\n\nservice.restart app-1\nservice.restart\nbad line here\nservice.restart a;b\ndeploy.deploy systemd:a@b.service\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let l = AllowList::read_from(path, true);
+        assert!(l.allows("service.restart", "app-1"));
+        assert!(l.allows("deploy.deploy", "systemd:a@b.service"));
+        assert!(!l.allows("service.restart", "a;b"));
+        assert!(!l.allows("service.restart", "Example"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // writable by others: not read at all
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert_eq!(AllowList::read_from(path, true), AllowList::default());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
