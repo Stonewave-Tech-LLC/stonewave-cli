@@ -1356,7 +1356,7 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
         let res = if step.on_remove == "keep" {
             Ok((Outcome::Kept, None))
         } else {
-            undo(host, step, s)
+            undo(host, module, step, s)
         };
         match res {
             Ok((outcome, note)) => {
@@ -1408,7 +1408,12 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
 }
 
 /// Undoes one step from what the state file says.
-fn undo(host: &dyn Host, step: &Step, s: &StepState) -> Result<(Outcome, Option<Note>), String> {
+fn undo(
+    host: &dyn Host,
+    module: &Module,
+    step: &Step,
+    s: &StepState,
+) -> Result<(Outcome, Option<Note>), String> {
     match &step.kind {
         StepKind::AptRepo { .. } | StepKind::File { .. } => {
             let mut worst = Outcome::Removed;
@@ -1432,6 +1437,19 @@ fn undo(host: &dyn Host, step: &Step, s: &StepState) -> Result<(Outcome, Option<
                 &["remove", "-y", package],
                 APT_ENV,
             )?;
+            // taking a package off masks the services it brought (`systemctl is-enabled` says `masked`, the unit file is gone): the units this
+            // module manages are unmasked again, so that the machine looks as it did before the package came
+            for u in module.steps.iter().filter_map(|m| match &m.kind {
+                StepKind::UnitEnabled { unit, .. } => Some(unit.as_str()),
+                _ => None,
+            }) {
+                let masked = host
+                    .run_checked("systemctl", &["is-enabled", u])
+                    .is_some_and(|r| r.stdout.split_whitespace().next() == Some("masked"));
+                if masked {
+                    exec_ok(host, "systemctl unmask", "systemctl", &["unmask", u], &[])?;
+                }
+            }
             Ok((Outcome::Removed, None))
         }
         StepKind::UnitEnabled { unit, .. } => {
@@ -1720,6 +1738,10 @@ mod tests {
         dirs: BTreeSet<String>,
         tmps: BTreeSet<String>,
         pkgs: BTreeSet<String>,
+        /// removed but not purged: dpkg says `deinstall ok config-files`
+        config_files: BTreeSet<String>,
+        /// units a package removal masked (a link to /dev/null)
+        masked: BTreeSet<String>,
         enabled: BTreeSet<String>,
         active: BTreeSet<String>,
         /// `Some((active, rules))` when ufw is installed
@@ -1750,6 +1772,8 @@ mod tests {
                 dirs: BTreeSet::new(),
                 tmps: BTreeSet::new(),
                 pkgs: BTreeSet::new(),
+                config_files: BTreeSet::new(),
+                masked: BTreeSet::new(),
                 enabled: BTreeSet::new(),
                 active: BTreeSet::new(),
                 ufw: None,
@@ -1801,8 +1825,8 @@ mod tests {
         fn snapshot(&self) -> String {
             let w = self.w();
             format!(
-                "{:?}|{:?}|{:?}|{:?}|{:?}",
-                w.files, w.pkgs, w.enabled, w.active, w.ufw
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                w.files, w.pkgs, w.enabled, w.active, w.ufw, w.masked
             )
         }
     }
@@ -1830,6 +1854,8 @@ mod tests {
             match (cmd, args) {
                 ("dpkg-query", ["-W", "-f=${Status}", p]) => Some(if w.pkgs.contains(*p) {
                     ran(0, "install ok installed", "")
+                } else if w.config_files.contains(*p) {
+                    ran(0, "deinstall ok config-files", "")
                 } else {
                     ran(1, "", "dpkg-query: no packages found matching")
                 }),
@@ -1837,12 +1863,15 @@ mod tests {
                     Some(f) => ran(0, &format!("{:o}:{}\n", f.mode, f.owner), ""),
                     None => ran(1, "", "No such file or directory"),
                 }),
-                ("systemctl", ["is-enabled", u]) => Some(if w.enabled.contains(*u) {
+                ("systemctl", ["is-enabled", u]) => Some(if w.masked.contains(*u) {
+                    ran(1, "masked\n", "")
+                } else if w.enabled.contains(*u) {
                     ran(0, "enabled\n", "")
                 } else if w.pkgs.contains("caddy") {
                     ran(1, "disabled\n", "")
                 } else {
-                    ran(1, "", "Failed to get unit file state: No such file or directory")
+                    // systemd 255: the answer is on stdout, exit code 4
+                    ran(4, "not-found\n", "")
                 }),
                 ("systemctl", ["is-active", u]) => Some(if w.active.contains(*u) {
                     ran(0, "active\n", "")
@@ -1969,6 +1998,7 @@ mod tests {
                         }
                         let pkg = args.last()?.to_string();
                         w.pkgs.insert(pkg.clone());
+                        w.config_files.remove(&pkg);
                         if pkg == "caddy" {
                             w.files.insert(
                                 CADDYFILE.into(),
@@ -1991,6 +2021,10 @@ mod tests {
                         }
                         let pkg = args.last()?.to_string();
                         w.pkgs.remove(&pkg);
+                        w.config_files.insert(pkg.clone());
+                        if pkg == "caddy" {
+                            w.masked.insert("caddy.service".into());
+                        }
                         // the service goes with the package; the configuration files stay (remove, not purge)
                         w.enabled.remove("caddy.service");
                         w.active.remove("caddy.service");
@@ -2009,6 +2043,9 @@ mod tests {
                         }
                         "disable" => {
                             w.enabled.remove(&unit);
+                        }
+                        "unmask" => {
+                            w.masked.remove(&unit);
                         }
                         "stop" => {
                             w.active.remove(&unit);
@@ -2496,6 +2533,8 @@ mod tests {
         );
         // `remove`, never `purge`
         assert!(!log.iter().any(|l| l.contains("purge")));
+        // the package removal masked the service; the module's unit is unmasked again
+        assert!(log.contains(&"systemctl unmask caddy.service".to_owned()));
         assert!(sim.text(&state_path("web")).is_none());
         assert_eq!(
             statuses(&sim),

@@ -1488,11 +1488,18 @@ pub(crate) fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, S
                 Some(r) if r.code == Some(0) && r.stdout.trim() == "install ok installed" => {
                     plain_ok()
                 }
-                Some(r) if r.code == Some(0) && r.stdout.contains("not-installed") => found(
-                    Status::Missing,
-                    "the package is not installed",
-                    "das Paket ist nicht installiert",
-                ),
+                // `apt-get remove` (not purge) leaves `deinstall ok config-files`: the package is gone, only its configuration files stay
+                Some(r)
+                    if r.code == Some(0)
+                        && (r.stdout.contains("not-installed")
+                            || r.stdout.trim() == "deinstall ok config-files") =>
+                {
+                    found(
+                        Status::Missing,
+                        "the package is not installed",
+                        "das Paket ist nicht installiert",
+                    )
+                }
                 Some(r) if r.code == Some(0) => found(
                     Status::Differs,
                     "the package is in an unusual state (not fully installed)",
@@ -1616,6 +1623,14 @@ pub(crate) fn check_step(p: &dyn Probe, step: &Step, params: &BTreeMap<String, S
                         Status::Differs,
                         "the unit is masked or broken",
                         "die Unit ist maskiert oder defekt",
+                    );
+                }
+                // systemd 255 prints `not-found` on stdout (exit 4); older ones print the error on stderr
+                "not-found" => {
+                    return found(
+                        Status::Missing,
+                        "the unit does not exist",
+                        "die Unit gibt es nicht",
                     );
                 }
                 "" if r.stderr.contains("No such file") || r.stderr.contains("not-found") => {
@@ -2933,9 +2948,15 @@ mod tests {
         // a half-installed package
         let p = complete(&ps).cmd(
             "dpkg-query -W -f=${Status} caddy",
-            ok("deinstall ok config-files"),
+            ok("install ok half-configured"),
         );
         assert_eq!(check(&p, &m, &ps).steps[1].finding.status, Status::Differs);
+        // removed but not purged (`apt-get remove`): the package is not installed, only its configuration files are left
+        let p = complete(&ps).cmd(
+            "dpkg-query -W -f=${Status} caddy",
+            ok("deinstall ok config-files"),
+        );
+        assert_eq!(check(&p, &m, &ps).steps[1].finding.status, Status::Missing);
         // only one of key and list
         let mut p = complete(&ps);
         p.files.remove(LIST);
@@ -3126,6 +3147,19 @@ mod tests {
         let f = check(&p, &m, &ps).steps[4].finding.clone();
         assert_eq!(f.status, Status::Missing);
         assert!(f.detail.unwrap().0.contains("app profile"));
+    }
+
+    #[test]
+    fn a_unit_that_systemd_reports_as_not_found_is_missing() {
+        // systemd 255 answers `not-found` on stdout with exit code 4 (nothing on stderr)
+        let ps = params(&[]);
+        let m = web();
+        let mut r = ok("not-found\n");
+        r.code = Some(4);
+        let p = complete(&ps).cmd("systemctl is-enabled caddy.service", r);
+        let f = check(&p, &m, &ps).steps[3].finding.clone();
+        assert_eq!(f.status, Status::Missing);
+        assert_eq!(f.detail.unwrap().0, "the unit does not exist");
     }
 
     #[test]

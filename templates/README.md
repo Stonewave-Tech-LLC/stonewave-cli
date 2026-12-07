@@ -70,7 +70,7 @@ Every command is a fixed argument list built from manifest fields, with no shell
 `stonewave module remove <module> --plan-hash <sha256>` (root) undoes **only what the state file says**, in reverse manifest order, and then deletes the state file and the backups. Its hash is the **remove-plan hash**, which `module plan` prints next to `plan_hash` (and `module remove --dry-run` too). It is the SHA-256 of a canonical JSON of the manifest's steps in reverse order (`id`, `kind`, `on_remove`, `touches`); it does not depend on parameters, the machine or the state file, so it can be signed before anything is set up. Per kind, following the step's `on_remove`:
 
 - a file the apply created is deleted, a file it replaced is restored from the backup with its old mode and owner; a file that is not what the apply wrote any more (changed by hand since) is **left in place** and said so; a generated secret is never deleted;
-- a package the apply installed is removed with **`apt-get remove`, not `purge`**: configuration files the package keeps stay, as do packages it pulled in (no `autoremove`);
+- a package the apply installed is removed with **`apt-get remove`, not `purge`**: configuration files the package keeps stay (dpkg then says `deinstall ok config-files`, which the check reads as "not installed"), as do packages it pulled in (no `autoremove`). Debian packages mask their services when they are removed, so the units the module manages are unmasked again (`systemctl unmask`), and the machine looks as it did before for the check;
 - a unit the apply enabled is disabled, one it started is stopped;
 - a ufw rule the apply added is deleted with `ufw --force delete allow <port>/<proto>`;
 - `on_remove: keep` leaves the step alone.
