@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "stonewave-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crossterm",
  "ed25519-dalek",
