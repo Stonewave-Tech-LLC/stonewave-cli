@@ -99,6 +99,9 @@ impl Probe for RealHost {
     fn run_checked(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
         crate::doctor::SYSTEM.run_checked(cmd, args)
     }
+    fn run_fixed(&self, cmd: &str, args: &[&str]) -> Option<Ran> {
+        crate::doctor::SYSTEM.run_fixed(cmd, args)
+    }
     fn key_colons(&self, file: &str) -> Option<Ran> {
         crate::doctor::SYSTEM.key_colons(file)
     }
@@ -110,16 +113,6 @@ impl Probe for RealHost {
     }
 }
 
-/// Where the changing commands are looked for: fixed, so the caller's `PATH` cannot choose the program.
-#[cfg(unix)]
-const BIN_DIRS: &[&str] = &[
-    "/usr/local/sbin",
-    "/usr/local/bin",
-    "/usr/sbin",
-    "/usr/bin",
-    "/sbin",
-    "/bin",
-];
 /// The time limit of one changing command (an `apt-get install` can take minutes).
 #[cfg(unix)]
 const EXEC_LIMIT: std::time::Duration = std::time::Duration::from_secs(900);
@@ -140,13 +133,6 @@ mod real {
         let mut b = vec![0u8; n];
         getrandom::getrandom(&mut b).map_err(|_| "no random bytes from the system".to_owned())?;
         Ok(hex(&b))
-    }
-
-    fn resolve(cmd: &str) -> Option<String> {
-        BIN_DIRS
-            .iter()
-            .map(|d| format!("{d}/{cmd}"))
-            .find(|p| Path::new(p).is_file())
     }
 
     /// The ids of `user:group` (names are looked up like any program does it; numbers are taken as they are).
@@ -292,12 +278,9 @@ mod real {
         }
 
         fn exec(&self, cmd: &str, args: &[&str], env: &[(&str, &str)]) -> Option<Ran> {
-            let bin = resolve(cmd)?;
+            let bin = crate::doctor::resolve_bin(cmd)?;
             // nothing of the caller's environment reaches the command: a fixed PATH, `LC_ALL=C` and `LANG=C`, and what the step names
-            let mut all: Vec<(&str, &str)> = vec![(
-                "PATH",
-                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            )];
+            let mut all: Vec<(&str, &str)> = vec![("PATH", crate::doctor::FIXED_PATH)];
             all.extend_from_slice(env);
             crate::doctor::run_clean(&bin, args, &all, EXEC_LIMIT)
         }
@@ -1036,7 +1019,7 @@ fn apt_args<'a>(verb: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
 
 /// Mode and owner of a file as `stat` says it.
 fn meta_of(host: &dyn Host, path: &str) -> Option<(u32, String)> {
-    let r = host.run_checked("stat", &["-c", "%a:%U:%G", path])?;
+    let r = host.run_fixed("stat", &["-c", "%a:%U:%G", path])?;
     if r.code != Some(0) {
         return None;
     }
@@ -1058,7 +1041,7 @@ fn plain(step: &Step) -> StepResult {
 /// `(enabled, active)` of a unit as systemd says it now.
 fn unit_state(host: &dyn Host, unit: &str) -> (bool, bool) {
     let word = |args: &[&str]| {
-        host.run_checked("systemctl", args)
+        host.run_fixed("systemctl", args)
             .and_then(|r| r.stdout.split_whitespace().next().map(str::to_owned))
     };
     (
@@ -1309,6 +1292,12 @@ impl Run<'_> {
 
     fn apt_package(&mut self, step: &Step, package: &str, before: Status) -> Result<Done, String> {
         let ours = before == Status::Missing;
+        // what an earlier run recorded stays recorded when this run's install does not happen
+        let recorded_before = self
+            .state
+            .steps
+            .iter()
+            .any(|s| s.id == step.id && s.package_installed);
         if ours {
             // the intent is on disk before the install: a crash in the middle still leaves a state that `remove` can act on
             self.state
@@ -1322,7 +1311,7 @@ impl Run<'_> {
             if ours && check_step(self.host, step, self.params).status == Status::Missing {
                 self.state
                     .entry(&step.id, step.kind_name())
-                    .package_installed = false;
+                    .package_installed = recorded_before;
                 if self.state.entry(&step.id, step.kind_name()).is_empty() {
                     self.state.steps.retain(|s| s.id != step.id);
                 }
@@ -1423,16 +1412,25 @@ impl Run<'_> {
                 args.push("--now");
             }
             args.push(unit);
-            // the intent first, then the command (a crash in between is handled by `remove`, which looks at the real state)
+            // the intent first, then the command (a crash in between is handled by `remove`, which looks at the real state). What an
+            // earlier run recorded stays: a unit that run enabled is still ours when this run meets it enabled but stopped.
+            let (was_enabled_by_us, was_started_by_us) = self
+                .state
+                .steps
+                .iter()
+                .find(|s| s.id == step.id)
+                .map_or((false, false), |s| (s.unit_enabled, s.unit_started));
+            let (will_enable, will_start) = (before == Status::Missing, start && !was_active);
             let e = self.state.entry(&step.id, step.kind_name());
-            e.unit_enabled = before == Status::Missing;
-            e.unit_started = start && !was_active;
+            e.unit_enabled = was_enabled_by_us || will_enable;
+            e.unit_started = was_started_by_us || will_start;
             self.save()?;
             if let Err(err) = exec_ok(host, "systemctl enable", "systemctl", &args, &[]) {
+                // only this run's part of the intent is taken back, and only where the command did not do it
                 let (en, act) = unit_state(host, unit);
                 let e = self.state.entry(&step.id, step.kind_name());
-                e.unit_enabled &= en;
-                e.unit_started &= act;
+                e.unit_enabled = was_enabled_by_us || (will_enable && en);
+                e.unit_started = was_started_by_us || (will_start && act);
                 if e.is_empty() {
                     self.state.steps.retain(|s| s.id != step.id);
                 }
@@ -1481,13 +1479,20 @@ impl Run<'_> {
         }
         let rule = format!("{port}/{proto}");
         // the intent first; "Rule added" confirms it, "Skipping adding existing rule" takes it back (that rule was somebody else's and must
-        // survive a removal)
+        // survive a removal). A rule that an earlier run recorded stays recorded: this run only withdraws what it set itself.
+        let ours_already = self
+            .state
+            .steps
+            .iter()
+            .any(|s| s.id == step.id && s.rule_added);
         self.state.entry(&step.id, step.kind_name()).rule_added = true;
         self.save()?;
         let r = match exec_ok(self.host, "ufw allow", "ufw", &["allow", &rule], &[]) {
             Ok(r) => r,
             Err(e) => {
-                self.state.steps.retain(|s| s.id != step.id);
+                if !ours_already {
+                    self.state.steps.retain(|s| s.id != step.id);
+                }
                 let _ = self.save();
                 return Err(e);
             }
@@ -1498,7 +1503,9 @@ impl Run<'_> {
                 ..Done::default()
             })
         } else {
-            self.state.steps.retain(|s| s.id != step.id);
+            if !ours_already {
+                self.state.steps.retain(|s| s.id != step.id);
+            }
             self.save()?;
             Ok(Done {
                 changed: false,
@@ -1702,7 +1709,9 @@ pub fn remove(host: &dyn Host, module: &Module, given: Option<&str>, dry_run: bo
         None if !dry_run => return refuse(Refusal::PlanHashMissing),
         _ => {}
     }
-    if !dry_run && !host.is_root() {
+    // also for a dry run: what a remove would undo is in the state folder, and only root can read that (a caller who is not root would be
+    // told "state unreadable", which looks like a damaged file)
+    if !host.is_root() {
         return refuse(Refusal::NeedsRoot);
     }
     let mut report = Report {
@@ -1885,7 +1894,7 @@ fn undo(host: &dyn Host, module: &Module, step: &Step, s: &StepState) -> Result<
                 _ => None,
             }) {
                 let masked = host
-                    .run_checked("systemctl", &["is-enabled", u])
+                    .run_fixed("systemctl", &["is-enabled", u])
                     .is_some_and(|r| r.stdout.split_whitespace().next() == Some("masked"));
                 if masked {
                     exec_ok(host, "systemctl unmask", "systemctl", &["unmask", u], &[])?;
@@ -2217,6 +2226,8 @@ mod tests {
         curl_fails: bool,
         update_fails: bool,
         install_fails: bool,
+        /// `systemctl enable` fails
+        enable_fails: bool,
         remove_fails: bool,
         /// folders that are not safe (not root's alone)
         bad_dirs: BTreeSet<String>,
@@ -2255,6 +2266,7 @@ mod tests {
                 curl_fails: false,
                 update_fails: false,
                 install_fails: false,
+                enable_fails: false,
                 remove_fails: false,
                 bad_dirs: BTreeSet::new(),
                 symlinks: BTreeSet::new(),
@@ -2512,6 +2524,9 @@ mod tests {
                     let unit = args.last()?.to_string();
                     match args[0] {
                         "enable" => {
+                            if w.enable_fails {
+                                return Some(ran(1, "", "Failed to enable unit"));
+                            }
                             w.enabled.insert(unit.clone());
                             if args.contains(&"--now") {
                                 w.active.insert(unit);
@@ -3484,7 +3499,142 @@ mod tests {
         serde_json::from_str(t).unwrap()
     }
 
+    // ---- flags that an earlier run recorded
+
+    /// A flag of a step in the state file (`None`: there is no entry for the step).
+    fn flag(sim: &Sim, id: &str, key: &str) -> Option<bool> {
+        state_json(sim)["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .and_then(|s| s[key].as_bool())
+    }
+
+    #[test]
+    fn a_unit_an_earlier_run_enabled_is_still_recorded_when_a_later_run_meets_it_stopped() {
+        let sim = Sim::new().with(|w| w.postinst_starts = false);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        assert_eq!(flag(&sim, "service", "unit_enabled"), Some(true));
+        // the admin stops the unit: enabled but not running, so the second run starts it again
+        sim.w().active.remove("caddy.service");
+        sim.clear_log();
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Applied, "{:?}", r.steps);
+        assert!(
+            sim.log()
+                .contains(&"systemctl enable --now caddy.service".to_owned())
+        );
+        assert_eq!(flag(&sim, "service", "unit_enabled"), Some(true));
+        assert_eq!(flag(&sim, "service", "unit_started"), Some(true));
+        sim.clear_log();
+        assert_eq!(do_remove(&sim).result, Finish::Removed);
+        assert!(
+            sim.log()
+                .contains(&"systemctl disable caddy.service".to_owned()),
+            "the unit that the first run enabled is disabled again"
+        );
+    }
+
+    #[test]
+    fn a_rule_an_earlier_run_added_is_still_recorded_when_a_later_run_meets_it_as_existing() {
+        let sim = Sim::new().with(|w| w.ufw = Some((true, Vec::new())));
+        sim.put(UFW, "", 0o755);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        assert_eq!(flag(&sim, "firewall-http", "rule_added"), Some(true));
+        // later the rule shows up in a form the check cannot read, so the second run asks ufw and is told that the rule exists
+        sim.w().ufw.as_mut().unwrap().1.retain(|r| r != "80/tcp");
+        sim.w().ufw_hidden = vec!["80/tcp".into()];
+        let r = do_apply(&sim);
+        assert_eq!(r.steps[4].outcome, Outcome::Unchanged);
+        assert_eq!(r.steps[4].note, Some(NOTE_RULE_EXISTED));
+        assert_eq!(
+            flag(&sim, "firewall-http", "rule_added"),
+            Some(true),
+            "the rule the first run added stays recorded"
+        );
+        assert_eq!(flag(&sim, "firewall-https", "rule_added"), Some(true));
+    }
+
+    #[test]
+    fn a_unit_an_earlier_run_enabled_stays_recorded_when_a_later_enable_fails() {
+        let sim = Sim::new().with(|w| w.postinst_starts = false);
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        // the admin stops the unit; the second run tries to start it again and `systemctl enable` fails
+        {
+            let mut w = sim.w();
+            w.active.remove("caddy.service");
+            w.enable_fails = true;
+        }
+        sim.clear_log();
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Failed, "{:?}", r.steps);
+        assert!(
+            sim.log()
+                .contains(&"systemctl enable --now caddy.service".to_owned())
+        );
+        assert_eq!(flag(&sim, "service", "unit_enabled"), Some(true));
+        assert_eq!(flag(&sim, "service", "unit_started"), Some(true));
+        // a first run whose enable fails records nothing for the unit
+        let fresh = Sim::new().with(|w| {
+            w.postinst_starts = false;
+            w.enable_fails = true;
+        });
+        assert_eq!(do_apply(&fresh).result, Finish::Failed);
+        assert_eq!(flag(&fresh, "service", "unit_enabled"), None);
+    }
+
+    #[test]
+    fn the_probes_of_apply_never_use_the_callers_environment() {
+        // every read-only probe in this file goes through `run_fixed` (fixed PATH and a cleared environment on a real machine); the only
+        // `run_checked` left outside the tests is the trait wiring of `RealHost`
+        let src = include_str!("apply.rs");
+        let code = src.split("mod tests {").next().unwrap();
+        let left: Vec<&str> = code
+            .lines()
+            .filter(|l| l.contains("run_checked"))
+            .filter(|l| !l.contains("fn run_checked") && !l.contains("SYSTEM.run_checked"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_package_an_earlier_run_installed_stays_recorded_when_a_later_install_fails() {
+        let sim = Sim::new();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        assert_eq!(flag(&sim, "package", "package_installed"), Some(true));
+        // somebody removed the package by hand; the second run tries to install it again and fails
+        {
+            let mut w = sim.w();
+            w.pkgs.remove("caddy");
+            w.enabled.remove("caddy.service");
+            w.active.remove("caddy.service");
+            w.install_fails = true;
+        }
+        let r = do_apply(&sim);
+        assert_eq!(r.result, Finish::Failed, "{:?}", r.steps);
+        assert_eq!(flag(&sim, "package", "package_installed"), Some(true));
+    }
+
     // ---- dry runs and output
+
+    #[test]
+    fn a_dry_run_of_remove_without_root_says_it_needs_root() {
+        let sim = Sim::new();
+        assert_eq!(do_apply(&sim).result, Finish::Applied);
+        sim.w().root = false;
+        sim.clear_log();
+        for given in [None, Some(remove_plan_hash(&web()))] {
+            let r = remove(&sim, &web(), given.as_deref(), true);
+            assert_eq!(r.result, Finish::Refused(Refusal::NeedsRoot));
+            assert_eq!(r.exit_code(), 4);
+            let j = report_json(1, &r);
+            assert_eq!(j["reason"], "needs_root");
+            assert_eq!(j["applicable"], false);
+            assert_eq!(j["dry_run"], true);
+        }
+        assert!(sim.log().is_empty());
+    }
 
     #[test]
     fn a_dry_run_of_remove_lists_what_would_go_and_changes_nothing() {
