@@ -192,7 +192,24 @@ fn subtitle(mode: ColorMode, kind: Kind, german: bool) -> String {
 
 /// Whether the big banner fits next to the margin.
 pub fn fits(term: &Term) -> bool {
-    usize::from(term.caps.width) >= MARGIN.len() + WIDTH + 2
+    fits_width(usize::from(term.caps.width))
+}
+
+/// [`fits`] for a terminal of this many columns.
+pub fn fits_width(columns: usize) -> bool {
+    columns >= MARGIN.len() + WIDTH + 2
+}
+
+/// The banner for the first moments of the full-screen menu: the word with the wave at `crest`, and the version right-aligned under
+/// it, margin included. The menu puts it where it wants it.
+pub fn intro_lines(mode: ColorMode, crest: f32) -> Vec<String> {
+    let mut lines = with_margin(frame(mode, Some(crest)));
+    let version = format!("v{VERSION}");
+    lines.push(format!(
+        "{MARGIN}{}",
+        mode.fg(pal::GREY, &format!("{version:>WIDTH$}"))
+    ));
+    lines
 }
 
 /// One line for narrow terminals and for every start after the first.

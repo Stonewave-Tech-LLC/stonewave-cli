@@ -1803,7 +1803,14 @@ fn the_loop_draws_every_screen_within_the_terminal_and_ends_on_q() {
             Key::Char('q'),
         ];
         r.term.keys = keys.into_iter().collect();
-        super::run_loop(&mut r.app, &mut world, &mut r.term, ColorMode::None, false);
+        super::run_loop_timed(
+            &mut r.app,
+            &mut world,
+            &mut r.term,
+            ColorMode::None,
+            false,
+            super::Timing::default(),
+        );
         assert!(r.app.quit);
         assert!(r.term.frames.len() > 5, "{} frames", r.term.frames.len());
         for f in &r.term.frames {
@@ -3328,6 +3335,7 @@ fn clocks(limit_ms: u64) -> super::Timing {
     super::Timing {
         read_limit: Duration::from_millis(limit_ms),
         idle: Duration::from_millis(100),
+        ..super::Timing::default()
     }
 }
 
@@ -4424,6 +4432,217 @@ fn a_failing_preview_that_is_not_not_here_still_says_so() {
     }
     r.press(E);
     assert!(matches!(r.app.notice, Some((Level::Bad, _))));
+}
+
+// ------------------------------------------------------------------ the banner's wave when the menu starts
+
+/// Runs the loop with the wave on or off and a wave of `wave_ms`; quits with `q` at `quit_at` (twice, 15 ms apart: the first one may
+/// only go one level up).
+fn run_with_wave(
+    r: &mut Rig,
+    animate: bool,
+    wave_ms: u64,
+    keys: &[(u64, Key)],
+    quit_at: u64,
+) -> TimedTerm {
+    let mut all = keys.to_vec();
+    all.push((quit_at, Key::Char('q')));
+    all.push((quit_at + 15, Key::Char('q')));
+    let mut term = TimedTerm::new(&all);
+    let timing = super::Timing {
+        intro: Duration::from_millis(wave_ms),
+        ..long_clocks()
+    };
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        animate,
+        timing,
+    );
+    term
+}
+
+/// A picture of the start page (the banner's picture has no list of areas).
+fn is_page(frame: &str) -> bool {
+    frame.contains("Bereiche")
+}
+
+#[test]
+fn the_wave_plays_first_ends_inside_the_limit_and_leaves_the_start_page_as_it_was() {
+    let mut r = Rig::start(signed_in_snap());
+    let term = run_with_wave(
+        &mut r,
+        true,
+        super::intro::FULL.as_millis() as u64,
+        &[],
+        1700,
+    );
+    assert!(r.app.quit);
+    // the very first picture is the banner, not the page
+    let first = &term.frames[0].1;
+    assert!(!is_page(first), "{first}");
+    let page_at = term
+        .frames
+        .iter()
+        .position(|(_, f)| is_page(f))
+        .expect("the start page comes");
+    // the wave moves: the pictures before the page are not all the same, and letters of the word show up
+    let wave: Vec<&String> = term.frames[..page_at].iter().map(|(_, f)| f).collect();
+    assert!(wave.len() >= 5, "{} pictures", wave.len());
+    assert!(
+        wave.iter()
+            .any(|f| f.contains('█') || f.contains('▀') || f.contains('▄'))
+    );
+    assert!(wave.iter().any(|f| *f != wave[0]));
+    // the page comes after the wave and within 1.5 s of the start
+    let at = term.frames[page_at].0;
+    assert!(at >= Duration::from_millis(1100), "{at:?}");
+    assert!(at < Duration::from_millis(1500), "{at:?}");
+    // the fleet was asked for once, right after the first picture
+    assert_eq!(fleet_calls(&r), 1, "{:?}", r.world.log);
+    // after the wave the page is what it is without a wave
+    let mut plain = Rig::start(signed_in_snap());
+    let still = run_with_wave(&mut plain, false, 0, &[], 300);
+    assert!(is_page(&still.frames[0].1));
+    assert_eq!(
+        term.frames.last().unwrap().1,
+        still.frames.last().unwrap().1
+    );
+}
+
+#[test]
+fn the_wave_picture_fills_the_screen_and_shows_the_banner_at_rest_at_the_end() {
+    let mut r = Rig::start(signed_in_snap());
+    for (w, h) in [(100, 40), (60, 20), (57, 16)] {
+        r.app.crest = Some(20.0);
+        let mid = view::render(&r.app, w, h, ColorMode::None, 0.0);
+        assert_eq!(mid.len(), h, "{w}x{h}");
+        assert!(mid.iter().all(|l| crate::style::width(l) <= w), "{w}x{h}");
+        // the banner is the resting banner when the wave has passed
+        r.app.crest = Some(crate::banner::WIDTH as f32 + 10.0);
+        let end = view::render(&r.app, w, h, ColorMode::None, 0.0);
+        let rest = crate::banner::frame(ColorMode::None, None);
+        for row in &rest {
+            assert!(end.iter().any(|l| l.contains(row.trim_end())), "{w}x{h}");
+        }
+        assert!(!is_page(&end.join(
+            "
+"
+        )));
+    }
+    // too narrow for the banner: the page, wave or not
+    r.app.crest = Some(20.0);
+    assert!(is_page(
+        &view::render(&r.app, 56, 30, ColorMode::None, 0.0).join(
+            "
+"
+        )
+    ));
+    r.app.crest = None;
+    assert!(is_page(
+        &view::render(&r.app, 100, 40, ColorMode::None, 0.0).join(
+            "
+"
+        )
+    ));
+}
+
+#[test]
+fn a_key_during_the_wave_ends_it_and_is_used_up() {
+    for key in [Key::Char('q'), Key::Enter, Key::Esc, Key::Down] {
+        let mut r = Rig::start(signed_in_snap());
+        let term = run_with_wave(&mut r, true, 1200, &[(100, key)], 800);
+        // the page is there right after the key, not after the whole wave
+        assert!(term.said(150, 700, "Bereiche"), "{key:?}");
+        assert!(!term.said(0, 90, "Bereiche"), "{key:?}");
+        // q did not end the menu, Enter did not open a page, nothing moved
+        assert!(
+            term.frames.last().unwrap().0 > Duration::from_millis(600),
+            "{key:?}: the menu ended at {:?}",
+            term.frames.last().unwrap().0
+        );
+        assert!(r.app.quit, "{key:?}: the later q ends the menu");
+        assert!(
+            r.world.log.iter().all(|l| l == "fleet" || l == "snapshot"),
+            "{key:?}: {:?}",
+            r.world.log
+        );
+    }
+}
+
+#[test]
+fn enter_during_the_wave_does_not_open_a_page() {
+    let mut r = Rig::start(signed_in_snap());
+    let term = run_with_wave(&mut r, true, 1200, &[(100, Key::Enter)], 800);
+    assert!(term.said(150, 700, "Bereiche"));
+    // still on the start page: no picture has the keys of an opened page
+    assert!(
+        !term.said(150, END, "Esc zurück"),
+        "{:?}",
+        term.frames.last()
+    );
+    assert!(r.app.quit);
+}
+
+#[test]
+fn ctrl_c_during_the_wave_still_ends_the_menu() {
+    let mut r = Rig::start(signed_in_snap());
+    let term = run_with_wave(&mut r, true, 1200, &[(100, Key::CtrlC)], 5000);
+    assert!(r.app.quit);
+    assert!(term.frames.last().unwrap().0 < Duration::from_millis(1000));
+}
+
+#[test]
+fn without_the_wave_the_first_picture_is_the_page_and_the_first_key_acts() {
+    let mut r = Rig::start(signed_in_snap());
+    let term = run_with_wave(&mut r, false, 1200, &[(100, Key::Enter)], 800);
+    assert!(is_page(&term.frames[0].1));
+    // Enter was not used up: it opened a page
+    assert!(
+        term.said(150, 700, "Esc zurück"),
+        "{:?}",
+        term.frames.last()
+    );
+}
+
+#[test]
+fn a_terminal_too_narrow_for_the_banner_never_waits_for_the_wave() {
+    struct Narrow(TimedTerm);
+    impl Console for Narrow {
+        fn size(&self) -> (usize, usize) {
+            (56, 30)
+        }
+        fn draw(&mut self, lines: &[String]) {
+            self.0.draw(lines);
+        }
+        fn next(&mut self, wait: Duration) -> Option<Option<Key>> {
+            self.0.next(wait)
+        }
+        fn suspend(&mut self) {}
+        fn resume(&mut self, _: bool) {}
+    }
+    let mut r = Rig::start(signed_in_snap());
+    let mut term = Narrow(TimedTerm::new(&[
+        (150, Key::Char('q')),
+        (165, Key::Char('q')),
+    ]));
+    let timing = super::Timing {
+        intro: Duration::from_millis(1200),
+        ..long_clocks()
+    };
+    super::run_loop_timed(
+        &mut r.app,
+        &mut r.world,
+        &mut term,
+        ColorMode::None,
+        true,
+        timing,
+    );
+    // the first q was not used up by a wave
+    assert!(r.app.quit);
+    assert!(!term.0.frames.is_empty() && term.0.frames.iter().all(|(_, f)| !f.contains('█')));
 }
 
 #[path = "home_tests.rs"]

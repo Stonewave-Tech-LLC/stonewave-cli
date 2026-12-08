@@ -295,6 +295,10 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
             ),
         ];
     }
+    // the first moments: the banner and its wave, then the start page (a terminal too narrow for the banner never gets a crest)
+    if let Some(crest) = app.crest.filter(|_| banner::fits_width(w)) {
+        return intro_page(crest, h, m);
+    }
     let page = if app.busy.is_none() && super::home_view::draws(app) {
         super::home_view::page(app, w, h, m)
     } else {
@@ -304,6 +308,17 @@ pub fn render(app: &App, w: usize, h: usize, m: ColorMode, t: f32) -> Vec<String
         Some(ov) => super::home_view::overlay(app, ov, &page, w, h, m),
         None => page,
     }
+}
+
+/// The banner with the wave at `crest`, a little above the middle of an otherwise empty screen of `h` rows.
+fn intro_page(crest: f32, h: usize, m: ColorMode) -> Vec<String> {
+    let banner_lines = banner::intro_lines(m, crest);
+    let top = h.saturating_sub(banner_lines.len()) / 3;
+    let mut lines = vec![String::new(); top];
+    lines.extend(banner_lines);
+    lines.resize(h, String::new());
+    lines.truncate(h);
+    lines
 }
 
 /// A page of the menu that is not the home page.
