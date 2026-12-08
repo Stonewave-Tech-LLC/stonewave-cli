@@ -389,7 +389,7 @@ stonewave agent station run --agent <name> --dry-run   # what a wake would run; 
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
 
-The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). Its start page has six areas, each with a short
+The **menu** is a full-screen terminal program (banner with the wave, arrow keys, Enter, Esc, `q`). When `stonewave` starts the menu, the banner's wave plays first and the start page follows: the whole wave (1.25 s) the first time after each version, a short one (0.5 s) after that. Any key skips it and is used up by that (`q` then does not quit). `NO_COLOR`, `TERM=dumb`, `STONEWAVE_NO_ANIM`, `CI`, pipes, `--plain`, `--no-input` and a terminal narrower than 57 columns switch it off; `stonewave agents` does not play it. Which version played the whole wave is one small file, `banner-seen`, in the config folder; if it cannot be read or written, nothing else changes. Its start page has six areas, each with a short
 summary: **Agenten** (the coding agents on this computer: add, connect, station), **Server** (check, health, updates, logs, services, line status, set up, revoke), **Firma** (name, members, modules and units, once you are signed in),
 **Flotte** (the agents of the company, how they are, and the open approvals; read only), **Anmelden** (Enter signs you in), and **Werkzeug** (version, where the program lives, help, looking for updates).
 Esc goes back to the start page in one step. Every change is a question with *Nein* as the default, each saying what it will do before it does it. It only starts the commands below
@@ -599,7 +599,8 @@ before a question appears are dropped, so a `y` typed ahead never confirms the k
 | Terminal with true colour (`COLORTERM=truecolor`, Windows Terminal) | 24-bit colour, animations |
 | Other terminals | 256 colours, animations |
 | `NO_COLOR` set | no colour, no animation |
-| `--no-anim`, `STONEWAVE_NO_ANIM=1` | colour, final states only |
+| `--no-anim`, `STONEWAVE_NO_ANIM=1` | colour, final states only (also: no wave when the menu starts) |
+| `CI` set, not empty | no wave when the menu starts |
 | Output not a terminal, `TERM=dumb`, fewer than 16 rows | plain lines, no escapes |
 | No terminal to read keys from | every question is answered **no**; `--autoplay` plays the demo through |
 | Narrower than 57 columns | one-line header instead of the banner |
@@ -633,7 +634,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/agent/` | `stonewave agent ...`: Wave API calls, the key and its files, engine entries, Codex block, wake service, commands |
 | `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`, `fleet`, `account`: the sign-in, Wave's read routes, the account's two read routes, and the keychain the token lives in |
 | `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
-| `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `mod.rs` (terminal and loop) |
+| `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `intro.rs` (the banner's wave when the menu starts), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |
 | `src/flow.rs` | the screens (real `connect` and the demos) |
 | `install/install.sh.in` | install script template |

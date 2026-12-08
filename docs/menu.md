@@ -51,6 +51,10 @@ Schritt** (for example "Anmelden" before anybody is signed in; when there is non
 What this computer has decides what is shown: a **Linux server** shows no Apps, Elara or Time (they have nothing for a server); **as root** only
 *Dieser Computer* is shown (the agent commands refuse root anyway).
 
+## The wave
+
+When `stonewave` opens the menu, the banner's wave plays first and the home page follows at once. The first start after each version plays the whole wave (1.25 s), later starts a short one (0.5 s). Any key skips it, and that key is used up: `q` does not quit and Enter does not open anything (Ctrl-C still quits). The fleet is read right after the first picture, so the wave delays nothing. It is off with `NO_COLOR`, `TERM=dumb`, `STONEWAVE_NO_ANIM` or `CI` set (and not empty), on a terminal narrower than 57 columns, and with `--plain` and `--no-input`; `stonewave agents` opens without it. The version that has played the whole wave is noted in the file `banner-seen` in the config folder (next to the keys); a note that cannot be read or written is ignored.
+
 ## Keys
 
 | Key | Does |

@@ -32,6 +32,7 @@ use crate::style::ColorMode;
 
 pub mod home;
 pub mod home_view;
+pub mod intro;
 pub mod model;
 pub mod profile;
 pub mod reads;
@@ -87,7 +88,6 @@ pub trait Console {
 }
 
 const FRAME: Duration = Duration::from_millis(50);
-const INTRO: Duration = Duration::from_millis(1250);
 /// How long the menu waits for a key before it looks at the machine again.
 const IDLE_REFRESH: Duration = Duration::from_secs(5);
 /// How long the menu waits for Wave before it says so. A healthy read takes well under a second; 8 s is long enough for a poor
@@ -99,6 +99,8 @@ const READ_LIMIT: Duration = Duration::from_secs(8);
 pub struct Timing {
     pub read_limit: Duration,
     pub idle: Duration,
+    /// How long the banner's wave plays (when the loop is told to play it).
+    pub intro: Duration,
 }
 
 impl Default for Timing {
@@ -106,6 +108,7 @@ impl Default for Timing {
         Timing {
             read_limit: READ_LIMIT,
             idle: IDLE_REFRESH,
+            intro: intro::FULL,
         }
     }
 }
@@ -209,17 +212,7 @@ fn draw(app: &App, con: &mut dyn Console, mode: ColorMode, started: Instant) {
     con.draw(&lines);
 }
 
-/// The loop: draw, wait for a key or the next frame, act.
-pub fn run_loop(
-    app: &mut App,
-    world: &mut dyn World,
-    con: &mut dyn Console,
-    mode: ColorMode,
-    animate: bool,
-) {
-    run_loop_timed(app, world, con, mode, animate, Timing::default());
-}
-
+/// The loop: draw, wait for a key or the next frame, act. `animate`: the banner's wave plays first (for `timing.intro`).
 pub fn run_loop_timed(
     app: &mut App,
     world: &mut dyn World,
@@ -234,17 +227,21 @@ pub fn run_loop_timed(
     let mut intro = animate.then_some(started);
     let mut first = true;
     while !app.quit {
+        let (cols, rows) = con.size();
+        // a terminal that became too narrow for the banner has no wave to wait for
+        if !crate::banner::fits_width(cols) {
+            intro = None;
+        }
         app.crest = intro.map(|t0| {
-            let t = (t0.elapsed().as_secs_f32() / INTRO.as_secs_f32()).min(1.0);
+            let t = (t0.elapsed().as_secs_f32() / timing.intro.as_secs_f32()).min(1.0);
             let eased = 1.0 - (1.0 - t) * (1.0 - t);
             eased * (crate::banner::WIDTH as f32 + 10.0) - 2.0
         });
-        if intro.is_some_and(|t0| t0.elapsed() >= INTRO) {
+        if intro.is_some_and(|t0| t0.elapsed() >= timing.intro) {
             intro = None;
             app.crest = None;
         }
         pump(app, world, con, mode, started, &mut reads);
-        let (cols, rows) = con.size();
         app.set_size(cols, rows);
         draw(app, con, mode, started);
         // right after the first picture: how the fleet is, for the start page
@@ -263,9 +260,13 @@ pub fn run_loop_timed(
         };
         match con.next(wait) {
             Some(Some(key)) => {
-                // any key ends the banner's wave at once
-                intro = None;
+                // any key ends the banner's wave at once, and is used up by that: it does not also act in the menu (Ctrl-C and the
+                // end of the terminal still end the menu)
+                let skipped = intro.take().is_some();
                 last_tick = Instant::now();
+                if skipped && key != Key::CtrlC {
+                    continue;
+                }
                 let fx = app.on_key(key);
                 run_effects(app, world, con, mode, started, &mut reads, fx);
             }
@@ -935,7 +936,25 @@ pub fn main(at_agents: bool, lang: crate::lang::Lang) -> ExitCode {
         restore_terminal();
         previous(info);
     }));
-    run_loop(&mut app, &mut world, &mut screen, mode, false);
+    // the banner's wave first, for `stonewave` itself (the agents page is a command of its own)
+    let wave = if at_agents {
+        None
+    } else {
+        let (cols, _) = terminal::size().unwrap_or((0, 0));
+        intro::begin(&world.dirs, &|k| std::env::var(k).ok(), usize::from(cols))
+    };
+    let timing = Timing {
+        intro: wave.unwrap_or(intro::FULL),
+        ..Timing::default()
+    };
+    run_loop_timed(
+        &mut app,
+        &mut world,
+        &mut screen,
+        mode,
+        wave.is_some(),
+        timing,
+    );
     drop(screen);
     ExitCode::SUCCESS
 }
