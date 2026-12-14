@@ -18,7 +18,10 @@ use super::station;
 use super::timefmt;
 use super::ui::Ui;
 use super::wave::{self, MintRequest, WaveError};
-use crate::connect::{Account, ConnectError, MAX_FAILURES, Purpose, Started, Wait, Want};
+use crate::connect::{
+    Account, Approved, ConnectError, Http, MAX_FAILURES, Pace, Poll, Purpose, Started, Wait,
+    Waited, Want,
+};
 use crate::flow::Outcome;
 use crate::lang::Lang;
 use crate::term::Result;
@@ -47,11 +50,15 @@ pub enum Step {
     Finish {
         started: Started,
         left: u64,
+        approved: Option<Box<Approved>>,
     },
 }
 
-/// The longest one `--finish` waits before it hands the turn back: sandboxes cut long commands off.
-pub const FINISH_WAIT_S: u64 = 50;
+/// The longest one `--finish` waits for the confirmation before it hands the turn back: sandboxes cut long commands off.
+pub const FINISH_WAIT_S: u64 = 40;
+
+/// The longest one `--finish` then waits for Wave to make the key; the confirmed sign-in is kept for the next try.
+const FINISH_MINT_WAIT: Duration = Duration::from_secs(15);
 
 /// `agent connect --finish`: everything the sign-in needs was kept by `--start`.
 pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Result<Outcome> {
@@ -94,15 +101,64 @@ pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Resu
         no_browser: true,
         env: real_env,
     };
-    connect_step(
+    let out = connect_step(
         ctx,
         ui,
         &o,
         Step::Finish {
             started: p.started,
             left,
+            approved: p.approved.map(Box::new),
         },
-    )
+    )?;
+    if !matches!(out, Outcome::Done) && !path.exists() {
+        ui.note(lang.pick(
+            "Neu anfangen: stonewave agent connect --start",
+            "To start over: stonewave agent connect --start",
+        ));
+        ui.flush()?;
+    }
+    Ok(out)
+}
+
+/// `--finish`: asks at once, then every interval, for at most [`FINISH_WAIT_S`]. `None`: not confirmed yet. Unlike the wait of a
+/// plain `connect`, running out of this time is not the same as the account saying the code is used up.
+fn poll_a_while(
+    http: &dyn Http,
+    account: &Account,
+    started: &Started,
+    pace: &mut dyn Pace,
+) -> Result<std::result::Result<Option<Waited>, ConnectError>> {
+    let budget = Duration::from_secs(started.expires_in.min(FINISH_WAIT_S));
+    let mut interval = Duration::from_secs(started.interval);
+    let mut failures = 0;
+    let end = |end, approved| Ok(Ok(Some(Waited { end, approved })));
+    loop {
+        match crate::connect::poll_once_as(http, account, &started.device_code, Purpose::Agent) {
+            Ok(Poll::Pending) => failures = 0,
+            Ok(Poll::SlowDown(s)) => {
+                failures = 0;
+                interval = Duration::from_secs(s).max(interval);
+            }
+            Ok(Poll::Approved(a)) => return end(Wait::Approved, Some(a)),
+            Ok(Poll::Denied) => return end(Wait::Denied, None),
+            Ok(Poll::Expired) => return end(Wait::Expired, None),
+            Err(ConnectError::Network(m)) => {
+                failures += 1;
+                if failures >= MAX_FAILURES {
+                    return Ok(Err(ConnectError::Network(m)));
+                }
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+        let next = pace.elapsed() + interval;
+        if next >= budget {
+            return Ok(Ok(None));
+        }
+        while pace.elapsed() < next {
+            pace.tick(budget.saturating_sub(pace.elapsed()))?;
+        }
+    }
 }
 
 pub fn real_env(name: &str) -> Option<String> {
@@ -308,9 +364,15 @@ pub fn connect_step(
     // ---- sign in
     let http = (ctx.http_for)(&o.account);
     let pending_path = pending::file(&ctx.dirs.config);
+    let mut kept_approval = None;
     let (started, resumed) = match step {
-        Step::Finish { mut started, left } => {
-            started.expires_in = left.min(FINISH_WAIT_S);
+        Step::Finish {
+            mut started,
+            left,
+            approved,
+        } => {
+            started.expires_in = left;
+            kept_approval = approved;
             (started, Some(left))
         }
         Step::Whole | Step::Start => {
@@ -355,6 +417,7 @@ pub fn connect_step(
                 account: o.account.base().to_owned(),
                 wave: o.wave.clone(),
                 engine,
+                approved: None,
             }
             .save(&pending_path, &acl)
         });
@@ -423,7 +486,27 @@ pub fn connect_step(
         ui.flush()?;
         return Ok(Outcome::Done);
     }
-    let waited = {
+    let waited = if let Some(a) = kept_approval {
+        Ok(Waited {
+            end: Wait::Approved,
+            approved: Some(*a),
+        })
+    } else if resumed.is_some() {
+        let mut pace = ui.pace();
+        match poll_a_while(&*http, &o.account, &started, &mut *pace)? {
+            Ok(Some(w)) => Ok(w),
+            Ok(None) => {
+                drop(pace);
+                ui.note(lang.pick(
+                    "Noch nicht bestätigt. Starte `stonewave agent connect --finish` noch einmal, sobald dein Mensch bestätigt hat.",
+                    "Not confirmed yet. Run `stonewave agent connect --finish` again once your person has confirmed.",
+                ));
+                ui.flush()?;
+                return Ok(Outcome::Failed);
+            }
+            Err(e) => Err(e),
+        }
+    } else {
         let mut pace = ui.pace();
         crate::connect::wait_for_approval_as(
             &*http,
@@ -431,10 +514,10 @@ pub fn connect_step(
             &started,
             &mut *pace,
             Purpose::Agent,
-        )
+        )?
     };
     ui.finish_wait(mark);
-    let waited = match waited? {
+    let waited = match waited {
         Ok(w) => w,
         Err(e) => {
             return stop(
@@ -448,16 +531,8 @@ pub fn connect_step(
             );
         }
     };
-    if let Some(left) = resumed {
-        if matches!(waited.end, Wait::Expired) && left > FINISH_WAIT_S {
-            ui.note(lang.pick(
-                "Noch nicht bestätigt. Starte `stonewave agent connect --finish` noch einmal, sobald dein Mensch bestätigt hat.",
-                "Not confirmed yet. Run `stonewave agent connect --finish` again once your person has confirmed.",
-            ));
-            ui.flush()?;
-            return Ok(Outcome::Failed);
-        }
-        // approved, declined or run out: the code is used up
+    // declined or used up: nothing left to fetch
+    if two_step && !matches!(waited.end, Wait::Approved) {
         let _ = std::fs::remove_file(&pending_path);
     }
     match waited.end {
@@ -484,6 +559,35 @@ pub fn connect_step(
         Wait::Approved => {}
     }
     let approved = waited.approved.expect("approved comes with the answer");
+    // kept until the key is saved: a command that is cut off now must not cost the person a second confirmation
+    if two_step {
+        let keep = Pending {
+            started: Started {
+                device_code: started.device_code.clone(),
+                user_code: started.user_code.clone(),
+                expires_in: 0,
+                interval: started.interval,
+                words: started.words.clone(),
+                verification_uri_complete: None,
+            },
+            expires_at: timefmt::now_secs() + pending::APPROVED_KEPT_S,
+            account: o.account.base().to_owned(),
+            wave: o.wave.clone(),
+            engine,
+            approved: Some(crate::connect::Approved {
+                token: approved.token.clone(),
+                company: approved.company.clone(),
+                company_name: approved.company_name.clone(),
+                cli: None,
+                agent: approved.agent.clone(),
+            }),
+        };
+        // a resumed one is already there, with the time it was confirmed
+        let fresh = Pending::load(&pending_path).is_none_or(|p| p.approved.is_none());
+        if fresh && let Err(e) = keep.save(&pending_path, &acl) {
+            ui.warn(&format!("{}: {e}", pending_path.display()));
+        }
+    }
     let grant = approved
         .agent
         .clone()
@@ -729,6 +833,12 @@ pub fn connect_step(
                 )
             }
             _ => {
+                // a refusal is final; no answer or a server error is not, and the next --finish tries again
+                if two_step
+                    && matches!(&e, WaveError::Api { status, .. } if (400..500).contains(status))
+                {
+                    let _ = std::fs::remove_file(&pending_path);
+                }
                 return stop(
                     ui,
                     lang.pick(
@@ -743,7 +853,23 @@ pub fn connect_step(
                 );
             }
         };
-        if slept + pause > ctx.timing.mint_max_wait {
+        let max_wait = if two_step {
+            ctx.timing.mint_max_wait.min(FINISH_MINT_WAIT)
+        } else {
+            ctx.timing.mint_max_wait
+        };
+        if two_step && slept + pause > max_wait {
+            ui.note(&format!(
+                "{msg}. {}",
+                lang.pick(
+                    "Deine Bestätigung ist aufbewahrt: starte `stonewave agent connect --finish` noch einmal (kein neuer Code).",
+                    "Your confirmation is kept: run `stonewave agent connect --finish` again (no new code).",
+                )
+            ));
+            ui.flush()?;
+            return Ok(Outcome::Failed);
+        }
+        if slept + pause > max_wait {
             if last_not_ready && told_admin {
                 return stop(
                     ui,
@@ -812,6 +938,9 @@ pub fn connect_step(
             ui.flush()?;
             return Ok(Outcome::Failed);
         }
+    }
+    if two_step {
+        let _ = std::fs::remove_file(&pending_path);
     }
     ui.ok(
         lang.pick("Schlüssel gespeichert", "Key saved"),

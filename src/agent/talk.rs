@@ -37,19 +37,22 @@ fn session(ctx: &Ctx<'_>, agent: Option<&str>) -> Result<Session, String> {
     Ok(Session { url, wave, key })
 }
 
+/// What a person would not see but a reading agent would: also the tag block (it can spell out whole sentences) and the line
+/// separators.
+fn hidden(c: char) -> bool {
+    is_invisible(c)
+        || matches!(
+            c,
+            '\u{180E}' | '\u{2028}' | '\u{2029}' | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
 /// Text from Wave as it may be shown: line breaks and tabs stay, other control and invisible characters go, keys are cut out.
 fn clean(s: &str) -> String {
     s.split('\n')
         .map(|line| {
             line.split('\t')
-                .map(|part| {
-                    scrub(
-                        &part
-                            .chars()
-                            .filter(|c| !is_invisible(*c))
-                            .collect::<String>(),
-                    )
-                })
+                .map(|part| scrub(&part.chars().filter(|c| !hidden(*c)).collect::<String>()))
                 .collect::<Vec<_>>()
                 .join("\t")
         })

@@ -27,7 +27,7 @@ Optionen:
   --company <Kurzname>  connect: eine Firma auf der Bestätigungsseite vorschlagen
   --name <Name>         connect: einen Namen für den Agenten auf der Bestätigungsseite vorschlagen
   --start               connect in zwei Schritten: Code und vier Wörter zeigen und enden (für Agenten, die Ausgaben erst am Ende sehen)
-  --finish              connect: nach der Bestätigung abholen (auch --wait); wartet höchstens 50 s, dann noch einmal
+  --finish              connect: nach der Bestätigung abholen (auch --wait); wartet höchstens etwa eine Minute, dann noch einmal
   --allow-root          auch als root laufen (nur in einer Sandbox, die nichts anderes kennt)
   --no-station          connect: den Weck-Dienst nicht anbieten
   --no-browser          connect: den Browser nicht öffnen, nur den Link und den Code zeigen
@@ -70,7 +70,7 @@ Options:
   --company <slug>      connect: suggest a company on the confirmation page
   --name <name>         connect: suggest a name for the agent on the confirmation page
   --start               connect in two steps: show the code and the four words and end (for agents that see output only at the end)
-  --finish              connect: fetch it after the confirmation (also --wait); waits at most 50 s, then run it again
+  --finish              connect: fetch it after the confirmation (also --wait); waits about a minute at most, then run it again
   --allow-root          run as root too (only in a sandbox that knows nothing else)
   --no-station          connect: do not offer the wake service
   --no-browser          connect: do not open the browser, only show the link and the code
@@ -371,6 +371,16 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             .pick(
                 "--finish braucht keine weiteren Angaben (sie kommen aus --start)",
                 "--finish takes no further options (they come from --start)",
+            )
+            .into());
+    }
+    // root only where a sandbox needs it: a plain `connect` as root could set up a service, `disconnect` deletes files
+    let sandbox_step = matches!(a.sub, Sub::Inbox | Sub::Call | Sub::Status) || a.start || a.finish;
+    if a.allow_root && !sandbox_step {
+        return Err(lang
+            .pick(
+                "--allow-root geht nur mit connect --start/--finish, inbox, call und status",
+                "--allow-root only works with connect --start/--finish, inbox, call and status",
             )
             .into());
     }

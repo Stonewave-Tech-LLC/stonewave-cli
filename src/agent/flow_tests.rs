@@ -2050,8 +2050,8 @@ fn finish_that_is_not_confirmed_yet_hands_back_and_keeps_the_sign_in() {
     assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
     assert!(ui.text().contains("Not confirmed yet"), "{}", ui.text());
     assert!(super::pending::file(&rig.dirs.config).exists());
-    // it stopped long before the code ran out: at most 50 s of polling every 5 s
-    assert!(rig.account.seen().len() <= 11);
+    // it stopped long before the code ran out: at most 40 s of polling every 5 s, the first at once
+    assert!(rig.account.seen().len() <= 10);
     assert!(rig.wave.seen().is_empty());
 }
 
@@ -2262,4 +2262,81 @@ fn the_new_words_parse() {
     assert!(p(&["inbox", "--allow-root"]).unwrap().allow_root);
     assert!(p(&["inbox", "extra"]).is_err());
     assert!(p(&["status", "--start"]).is_err());
+}
+
+#[test]
+fn a_confirmed_sign_in_survives_wave_not_being_ready() {
+    let mut wave: Vec<_> = (0..4).map(|_| not_ready()).collect();
+    wave.push(reply(201, &minted(true)));
+    let rig = Rig::new(
+        Os::Linux,
+        vec![reply(200, STARTED), reply(200, &approved(json!({})))],
+        wave,
+    );
+    start_step(&rig, &mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
+    assert!(ui.text().contains("no new code"), "{}", ui.text());
+    assert!(super::pending::file(&rig.dirs.config).exists());
+    // the next try asks the account nothing and gets the key
+    let mut ui = TestUi::new(&[]);
+    assert!(
+        matches!(finish_step(&rig, &mut ui), Outcome::Done),
+        "{}",
+        ui.text()
+    );
+    assert_no_key(&ui);
+    assert!(!ui.text().contains(TOKEN));
+    assert_eq!(rig.account.seen().len(), 2);
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), KEY);
+}
+
+#[test]
+fn a_used_up_code_is_said_and_forgotten_and_a_refusal_of_wave_too() {
+    let rig = Rig::new(
+        Os::Linux,
+        vec![
+            reply(200, STARTED),
+            reply(400, r#"{"error":"expired_token"}"#),
+        ],
+        vec![],
+    );
+    start_step(&rig, &mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
+    assert!(ui.text().contains("connect --start"), "{}", ui.text());
+    assert!(!ui.text().contains("Not confirmed yet"), "{}", ui.text());
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+
+    let rig = Rig::new(
+        Os::Linux,
+        vec![reply(200, STARTED), reply(200, &approved(json!({})))],
+        vec![reply(403, r#"{"error":{"code":"forbidden"}}"#)],
+    );
+    start_step(&rig, &mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+}
+
+#[test]
+fn root_is_only_for_the_sandbox_steps_and_hidden_text_is_removed() {
+    let p = |w: &[&str]| {
+        cli::parse(
+            &w.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(),
+            Lang::En,
+        )
+    };
+    assert!(p(&["connect", "--start", "--allow-root"]).is_ok());
+    assert!(p(&["connect", "--allow-root"]).is_err());
+    assert!(p(&["disconnect", "--allow-root"]).is_err());
+
+    let tags = "ok\u{e0041}\u{e0042}\u{2028}\u{180e}end";
+    let rig = talking(vec![tool_reply(&[tags], false)]);
+    let exec = Fake::new(&[]);
+    let a = rig
+        .run(&exec, |ctx| talk::call(ctx, None, Some("inbox"), None))
+        .unwrap();
+    assert_eq!(a.text, "okend");
 }
