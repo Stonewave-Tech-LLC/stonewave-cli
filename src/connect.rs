@@ -562,6 +562,25 @@ pub struct Want {
     pub engine: String,
     pub agent_name: Option<String>,
     pub company: Option<String>,
+    /// The code of a one-time link from Wave: the account binds the request to that agent, and the person confirms in Wave.
+    pub link: Option<String>,
+}
+
+pub const LINK_USED: &str = "this link was used already";
+pub const LINK_INVALID: &str = "this link is not valid any more";
+
+/// The code of a one-time link `<account>/c/<code>`. Only links of the account this program talks to: a link from anywhere else
+/// would sign the agent in to somebody else's Wave.
+pub fn link_code(acct: &Account, link: &str) -> Option<String> {
+    let code = link
+        .trim()
+        .trim_end_matches(['.', ',', ';', '"', '\'', ')', '>'])
+        .strip_prefix(&acct.url("/c/"))?;
+    let shaped = code.len() == 22
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    shaped.then(|| code.to_owned())
 }
 
 /// Starts a sign-in: the account answers with the codes and the four words.
@@ -615,6 +634,9 @@ fn start_as(
         }
         body["purpose"] = json!("agent");
         body["want"] = x;
+        if let Some(code) = &w.link {
+            body["link"] = json!(code);
+        }
     }
     if cli {
         body["purpose"] = json!("cli");
@@ -628,7 +650,22 @@ fn start_as(
         ));
     }
     if r.status != 200 {
+        if want.is_some_and(|w| w.link.is_some()) {
+            match v.get("error_description").and_then(Value::as_str) {
+                Some("link_used") => return Err(ConnectError::Server(LINK_USED.into())),
+                Some("link_invalid") => return Err(ConnectError::Server(LINK_INVALID.into())),
+                _ => {}
+            }
+        }
         return Err(ConnectError::Server(error_code(&v)));
+    }
+    // an account that does not know links would start an ordinary sign-in: nothing would show up in Wave
+    if want.is_some_and(|w| w.link.is_some())
+        && v.get("link").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(ConnectError::Server(
+            "this account does not know links yet".into(),
+        ));
     }
     let words = v
         .get("words")
@@ -1487,6 +1524,7 @@ mod tests {
             engine: "grok".into(),
             agent_name: Some("Grok (Mac)".into()),
             company: None,
+            link: None,
         };
         start_with(&f, &acct(), "mac", "macOS", Some(&want)).unwrap();
         let v: Value = serde_json::from_str(f.seen.borrow()[0].3.as_ref().unwrap()).unwrap();
@@ -1497,6 +1535,7 @@ mod tests {
         );
         assert_eq!(v["client_id"], "stonewave-cli");
         let want = Want {
+            link: None,
             engine: "codex".into(),
             ..Want::default()
         };

@@ -474,6 +474,16 @@ stonewave agent call post '{"room_id":"...","body":"Hello"}'
 stonewave agent call                                   # every tool with its arguments
 ```
 
+**With a link from Wave.** Where Wave shows one line with a link for the agent ("Connect device"), the agent asks with it and
+the person confirms in Wave; there is no code to type and no browser:
+
+```bash
+stonewave agent connect --link https://account.stonewavetech.com/c/<code>   # shows four words, then ends
+stonewave agent connect --finish                                            # repeat until confirmed
+```
+
+Only links of the account this program talks to are accepted.
+
 The waiting sign-in is kept in `~/.config/wave/connect.pending` (mode 0600) until the key is saved, it is declined or it has
 run out. The key lives next to it: use a folder that no repository, sync tool or other agent reads. `--engine`
 defaults to `other` here and no wake service is set up: a sandbox is woken by its own platform, not by this program. Set

@@ -37,6 +37,8 @@ pub struct ConnectOpts {
     pub wave: Option<String>,
     /// `--no-browser`: only show the link and the code.
     pub no_browser: bool,
+    /// `--link`: the one-time link from Wave. The request is bound to the agent the link was made for, and confirmed in Wave.
+    pub link: Option<String>,
     /// Reads an environment variable (tests replace it).
     pub env: fn(&str) -> Option<String>,
 }
@@ -99,6 +101,7 @@ pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Resu
         account,
         wave: wave_flag.or(p.wave),
         no_browser: true,
+        link: None,
         env: real_env,
     };
     let out = connect_step(
@@ -112,10 +115,17 @@ pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Resu
         },
     )?;
     if !matches!(out, Outcome::Done) && !path.exists() {
-        ui.note(lang.pick(
-            "Neu anfangen: stonewave agent connect --start",
-            "To start over: stonewave agent connect --start",
-        ));
+        ui.note(if p.link {
+            lang.pick(
+                "Neu anfangen: bitte deinen Menschen um eine neue Zeile aus Wave.",
+                "To start over: ask your person for a new line from Wave.",
+            )
+        } else {
+            lang.pick(
+                "Neu anfangen: stonewave agent connect --start",
+                "To start over: stonewave agent connect --start",
+            )
+        });
         ui.flush()?;
     }
     Ok(out)
@@ -376,10 +386,34 @@ pub fn connect_step(
             (started, Some(left))
         }
         Step::Whole | Step::Start => {
+            let code = match &o.link {
+                None => None,
+                Some(link) => match crate::connect::link_code(&o.account, link) {
+                    Some(c) => Some(c),
+                    None => {
+                        return stop(
+                            ui,
+                            lang.pick("Das ist kein Link aus Wave", "This is not a link from Wave"),
+                            &lang.pick(
+                                format!(
+                                    "Er muss mit {} beginnen und so wie in Wave kopiert sein.",
+                                    o.account.url("/c/")
+                                ),
+                                format!(
+                                    "It must start with {} and be copied exactly as Wave shows it.",
+                                    o.account.url("/c/")
+                                ),
+                            ),
+                            nothing,
+                        );
+                    }
+                },
+            };
             let want = Want {
                 engine: engine.name().to_owned(),
                 agent_name: o.name.clone(),
                 company: o.company.clone(),
+                link: code,
             };
             let started =
                 match crate::connect::start_with(&*http, &o.account, ctx.host, ctx.os, Some(&want))
@@ -417,6 +451,7 @@ pub fn connect_step(
                 account: o.account.base().to_owned(),
                 wave: o.wave.clone(),
                 engine,
+                link: o.link.is_some(),
                 approved: None,
             }
             .save(&pending_path, &acl)
@@ -438,6 +473,30 @@ pub fn connect_step(
         }
     }
     let mark = ui.mark();
+    // with a link the person confirms in Wave: there is no page to open and no code to type
+    if o.link.is_some() && resumed.is_none() {
+        let words = started.words.join(" · ");
+        ui.heading(lang.pick("Die Anfrage ist in Wave", "The request is in Wave"));
+        ui.kv(lang.pick("Wörter", "Words"), &words);
+        ui.note(&lang.pick(
+            format!(
+                "Sag deinem Menschen: „Bitte bestätige in Wave. Meine vier Wörter sind: {words}“"
+            ),
+            format!("Tell your person: \"Please confirm in Wave. My four words are: {words}\""),
+        ));
+        ui.note(&lang.pick(
+            format!(
+                "Dann: stonewave agent connect --finish, so oft bis bestätigt ist (die Anfrage gilt {} Minuten).",
+                started.expires_in / 60
+            ),
+            format!(
+                "Then run: stonewave agent connect --finish, again until it is confirmed (the request lives {} minutes).",
+                started.expires_in / 60
+            ),
+        ));
+        ui.flush()?;
+        return Ok(Outcome::Done);
+    }
     if resumed.is_none() {
         let (link, prefilled) = started.link(&o.account);
         ui.heading(lang.pick(
@@ -574,6 +633,7 @@ pub fn connect_step(
             account: o.account.base().to_owned(),
             wave: o.wave.clone(),
             engine,
+            link: Pending::load(&pending_path).is_some_and(|p| p.link),
             approved: Some(crate::connect::Approved {
                 token: approved.token.clone(),
                 company: approved.company.clone(),
