@@ -28,6 +28,7 @@ Optionen:
   --name <Name>         connect: einen Namen für den Agenten auf der Bestätigungsseite vorschlagen
   --start               connect in zwei Schritten: Code und vier Wörter zeigen und enden (für Agenten, die Ausgaben erst am Ende sehen)
   --finish              connect: nach der Bestätigung abholen (auch --wait); wartet höchstens etwa eine Minute, dann noch einmal
+  --link <Adresse>      connect mit der Zeile aus Wave („Gerät verbinden“): dein Mensch bestätigt in Wave; danach: connect --finish
   --allow-root          auch als root laufen (nur in einer Sandbox, die nichts anderes kennt)
   --no-station          connect: den Weck-Dienst nicht anbieten
   --no-browser          connect: den Browser nicht öffnen, nur den Link und den Code zeigen
@@ -71,6 +72,7 @@ Options:
   --name <name>         connect: suggest a name for the agent on the confirmation page
   --start               connect in two steps: show the code and the four words and end (for agents that see output only at the end)
   --finish              connect: fetch it after the confirmation (also --wait); waits about a minute at most, then run it again
+  --link <url>          connect with the line from Wave (“Connect device”): your person confirms in Wave; then: connect --finish
   --allow-root          run as root too (only in a sandbox that knows nothing else)
   --no-station          connect: do not offer the wake service
   --no-browser          connect: do not open the browser, only show the link and the code
@@ -129,6 +131,8 @@ pub struct Args {
     pub start: bool,
     /// `connect --finish`
     pub finish: bool,
+    /// `connect --link <url>`: ask with the one-time link from Wave.
+    pub link: Option<String>,
     pub allow_root: bool,
     /// `call`: the tool and its arguments (one JSON object).
     pub tool: Option<String>,
@@ -160,6 +164,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         cmd: Vec::new(),
         start: false,
         finish: false,
+        link: None,
         allow_root: false,
         tool: None,
         tool_args: None,
@@ -276,6 +281,10 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 a.start = true;
                 used.push("--start");
             }
+            "--link" => {
+                a.link = Some(value("--link")?);
+                used.push("--link");
+            }
             "--finish" | "--wait" => {
                 a.finish = true;
                 used.push("--finish");
@@ -339,6 +348,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             "--no-browser",
             "--start",
             "--finish",
+            "--link",
         ],
         Sub::Status => &["--json", "--agent", "--wave"],
         Sub::Rotate => &["--agent", "--wave"],
@@ -354,6 +364,18 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 format!("{u} does not work with `{}`", sub_name(a.sub)),
             ));
         }
+    }
+    if a.link.is_some() {
+        // the link says which agent, which team and which program: nothing to add
+        if a.finish || a.engine.is_some() || a.company.is_some() || a.name.is_some() {
+            return Err(lang
+                .pick(
+                    "--link braucht keine weiteren Angaben (danach: connect --finish)",
+                    "--link takes no further options (afterwards: connect --finish)",
+                )
+                .into());
+        }
+        a.start = true;
     }
     if a.start && a.finish {
         return Err(lang

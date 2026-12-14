@@ -134,6 +134,7 @@ fn opts(engine: Option<Engine>) -> ConnectOpts {
         account: Account::parse("https://account.test").unwrap(),
         wave: None,
         no_browser: true,
+        link: None,
         env: |_| None,
     }
 }
@@ -2339,4 +2340,105 @@ fn root_is_only_for_the_sandbox_steps_and_hidden_text_is_removed() {
         .run(&exec, |ctx| talk::call(ctx, None, Some("inbox"), None))
         .unwrap();
     assert_eq!(a.text, "okend");
+}
+
+const LINK: &str = "https://account.test/c/AbCdEfGhIjKlMnOpQrStUv";
+
+fn link_step(rig: &Rig, ui: &mut TestUi, link: &str) -> Outcome {
+    let exec = Fake::new(&[]);
+    let mut o = opts(None);
+    o.link = Some(link.to_owned());
+    rig.run(&exec, |ctx| connect_step(ctx, ui, &o, Step::Start).unwrap())
+}
+
+#[test]
+fn a_link_asks_with_its_code_shows_only_the_words_and_is_finished_like_any_start() {
+    let started = STARTED.replacen('{', "{\"link\":true,", 1);
+    let rig = Rig::new(
+        Os::Linux,
+        vec![reply(200, &started), reply(200, &approved(json!({})))],
+        vec![reply(201, &minted(true))],
+    );
+    let mut ui = TestUi::new(&[]);
+    // as an agent copies it from the sentence, with the full stop
+    assert!(
+        matches!(link_step(&rig, &mut ui, &format!("{LINK}.")), Outcome::Done),
+        "{}",
+        ui.text()
+    );
+    let all = ui.text();
+    assert!(all.contains("amber") && all.contains("in Wave"), "{all}");
+    assert!(!all.contains("WAVE-7K4Q-X2MP"), "no code to type: {all}");
+    let body: Value = serde_json::from_str(rig.account.seen()[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["link"], "AbCdEfGhIjKlMnOpQrStUv");
+    assert_eq!(body["purpose"], "agent");
+    let mut ui = TestUi::new(&[]);
+    assert!(
+        matches!(finish_step(&rig, &mut ui), Outcome::Done),
+        "{}",
+        ui.text()
+    );
+    assert_no_key(&ui);
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), KEY);
+}
+
+#[test]
+fn a_foreign_link_is_never_sent_and_a_used_one_says_what_to_do() {
+    for foreign in [
+        "https://elsewhere.test/c/AbCdEfGhIjKlMnOpQrStUv",
+        "https://account.test.example.com/c/AbCdEfGhIjKlMnOpQrStUv",
+        "https://account.test/c/short",
+        "https://account.test/c/AbCdEfGhIjKlMnOpQrStUv/x",
+    ] {
+        let rig = Rig::new(Os::Linux, vec![], vec![]);
+        let mut ui = TestUi::new(&[]);
+        assert!(
+            matches!(link_step(&rig, &mut ui, foreign), Outcome::Failed),
+            "{foreign}"
+        );
+        assert!(rig.account.seen().is_empty(), "{foreign}");
+    }
+    let rig = Rig::new(
+        Os::Linux,
+        vec![reply(
+            400,
+            r#"{"error":"invalid_request","error_description":"link_used"}"#,
+        )],
+        vec![],
+    );
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(link_step(&rig, &mut ui, LINK), Outcome::Failed));
+    assert!(
+        ui.text().contains("used already") && ui.text().contains("Decline"),
+        "{}",
+        ui.text()
+    );
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+
+    // an account that knows nothing of links answers like for any start: that must not look like success
+    let rig = Rig::new(Os::Linux, vec![reply(200, STARTED)], vec![]);
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(link_step(&rig, &mut ui, LINK), Outcome::Failed));
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+}
+
+#[test]
+fn link_takes_nothing_else_and_allows_root_like_the_two_steps() {
+    let p = |w: &[&str]| {
+        cli::parse(
+            &w.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(),
+            Lang::En,
+        )
+    };
+    let a = p(&["connect", "--link", LINK, "--allow-root"]).unwrap();
+    assert!(a.start && a.no_station);
+    for extra in [
+        ["--company", "acme"],
+        ["--engine", "codex"],
+        ["--name", "x"],
+    ] {
+        assert!(p(&["connect", "--link", LINK, extra[0], extra[1]]).is_err());
+    }
+    assert!(p(&["connect", "--link", LINK, "--finish"]).is_err());
+    assert!(p(&["status", "--link", LINK]).is_err());
 }

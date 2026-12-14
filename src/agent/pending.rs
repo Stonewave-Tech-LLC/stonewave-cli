@@ -30,6 +30,8 @@ pub struct Pending {
     pub account: String,
     pub wave: Option<String>,
     pub engine: Engine,
+    /// Asked with a link from Wave: the person confirms there, and a new try needs a new link.
+    pub link: bool,
     /// The confirmed sign-in, once there is one and until the key is saved.
     pub approved: Option<Approved>,
 }
@@ -45,6 +47,7 @@ impl Pending {
             "account": self.account,
             "wave": self.wave,
             "engine": self.engine.name(),
+            "link": self.link,
             "approved": self.approved.as_ref().and_then(|a| {
                 let g = a.agent.as_deref()?;
                 Some(json!({
@@ -86,6 +89,7 @@ impl Pending {
             account: text("account")?,
             wave: text("wave"),
             engine: Engine::parse(&text("engine")?)?,
+            link: v.get("link").and_then(Value::as_bool).unwrap_or(false),
             approved: v.get("approved").and_then(approved),
         })
     }
