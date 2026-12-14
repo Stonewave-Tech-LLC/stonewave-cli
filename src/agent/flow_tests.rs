@@ -2220,11 +2220,11 @@ fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
     let head = r#"{"since_seq":"7","next_seq":"12","new":true}"#;
     let rig = talking(vec![
         tool_reply(&[head], false),
-        tool_reply(&[r#"{"items":[{"body":"@Dot hello"}]}"#], false),
+        tool_reply(&[r#"{"items":[{"body":"@Sam hello"}]}"#], false),
     ]);
     let exec = Fake::new(&[]);
     let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
-    assert!(a.text.contains("@Dot hello"), "{}", a.text);
+    assert!(a.text.contains("@Sam hello"), "{}", a.text);
     assert!(a.text.contains("seen_until '{\"seq\":12}'"), "{}", a.text);
     let w = rig.wave.seen();
     let second: Value = serde_json::from_str(w[1].body.as_ref().unwrap()).unwrap();
