@@ -112,7 +112,7 @@ impl<C: Clock> JsonUi<C> {
                     )
                 } else {
                     format!(
-                        "Give your person the four words, ask them to confirm in Wave within expires_in_seconds and to write you that they did. End your answer and wait. Only then run `{finish}`."
+                        "Give your person the four words, ask them to confirm in Wave and to write you that they did, both within expires_in_seconds. End your answer and wait. Only then run `{finish}`."
                     )
                 };
                 (

@@ -148,6 +148,8 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
     // a program that asked for JSON gets one object for a refusal too
     let json_connect = args.json && args.sub == cli::Sub::Connect;
     if running_as_root() && !args.allow_root {
+        // like every text in a JSON answer, this one is English
+        let lang = if json_connect { Lang::En } else { lang };
         return refused(
             json_connect,
             lang.pick(

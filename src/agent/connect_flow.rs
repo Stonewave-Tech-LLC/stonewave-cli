@@ -482,11 +482,11 @@ pub fn connect_step(
         ui.kv(lang.pick("Wörter", "Words"), &words);
         ui.note(&lang.pick(
             format!(
-                "Sag deinem Menschen: „Bitte bestätige innerhalb von {} Minuten in Wave, wenn diese vier Wörter stimmen: {words}. Schreib mir danach hier „bestätigt“.“",
+                "Sag deinem Menschen: „Bitte bestätige in Wave, wenn diese vier Wörter stimmen: {words}. Schreib mir danach hier „bestätigt“. Beides innerhalb von {} Minuten.“",
                 started.expires_in / 60
             ),
             format!(
-                "Tell your person: \"Please confirm in Wave within {} minutes if these four words match: {words}. Then write me 'confirmed' here.\"",
+                "Tell your person: \"Please confirm in Wave if these four words match: {words}. Then write me 'confirmed' here. Both within {} minutes.\"",
                 started.expires_in / 60
             ),
         ));
