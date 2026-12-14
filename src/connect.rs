@@ -566,7 +566,8 @@ pub struct Want {
     pub link: Option<String>,
 }
 
-pub const LINK_USED: &str = "this link was used already";
+// a used link may mean that somebody else asked with it: the person must not confirm what they did not get from this agent
+pub const LINK_USED: &str = "this link was used already. If that was not you, tell your person to press Decline and to send you a new line";
 pub const LINK_INVALID: &str = "this link is not valid any more";
 
 /// The code of a one-time link `<account>/c/<code>`. Only links of the account this program talks to: a link from anywhere else

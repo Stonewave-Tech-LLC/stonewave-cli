@@ -2408,7 +2408,11 @@ fn a_foreign_link_is_never_sent_and_a_used_one_says_what_to_do() {
     );
     let mut ui = TestUi::new(&[]);
     assert!(matches!(link_step(&rig, &mut ui, LINK), Outcome::Failed));
-    assert!(ui.text().contains("used already"), "{}", ui.text());
+    assert!(
+        ui.text().contains("used already") && ui.text().contains("Decline"),
+        "{}",
+        ui.text()
+    );
     assert!(!super::pending::file(&rig.dirs.config).exists());
 
     // an account that knows nothing of links answers like for any start: that must not look like success
