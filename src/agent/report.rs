@@ -1,7 +1,9 @@
-//! `connect --link --json` and `connect --finish --json`: one JSON object on stdout for an agent that reads the answer with a program.
+//! `connect --link --json`, `connect --start --json` and `connect --finish --json`: one JSON object on stdout for an agent that reads the
+//! answer with a program.
 //!
 //! The commands run unchanged; [`JsonUi`] keeps what they would have shown to itself and takes the [`Report`] they hand over.
-//! Nothing secret can be in the answer: a report has no field for a code, a token or a key, and every text is scrubbed again.
+//! Nothing secret can be in the answer: a report has no field for the device code, a token or a key, and every text is scrubbed again.
+//! (The code a person types on the account page is in the answer of `--start`: the agent has to hand it over.)
 
 use std::time::Duration;
 
@@ -25,6 +27,8 @@ pub enum Report {
         words: Vec<String>,
         expires_in: u64,
         retry_after: u64,
+        /// Without a link: the page the person opens and the code they type there.
+        sign_in: Option<(String, String)>,
     },
     /// Confirmed, but Wave has not handed out the key yet.
     PendingSetup {
@@ -105,26 +109,33 @@ impl<C: Clock> JsonUi<C> {
                 words,
                 expires_in,
                 retry_after,
+                sign_in,
             }) => {
                 let next = if finishing {
                     format!(
-                        "Wave does not show a confirmation yet. Run `{finish}` once more after retry_after_seconds. If it is still pending, tell your person, ask them to press Confirm in Wave and to write you again, and end your answer."
+                        "There is no confirmation yet. Run `{finish}` once more after retry_after_seconds. If it is still pending, tell your person, ask them to confirm and to write you again, and end your answer."
+                    )
+                } else if sign_in.is_some() {
+                    format!(
+                        "Give your person the page, the code and the four words, ask them to confirm there and to write you that they did, all within expires_in_seconds. End your answer and wait. Only then run `{finish}`."
                     )
                 } else {
                     format!(
                         "Give your person the four words, ask them to confirm in Wave and to write you that they did, both within expires_in_seconds. End your answer and wait. Only then run `{finish}`."
                     )
                 };
-                (
-                    json!({
-                        "state": "pending_approval",
-                        "words": words.iter().map(|w| scrub(w)).collect::<Vec<_>>(),
-                        "expires_in_seconds": expires_in,
-                        "retry_after_seconds": retry_after,
-                        "next": next,
-                    }),
-                    if finishing { EXIT_PENDING } else { 0 },
-                )
+                let mut v = json!({
+                    "state": "pending_approval",
+                    "words": words.iter().map(|w| scrub(w)).collect::<Vec<_>>(),
+                    "expires_in_seconds": expires_in,
+                    "retry_after_seconds": retry_after,
+                    "next": next,
+                });
+                if let Some((page, code)) = sign_in {
+                    v["page"] = json!(scrub(&page));
+                    v["code"] = json!(scrub(&code));
+                }
+                (v, if finishing { EXIT_PENDING } else { 0 })
             }
             Some(Report::PendingSetup {
                 message,

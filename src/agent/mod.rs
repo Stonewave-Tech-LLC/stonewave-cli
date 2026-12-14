@@ -211,7 +211,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
         _ => None,
     };
 
-    // a program reads this one: no terminal screen, no banner, one object (the parser allows --json only with --link and --finish)
+    // a program reads this one: no terminal screen, no banner, one object (the parser allows --json only with --link, --start and --finish)
     if args.json && args.sub == cli::Sub::Connect {
         // the texts in the answer are for the agent, always English
         let ctx = Ctx {

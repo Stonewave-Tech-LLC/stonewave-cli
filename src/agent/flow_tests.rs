@@ -2566,6 +2566,38 @@ fn json_asks_once_stays_pending_until_confirmed_and_then_connects() {
     );
 }
 
+// without a link the person confirms on the account page: the answer carries the page and the code to hand over, and nothing is polled
+#[test]
+fn json_start_without_a_link_hands_over_page_code_and_words() {
+    let rig = Rig::new(Os::Linux, vec![reply(200, STARTED)], Vec::new());
+    let exec = Fake::new(&[]);
+    let mut ui = JsonUi::new(Counting::default());
+    let o = opts(None);
+    rig.run(&exec, |ctx| {
+        connect_step(ctx, &mut ui, &o, Step::Start).unwrap()
+    });
+    let (v, code) = ui.answer(false);
+    assert_eq!(
+        (v["state"].as_str(), code),
+        (Some("pending_approval"), 0),
+        "{v}"
+    );
+    assert_eq!(v["code"], "WAVE-7K4Q-X2MP");
+    assert!(v["page"].as_str().unwrap().ends_with("/link"), "{v}");
+    assert_eq!(v["words"], json!(["amber", "river", "cedar", "fox"]));
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("End your answer and wait"),
+        "{v}"
+    );
+    for secret in [SECRET_PART, TOKEN] {
+        assert!(!v.to_string().contains(secret), "{v}");
+    }
+    assert_eq!(rig.account.seen().len(), 1);
+}
+
 #[test]
 fn json_declined_and_ran_out_end_the_request() {
     for (answer, state, code) in [
@@ -2649,7 +2681,7 @@ fn json_says_when_wave_has_no_key_yet_and_when_the_link_is_not_one() {
 }
 
 #[test]
-fn json_goes_with_link_and_finish_only() {
+fn json_goes_with_link_start_and_finish_only() {
     let p = |w: &[&str]| {
         cli::parse(
             &w.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(),
@@ -2662,6 +2694,6 @@ fn json_goes_with_link_and_finish_only() {
             .json
     );
     assert!(p(&["connect", "--finish", "--json"]).unwrap().json);
-    assert!(p(&["connect", "--start", "--json"]).is_err());
+    assert!(p(&["connect", "--start", "--json"]).unwrap().json);
     assert!(p(&["connect", "--json"]).is_err());
 }

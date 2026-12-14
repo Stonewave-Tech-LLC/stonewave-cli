@@ -508,6 +508,7 @@ pub fn connect_step(
             words: started.words.to_vec(),
             expires_in: started.expires_in,
             retry_after: started.interval,
+            sign_in: None,
         });
         ui.flush()?;
         return Ok(Outcome::Done);
@@ -557,6 +558,12 @@ pub fn connect_step(
                 started.expires_in / 60
             ),
         ));
+        ui.report(Report::Pending {
+            words: started.words.to_vec(),
+            expires_in: started.expires_in,
+            retry_after: started.interval,
+            sign_in: Some((started.link(&o.account).0, started.user_code.clone())),
+        });
         ui.flush()?;
         return Ok(Outcome::Done);
     }
@@ -576,6 +583,7 @@ pub fn connect_step(
                     words: started.words.to_vec(),
                     expires_in,
                     retry_after: started.interval,
+                    sign_in: None,
                 });
                 ui.note(lang.pick(
                     "Noch nicht bestätigt. Starte `stonewave agent connect --finish` noch einmal, sobald dein Mensch bestätigt hat.",
