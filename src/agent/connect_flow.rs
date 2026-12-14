@@ -11,13 +11,17 @@ use super::Ctx;
 use super::dirs::Os;
 use super::engine::{self, Engine, Registered};
 use super::key::{Acl, check_writable, ensure_private_dir, write_private_file};
+use super::pending::{self, Pending};
 use super::signin::account_sentence;
 use super::state::{EntryRec, State};
 use super::station;
 use super::timefmt;
 use super::ui::Ui;
 use super::wave::{self, MintRequest, WaveError};
-use crate::connect::{Account, ConnectError, MAX_FAILURES, Purpose, Wait, Want};
+use crate::connect::{
+    Account, Approved, ConnectError, Http, MAX_FAILURES, Pace, Poll, Purpose, Started, Wait,
+    Waited, Want,
+};
 use crate::flow::Outcome;
 use crate::lang::Lang;
 use crate::term::Result;
@@ -35,6 +39,126 @@ pub struct ConnectOpts {
     pub no_browser: bool,
     /// Reads an environment variable (tests replace it).
     pub env: fn(&str) -> Option<String>,
+}
+
+/// Which part of `connect` runs. A sandboxed agent sees a command's output only when the command has ended, so it could not show the
+/// code while the same command waits: `--start` shows the code and ends, `--finish` fetches what the person confirmed.
+pub enum Step {
+    Whole,
+    Start,
+    /// The sign-in `--start` left behind; `left` is how long its code still lives, in seconds.
+    Finish {
+        started: Started,
+        left: u64,
+        approved: Option<Box<Approved>>,
+    },
+}
+
+/// The longest one `--finish` waits for the confirmation before it hands the turn back: sandboxes cut long commands off.
+pub const FINISH_WAIT_S: u64 = 40;
+
+/// The longest one `--finish` then waits for Wave to make the key; the confirmed sign-in is kept for the next try.
+const FINISH_MINT_WAIT: Duration = Duration::from_secs(15);
+
+/// `agent connect --finish`: everything the sign-in needs was kept by `--start`.
+pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Result<Outcome> {
+    let lang = ctx.lang;
+    let path = pending::file(&ctx.dirs.config);
+    let nothing = lang.pick("Es wurde nichts geändert.", "Nothing was changed.");
+    let again = lang.pick(
+        "Starte zuerst `stonewave agent connect --start`.",
+        "Run `stonewave agent connect --start` first.",
+    );
+    let Some(p) = Pending::load(&path) else {
+        return stop(
+            ui,
+            lang.pick("Es wartet keine Anmeldung", "No sign-in is waiting"),
+            again,
+            nothing,
+        );
+    };
+    let left = u64::try_from(p.expires_at - timefmt::now_secs()).unwrap_or(0);
+    let account = match Account::parse(&p.account) {
+        Ok(a) if left > 0 => a,
+        _ => {
+            let _ = std::fs::remove_file(&path);
+            return stop(
+                ui,
+                lang.pick("Der Code ist abgelaufen", "The code ran out"),
+                again,
+                nothing,
+            );
+        }
+    };
+    let o = ConnectOpts {
+        engine: Some(p.engine),
+        company: None,
+        name: None,
+        no_station: true,
+        yes: false,
+        account,
+        wave: wave_flag.or(p.wave),
+        no_browser: true,
+        env: real_env,
+    };
+    let out = connect_step(
+        ctx,
+        ui,
+        &o,
+        Step::Finish {
+            started: p.started,
+            left,
+            approved: p.approved.map(Box::new),
+        },
+    )?;
+    if !matches!(out, Outcome::Done) && !path.exists() {
+        ui.note(lang.pick(
+            "Neu anfangen: stonewave agent connect --start",
+            "To start over: stonewave agent connect --start",
+        ));
+        ui.flush()?;
+    }
+    Ok(out)
+}
+
+/// `--finish`: asks at once, then every interval, for at most [`FINISH_WAIT_S`]. `None`: not confirmed yet. Unlike the wait of a
+/// plain `connect`, running out of this time is not the same as the account saying the code is used up.
+fn poll_a_while(
+    http: &dyn Http,
+    account: &Account,
+    started: &Started,
+    pace: &mut dyn Pace,
+) -> Result<std::result::Result<Option<Waited>, ConnectError>> {
+    let budget = Duration::from_secs(started.expires_in.min(FINISH_WAIT_S));
+    let mut interval = Duration::from_secs(started.interval);
+    let mut failures = 0;
+    let end = |end, approved| Ok(Ok(Some(Waited { end, approved })));
+    loop {
+        match crate::connect::poll_once_as(http, account, &started.device_code, Purpose::Agent) {
+            Ok(Poll::Pending) => failures = 0,
+            Ok(Poll::SlowDown(s)) => {
+                failures = 0;
+                interval = Duration::from_secs(s).max(interval);
+            }
+            Ok(Poll::Approved(a)) => return end(Wait::Approved, Some(a)),
+            Ok(Poll::Denied) => return end(Wait::Denied, None),
+            Ok(Poll::Expired) => return end(Wait::Expired, None),
+            Err(ConnectError::Network(m)) => {
+                failures += 1;
+                if failures >= MAX_FAILURES {
+                    return Ok(Err(ConnectError::Network(m)));
+                }
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+        let next = pace.elapsed() + interval;
+        if next >= budget {
+            return Ok(Ok(None));
+        }
+        while pace.elapsed() < next {
+            pace.tick(budget.saturating_sub(pace.elapsed()))?;
+        }
+    }
 }
 
 pub fn real_env(name: &str) -> Option<String> {
@@ -171,6 +295,16 @@ fn days_en(d: i64) -> String {
 }
 
 pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcome> {
+    connect_step(ctx, ui, o, Step::Whole)
+}
+
+pub fn connect_step(
+    ctx: &Ctx<'_>,
+    ui: &mut dyn Ui,
+    o: &ConnectOpts,
+    step: Step,
+) -> Result<Outcome> {
+    let two_step = !matches!(step, Step::Whole);
     let lang = ctx.lang;
     let nothing = lang.pick("Es wurde nichts geändert.", "Nothing was changed.");
     let acl = Acl {
@@ -203,6 +337,8 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     };
     let mut engine = match o.engine {
         Some(e) => e,
+        // a sandboxed agent has nothing to configure: it talks to Wave through `agent inbox` and `agent call`
+        None if two_step => Engine::Other,
         None => match choose_engine(ctx, ui, o.yes)? {
             Ok(e) => e,
             Err(m) => {
@@ -227,60 +363,150 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
 
     // ---- sign in
     let http = (ctx.http_for)(&o.account);
-    let want = Want {
-        engine: engine.name().to_owned(),
-        agent_name: o.name.clone(),
-        company: o.company.clone(),
+    let pending_path = pending::file(&ctx.dirs.config);
+    let mut kept_approval = None;
+    let (started, resumed) = match step {
+        Step::Finish {
+            mut started,
+            left,
+            approved,
+        } => {
+            started.expires_in = left;
+            kept_approval = approved;
+            (started, Some(left))
+        }
+        Step::Whole | Step::Start => {
+            let want = Want {
+                engine: engine.name().to_owned(),
+                agent_name: o.name.clone(),
+                company: o.company.clone(),
+            };
+            let started =
+                match crate::connect::start_with(&*http, &o.account, ctx.host, ctx.os, Some(&want))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return stop(
+                            ui,
+                            lang.pick(
+                                "Das Anmelden ließ sich nicht starten",
+                                "Could not start the sign-in",
+                            ),
+                            &account_text(&e, lang),
+                            nothing,
+                        );
+                    }
+                };
+            (started, None)
+        }
     };
-    let started =
-        match crate::connect::start_with(&*http, &o.account, ctx.host, ctx.os, Some(&want)) {
-            Ok(s) => s,
+    // kept before the code is shown: a code that cannot be finished must not be confirmed
+    if two_step && resumed.is_none() {
+        let kept = ensure_private_dir(&ctx.dirs.config, &acl).and_then(|()| {
+            Pending {
+                started: Started {
+                    device_code: started.device_code.clone(),
+                    user_code: started.user_code.clone(),
+                    expires_in: started.expires_in,
+                    interval: started.interval,
+                    words: started.words.clone(),
+                    verification_uri_complete: None,
+                },
+                expires_at: timefmt::now_secs()
+                    .saturating_add(i64::try_from(started.expires_in).unwrap_or(0)),
+                account: o.account.base().to_owned(),
+                wave: o.wave.clone(),
+                engine,
+                approved: None,
+            }
+            .save(&pending_path, &acl)
+        });
+        match kept {
+            Ok(None) => {}
+            Ok(Some(w)) => ui.warn(&w),
             Err(e) => {
                 return stop(
                     ui,
                     lang.pick(
-                        "Das Anmelden ließ sich nicht starten",
-                        "Could not start the sign-in",
+                        "Die Anmeldung ließ sich nicht aufbewahren",
+                        "Could not keep the sign-in",
                     ),
-                    &account_text(&e, lang),
+                    &format!("{}: {e}", pending_path.display()),
                     nothing,
                 );
             }
-        };
+        }
+    }
     let mark = ui.mark();
-    let (link, prefilled) = started.link(&o.account);
-    ui.heading(lang.pick(
-        "Im Browser anmelden, um den Agenten zu verbinden",
-        "Sign in to connect this agent",
-    ));
-    ui.kv(
-        lang.pick("Seite", "Open"),
-        link.trim_start_matches("https://"),
-    );
-    ui.kv("Code", &started.user_code);
-    ui.kv(lang.pick("Wörter", "Words"), &started.words.join(" · "));
-    let opened = open_browser(ctx, o, &link);
-    ui.note(match (opened, prefilled) {
-        (true, true) => lang.pick(
-            "Dein Browser ist offen, der Code ist schon eingetragen.",
-            "Your browser is open, the code is already filled in.",
-        ),
-        (true, false) => lang.pick(
-            "Dein Browser ist offen. Gib dort den Code ein.",
-            "Your browser is open. Type the code on the page.",
-        ),
-        (false, _) => lang.pick(
-            "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
-            "Open the link on any device with a browser and type the code.",
-        ),
-    });
-    ui.note(lang.pick(
-        "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
-        "The page shows the same four words. Confirm only if they match and you started this yourself.",
-    ));
-    ui.blank();
-    ui.flush()?;
-    let waited = {
+    if resumed.is_none() {
+        let (link, prefilled) = started.link(&o.account);
+        ui.heading(lang.pick(
+            "Im Browser anmelden, um den Agenten zu verbinden",
+            "Sign in to connect this agent",
+        ));
+        ui.kv(
+            lang.pick("Seite", "Open"),
+            link.trim_start_matches("https://"),
+        );
+        ui.kv("Code", &started.user_code);
+        ui.kv(lang.pick("Wörter", "Words"), &started.words.join(" · "));
+        let opened = !two_step && open_browser(ctx, o, &link);
+        ui.note(match (opened, prefilled) {
+            (true, true) => lang.pick(
+                "Dein Browser ist offen, der Code ist schon eingetragen.",
+                "Your browser is open, the code is already filled in.",
+            ),
+            (true, false) => lang.pick(
+                "Dein Browser ist offen. Gib dort den Code ein.",
+                "Your browser is open. Type the code on the page.",
+            ),
+            (false, _) => lang.pick(
+                "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
+                "Open the link on any device with a browser and type the code.",
+            ),
+        });
+        ui.note(lang.pick(
+            "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
+            "The page shows the same four words. Confirm only if they match and you started this yourself.",
+        ));
+        ui.blank();
+        ui.flush()?;
+    }
+    if two_step && resumed.is_none() {
+        ui.note(&lang.pick(
+            format!(
+                "Sag deinem Menschen den Code und die vier Wörter. Nach der Bestätigung: stonewave agent connect --finish (der Code gilt {} Minuten).",
+                started.expires_in / 60
+            ),
+            format!(
+                "Tell your person the code and the four words. Once they confirmed: stonewave agent connect --finish (the code lives {} minutes).",
+                started.expires_in / 60
+            ),
+        ));
+        ui.flush()?;
+        return Ok(Outcome::Done);
+    }
+    let waited = if let Some(a) = kept_approval {
+        Ok(Waited {
+            end: Wait::Approved,
+            approved: Some(*a),
+        })
+    } else if resumed.is_some() {
+        let mut pace = ui.pace();
+        match poll_a_while(&*http, &o.account, &started, &mut *pace)? {
+            Ok(Some(w)) => Ok(w),
+            Ok(None) => {
+                drop(pace);
+                ui.note(lang.pick(
+                    "Noch nicht bestätigt. Starte `stonewave agent connect --finish` noch einmal, sobald dein Mensch bestätigt hat.",
+                    "Not confirmed yet. Run `stonewave agent connect --finish` again once your person has confirmed.",
+                ));
+                ui.flush()?;
+                return Ok(Outcome::Failed);
+            }
+            Err(e) => Err(e),
+        }
+    } else {
         let mut pace = ui.pace();
         crate::connect::wait_for_approval_as(
             &*http,
@@ -288,10 +514,10 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             &started,
             &mut *pace,
             Purpose::Agent,
-        )
+        )?
     };
     ui.finish_wait(mark);
-    let waited = match waited? {
+    let waited = match waited {
         Ok(w) => w,
         Err(e) => {
             return stop(
@@ -305,6 +531,10 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             );
         }
     };
+    // declined or used up: nothing left to fetch
+    if two_step && !matches!(waited.end, Wait::Approved) {
+        let _ = std::fs::remove_file(&pending_path);
+    }
     match waited.end {
         Wait::Denied => {
             ui.fail(lang.pick(
@@ -329,6 +559,35 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
         Wait::Approved => {}
     }
     let approved = waited.approved.expect("approved comes with the answer");
+    // kept until the key is saved: a command that is cut off now must not cost the person a second confirmation
+    if two_step {
+        let keep = Pending {
+            started: Started {
+                device_code: started.device_code.clone(),
+                user_code: started.user_code.clone(),
+                expires_in: 0,
+                interval: started.interval,
+                words: started.words.clone(),
+                verification_uri_complete: None,
+            },
+            expires_at: timefmt::now_secs() + pending::APPROVED_KEPT_S,
+            account: o.account.base().to_owned(),
+            wave: o.wave.clone(),
+            engine,
+            approved: Some(crate::connect::Approved {
+                token: approved.token.clone(),
+                company: approved.company.clone(),
+                company_name: approved.company_name.clone(),
+                cli: None,
+                agent: approved.agent.clone(),
+            }),
+        };
+        // a resumed one is already there, with the time it was confirmed
+        let fresh = Pending::load(&pending_path).is_none_or(|p| p.approved.is_none());
+        if fresh && let Err(e) = keep.save(&pending_path, &acl) {
+            ui.warn(&format!("{}: {e}", pending_path.display()));
+        }
+    }
     let grant = approved
         .agent
         .clone()
@@ -350,6 +609,7 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     // what the person confirmed on the page wins over what the command line suggested
     if let Some(confirmed) = Engine::parse(&grant.engine)
         && confirmed != engine
+        && !(two_step && engine == Engine::Other)
     {
         ui.note(&lang.pick(
             format!(
@@ -573,6 +833,12 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 )
             }
             _ => {
+                // a refusal is final; no answer or a server error is not, and the next --finish tries again
+                if two_step
+                    && matches!(&e, WaveError::Api { status, .. } if (400..500).contains(status))
+                {
+                    let _ = std::fs::remove_file(&pending_path);
+                }
                 return stop(
                     ui,
                     lang.pick(
@@ -587,7 +853,23 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 );
             }
         };
-        if slept + pause > ctx.timing.mint_max_wait {
+        let max_wait = if two_step {
+            ctx.timing.mint_max_wait.min(FINISH_MINT_WAIT)
+        } else {
+            ctx.timing.mint_max_wait
+        };
+        if two_step && slept + pause > max_wait {
+            ui.note(&format!(
+                "{msg}. {}",
+                lang.pick(
+                    "Deine Bestätigung ist aufbewahrt: starte `stonewave agent connect --finish` noch einmal (kein neuer Code).",
+                    "Your confirmation is kept: run `stonewave agent connect --finish` again (no new code).",
+                )
+            ));
+            ui.flush()?;
+            return Ok(Outcome::Failed);
+        }
+        if slept + pause > max_wait {
             if last_not_ready && told_admin {
                 return stop(
                     ui,
@@ -656,6 +938,9 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             ui.flush()?;
             return Ok(Outcome::Failed);
         }
+    }
+    if two_step {
+        let _ = std::fs::remove_file(&pending_path);
     }
     ui.ok(
         lang.pick("Schlüssel gespeichert", "Key saved"),
@@ -941,6 +1226,10 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 "stonewave agent run -- <your agent's command>",
             ),
         ),
+    }
+    if two_step {
+        ui.kv("Wave", "stonewave agent call start_here");
+        ui.kv(lang.pick("Neues", "News"), "stonewave agent inbox");
     }
     ui.kv(lang.pick("Prüfen", "Check"), "stonewave agent status");
     ui.kv(
