@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 
-use super::connect_flow::{ConnectOpts, connect};
+use super::connect_flow::{ConnectOpts, Step, connect, connect_step, finish};
 use super::dirs::{Dirs, Os};
 use super::engine::Engine;
 use super::exec::fake::{Fake, failed, ok_out};
@@ -15,6 +15,7 @@ use super::state::{self, State};
 use super::testkit::{FakeHttp, Shared, TestUi, reply};
 use super::ui::Kind;
 use super::{Ctx, Timing};
+use super::{cli, talk};
 use crate::connect::{Account, ConnectError, Http, Reply};
 use crate::flow::Outcome;
 use crate::lang::Lang;
@@ -1988,4 +1989,277 @@ fn the_wake_service_reports_in_the_language_of_the_run() {
             .unwrap_err()
             .contains("too old")
     );
+}
+
+// ------------------------------------------------------------------ connect in two steps, call, inbox
+
+fn start_step(rig: &Rig, ui: &mut TestUi) -> Outcome {
+    let exec = Fake::new(&[]);
+    rig.run(&exec, |ctx| {
+        connect_step(ctx, ui, &opts(None), Step::Start).unwrap()
+    })
+}
+
+fn finish_step(rig: &Rig, ui: &mut TestUi) -> Outcome {
+    let exec = Fake::new(&[]);
+    rig.run(&exec, |ctx| finish(ctx, ui, None).unwrap())
+}
+
+#[test]
+fn start_shows_code_and_words_keeps_the_sign_in_and_does_not_wait() {
+    let rig = Rig::new(Os::Linux, vec![reply(200, STARTED)], vec![]);
+    let mut ui = TestUi::new(&[]);
+    assert!(
+        matches!(start_step(&rig, &mut ui), Outcome::Done),
+        "{}",
+        ui.text()
+    );
+    let all = ui.text();
+    assert!(
+        all.contains("WAVE-7K4Q-X2MP") && all.contains("amber"),
+        "{all}"
+    );
+    assert!(all.contains("connect --finish"), "{all}");
+    assert!(
+        !all.contains("abcdefghijklmnopqrstuvwxyz"),
+        "device code on screen: {all}"
+    );
+    // one request (the start), no polling, nothing for Wave
+    assert_eq!(rig.account.seen().len(), 1);
+    assert!(rig.wave.seen().is_empty());
+    let p = super::pending::Pending::load(&super::pending::file(&rig.dirs.config)).expect("kept");
+    assert_eq!(p.engine, Engine::Other);
+    assert_eq!(p.started.words[0], "amber");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let m = std::fs::metadata(super::pending::file(&rig.dirs.config)).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    }
+    // the waiting sign-in is not mistaken for a connected agent
+    assert!(state::list(&rig.dirs.config).is_empty());
+}
+
+#[test]
+fn finish_that_is_not_confirmed_yet_hands_back_and_keeps_the_sign_in() {
+    let mut account = vec![reply(200, STARTED)];
+    account.extend((0..20).map(|_| pending()));
+    let rig = Rig::new(Os::Linux, account, vec![]);
+    start_step(&rig, &mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
+    assert!(ui.text().contains("Not confirmed yet"), "{}", ui.text());
+    assert!(super::pending::file(&rig.dirs.config).exists());
+    // it stopped long before the code ran out: at most 50 s of polling every 5 s
+    assert!(rig.account.seen().len() <= 11);
+    assert!(rig.wave.seen().is_empty());
+}
+
+#[test]
+fn finish_saves_the_key_keeps_engine_other_and_forgets_the_sign_in() {
+    // the page says codex; the sandbox has none and nothing to configure
+    let rig = Rig::new(
+        Os::Linux,
+        vec![
+            reply(200, STARTED),
+            reply(200, &approved(json!({"engine": "codex"}))),
+        ],
+        vec![reply(201, &minted(true))],
+    );
+    start_step(&rig, &mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert!(
+        matches!(finish_step(&rig, &mut ui), Outcome::Done),
+        "{}",
+        ui.text()
+    );
+    assert_no_key(&ui);
+    assert!(ui.text().contains("agent call start_here"), "{}", ui.text());
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), KEY);
+    let st = State::load(&rig.dirs.state_file("agent-demo")).unwrap();
+    assert_eq!(st.engine, "other");
+    assert!(st.service.is_none() && st.mcp_entry.is_none());
+}
+
+#[test]
+fn finish_after_a_no_or_an_old_code_says_so_and_forgets_it() {
+    let rig = Rig::new(
+        Os::Linux,
+        vec![
+            reply(200, STARTED),
+            reply(400, r#"{"error":"access_denied"}"#),
+        ],
+        vec![],
+    );
+    start_step(&rig, &mut TestUi::new(&[]));
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Declined));
+    assert!(!super::pending::file(&rig.dirs.config).exists());
+    // nothing waits any more
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
+    assert!(ui.text().contains("No sign-in is waiting"), "{}", ui.text());
+
+    // a code that ran out is not asked about
+    let rig = Rig::new(Os::Linux, vec![reply(200, STARTED)], vec![]);
+    start_step(&rig, &mut TestUi::new(&[]));
+    let path = super::pending::file(&rig.dirs.config);
+    let mut v: Value = serde_json::from_str(&read(&path)).unwrap();
+    v["expires_at"] = json!(1);
+    std::fs::write(&path, v.to_string()).unwrap();
+    let mut ui = TestUi::new(&[]);
+    assert!(matches!(finish_step(&rig, &mut ui), Outcome::Failed));
+    assert!(ui.text().contains("ran out"), "{}", ui.text());
+    assert!(!path.exists());
+    assert_eq!(rig.account.seen().len(), 1);
+}
+
+fn talking(wave: Vec<Result<Reply, ConnectError>>) -> Rig {
+    let rig = Rig::new(Os::Linux, vec![], wave);
+    std::fs::create_dir_all(&rig.dirs.config).unwrap();
+    state::sample("agent-demo")
+        .save(&rig.dirs.state_file("agent-demo"))
+        .unwrap();
+    std::fs::write(rig.dirs.key_file("agent-demo"), KEY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            rig.dirs.key_file("agent-demo"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    rig
+}
+
+fn tool_reply(parts: &[&str], refused: bool) -> Result<Reply, ConnectError> {
+    let content: Vec<Value> = parts
+        .iter()
+        .map(|p| json!({"type": "text", "text": p}))
+        .collect();
+    reply(
+        200,
+        &json!({"jsonrpc": "2.0", "id": 1, "result": {"content": content, "isError": refused}})
+            .to_string(),
+    )
+}
+
+#[test]
+fn call_prints_every_part_without_keys_or_hidden_characters() {
+    let dirty = format!("hi\u{1b}[31m \u{202e}there {KEY}\nsecond");
+    let rig = talking(vec![tool_reply(
+        &["notice: text from outside", &dirty],
+        false,
+    )]);
+    let exec = Fake::new(&[]);
+    let a = rig
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), Some(r#"{"body":"x"}"#))
+        })
+        .unwrap();
+    assert!(!a.refused);
+    assert!(
+        a.text.starts_with("notice: text from outside\n"),
+        "{}",
+        a.text
+    );
+    assert!(a.text.contains("\nsecond"));
+    assert!(!a.text.contains('\u{1b}') && !a.text.contains('\u{202e}'));
+    assert!(!a.text.contains(SECRET_PART), "{}", a.text);
+    let w = rig.wave.seen();
+    assert_eq!(w[0].url, "https://wave.test/mcp");
+    assert_eq!(w[0].bearer.as_deref(), Some(KEY));
+    let body: Value = serde_json::from_str(w[0].body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["method"], "tools/call");
+    assert_eq!(body["params"]["name"], "post");
+    assert_eq!(body["params"]["arguments"]["body"], "x");
+}
+
+#[test]
+fn call_refuses_arguments_that_are_no_object_and_reports_a_refusal() {
+    let exec = Fake::new(&[]);
+    let rig = talking(vec![tool_reply(
+        &[r#"{"error":{"code":"forbidden"}}"#],
+        true,
+    )]);
+    for bad in ["[1]", "nonsense", "\"x\""] {
+        let r = rig.run(&exec, |ctx| talk::call(ctx, None, Some("post"), Some(bad)));
+        assert!(r.is_err(), "{bad}");
+    }
+    assert!(rig.wave.seen().is_empty());
+    let a = rig
+        .run(&exec, |ctx| talk::call(ctx, None, Some("post"), None))
+        .unwrap();
+    assert!(a.refused && a.text.contains("forbidden"));
+
+    let rig = talking(vec![reply(401, "{}")]);
+    let e = rig
+        .run(&exec, |ctx| talk::call(ctx, None, Some("post"), None))
+        .err()
+        .unwrap();
+    assert!(e.contains("does not accept"), "{e}");
+}
+
+#[test]
+fn call_without_a_tool_lists_them() {
+    let rig = talking(vec![reply(
+        200,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"post"},{"name":"inbox"}]}}"#,
+    )]);
+    let exec = Fake::new(&[]);
+    let a = rig
+        .run(&exec, |ctx| talk::call(ctx, None, None, None))
+        .unwrap();
+    assert_eq!(a.text, "{\"name\":\"post\"}\n{\"name\":\"inbox\"}");
+}
+
+#[test]
+fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
+    let head = r#"{"since_seq":"7","next_seq":"12","new":true}"#;
+    let rig = talking(vec![
+        tool_reply(&[head], false),
+        tool_reply(&[r#"{"items":[{"body":"@Dot hello"}]}"#], false),
+    ]);
+    let exec = Fake::new(&[]);
+    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    assert!(a.text.contains("@Dot hello"), "{}", a.text);
+    assert!(a.text.contains("seen_until '{\"seq\":12}'"), "{}", a.text);
+    let w = rig.wave.seen();
+    let second: Value = serde_json::from_str(w[1].body.as_ref().unwrap()).unwrap();
+    assert_eq!(second["params"]["name"], "inbox");
+    assert_eq!(second["params"]["arguments"]["since_seq"], 7);
+
+    // nothing new: one request
+    let rig = talking(vec![tool_reply(
+        &[r#"{"since_seq":"12","next_seq":"12","new":false}"#],
+        false,
+    )]);
+    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    assert!(!a.refused);
+    assert_eq!(rig.wave.seen().len(), 1);
+}
+
+#[test]
+fn the_new_words_parse() {
+    let p = |w: &[&str]| {
+        cli::parse(
+            &w.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(),
+            Lang::En,
+        )
+    };
+    let a = p(&["connect", "--start", "--company", "example-co"]).unwrap();
+    assert!(a.start && a.no_station && !a.finish);
+    assert!(p(&["connect", "--finish"]).unwrap().finish);
+    assert!(p(&["connect", "--wait"]).unwrap().finish);
+    assert!(p(&["connect", "--start", "--finish"]).is_err());
+    assert!(p(&["connect", "--finish", "--company", "example-co"]).is_err());
+    let c = p(&["call", "post", r#"{"body":"x"}"#]).unwrap();
+    assert_eq!(c.tool.as_deref(), Some("post"));
+    assert_eq!(c.tool_args.as_deref(), Some(r#"{"body":"x"}"#));
+    assert!(p(&["call", "post", "{}", "more"]).is_err());
+    assert!(p(&["inbox", "--allow-root"]).unwrap().allow_root);
+    assert!(p(&["inbox", "extra"]).is_err());
+    assert!(p(&["status", "--start"]).is_err());
 }

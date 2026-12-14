@@ -17,12 +17,18 @@ Befehle:
   rotate       Den Schlüssel durch einen neuen ersetzen (der alte gilt nicht mehr); das Ablaufdatum bleibt gleich
   disconnect   Den Schlüssel in Wave widerrufen, dann die Schlüsseldatei, den Eintrag `wave` und den Weck-Dienst löschen, die dieses Programm angelegt hat
   run          Einen Befehl mit dem Schlüssel in seiner Umgebung starten: stonewave agent run [--agent <Name>] -- claude
+  inbox        Was für den Agenten neu ist in Wave, mit Inhalt
+  call         Ein Wave-Werkzeug aufrufen: stonewave agent call [<Werkzeug> ['<JSON>']]; ohne Werkzeug: alle mit ihren Angaben.
+               Ein Aufruf endet nach 20 s (wait_for_events also mit höchstens 15 s)
   station      Den Agenten wecken, wenn jemand ihn in Wave erwähnt, und dazu seine Sitzung weiterführen (eine pro Raum): `stonewave agent station --help`
 
 Optionen:
   --engine <claude-code|codex|grok|other>  connect: welcher Agent (Standard: der, der auf deinem PATH liegt)
   --company <Kurzname>  connect: eine Firma auf der Bestätigungsseite vorschlagen
   --name <Name>         connect: einen Namen für den Agenten auf der Bestätigungsseite vorschlagen
+  --start               connect in zwei Schritten: Code und vier Wörter zeigen und enden (für Agenten, die Ausgaben erst am Ende sehen)
+  --finish              connect: nach der Bestätigung abholen (auch --wait); wartet höchstens 50 s, dann noch einmal
+  --allow-root          auch als root laufen (nur in einer Sandbox, die nichts anderes kennt)
   --no-station          connect: den Weck-Dienst nicht anbieten
   --no-browser          connect: den Browser nicht öffnen, nur den Link und den Code zeigen
   --lang <de|en>        die Sprache aller Texte, für jeden Befehl, vor oder nach ihm (Standard: de = Deutsch; die Systemsprache wird nicht gefragt)
@@ -54,12 +60,18 @@ Commands:
   rotate       Replace the key with a new one (the old one stops working); the expiry date stays the same
   disconnect   Revoke the key in Wave, then remove the key file, the `wave` entry and the wake service this tool made
   run          Start a command with the key in its environment: stonewave agent run [--agent <name>] -- claude
+  inbox        What is new for the agent in Wave, with the content
+  call         Call a Wave tool: stonewave agent call [<tool> ['<json>']]; without a tool: all of them with their arguments.
+               A call ends after 20 s (so give wait_for_events at most 15 s)
   station      Wake the agent when a person mentions it in Wave, by continuing its session (one per room): `stonewave agent station --help`
 
 Options:
   --engine <claude-code|codex|grok|other>  connect: which agent (default: the one found on your PATH)
   --company <slug>      connect: suggest a company on the confirmation page
   --name <name>         connect: suggest a name for the agent on the confirmation page
+  --start               connect in two steps: show the code and the four words and end (for agents that see output only at the end)
+  --finish              connect: fetch it after the confirmation (also --wait); waits at most 50 s, then run it again
+  --allow-root          run as root too (only in a sandbox that knows nothing else)
   --no-station          connect: do not offer the wake service
   --no-browser          connect: do not open the browser, only show the link and the code
   --lang <de|en>        the language of all text, for every command, before or after it (default: de = German; the locale is not used)
@@ -90,6 +102,8 @@ pub enum Sub {
     Rotate,
     Disconnect,
     Run,
+    Inbox,
+    Call,
     Help,
 }
 
@@ -111,6 +125,14 @@ pub struct Args {
     pub no_browser: bool,
     /// `run`: the command after `--`.
     pub cmd: Vec<String>,
+    /// `connect --start`
+    pub start: bool,
+    /// `connect --finish`
+    pub finish: bool,
+    pub allow_root: bool,
+    /// `call`: the tool and its arguments (one JSON object).
+    pub tool: Option<String>,
+    pub tool_args: Option<String>,
 }
 
 fn slug_ok(s: &str) -> bool {
@@ -136,6 +158,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         no_anim: false,
         no_browser: false,
         cmd: Vec::new(),
+        start: false,
+        finish: false,
+        allow_root: false,
+        tool: None,
+        tool_args: None,
     };
     let mut sub_set = false;
     let mut used: Vec<&'static str> = Vec::new();
@@ -245,6 +272,15 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 a.no_browser = true;
                 used.push("--no-browser");
             }
+            "--start" => {
+                a.start = true;
+                used.push("--start");
+            }
+            "--finish" | "--wait" => {
+                a.finish = true;
+                used.push("--finish");
+            }
+            "--allow-root" => a.allow_root = true,
             s if s.starts_with('-') => {
                 return Err(lang.pick(
                     format!("unbekannte Option {s}"),
@@ -258,6 +294,8 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                     "rotate" => Sub::Rotate,
                     "disconnect" => Sub::Disconnect,
                     "run" => Sub::Run,
+                    "inbox" => Sub::Inbox,
+                    "call" => Sub::Call,
                     other => {
                         return Err(lang.pick(
                             format!("unbekannter Befehl {other}"),
@@ -266,6 +304,10 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                     }
                 };
                 sub_set = true;
+            }
+            word if a.sub == Sub::Call && a.tool.is_none() => a.tool = Some(word.to_owned()),
+            word if a.sub == Sub::Call && a.tool_args.is_none() => {
+                a.tool_args = Some(word.to_owned());
             }
             extra if a.sub == Sub::Run => {
                 return Err(lang.pick(
@@ -295,11 +337,14 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             "--account",
             "--wave",
             "--no-browser",
+            "--start",
+            "--finish",
         ],
         Sub::Status => &["--json", "--agent", "--wave"],
         Sub::Rotate => &["--agent", "--wave"],
         Sub::Disconnect => &["--yes", "--keep-remote", "--agent", "--wave"],
         Sub::Run => &["--agent", "--"],
+        Sub::Inbox | Sub::Call => &["--agent"],
         Sub::Help => &[],
     };
     for u in used {
@@ -310,6 +355,27 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             ));
         }
     }
+    if a.start && a.finish {
+        return Err(lang
+            .pick(
+                "--start und --finish sind zwei Schritte: nimm einen",
+                "--start and --finish are two steps: use one",
+            )
+            .into());
+    }
+    // --finish takes everything from --start
+    if a.finish
+        && (a.engine.is_some() || a.company.is_some() || a.name.is_some() || a.account.is_some())
+    {
+        return Err(lang
+            .pick(
+                "--finish braucht keine weiteren Angaben (sie kommen aus --start)",
+                "--finish takes no further options (they come from --start)",
+            )
+            .into());
+    }
+    // the two steps never set up a wake service: nobody is there to be asked, and a sandbox does not keep it running
+    a.no_station |= a.start || a.finish;
     if a.sub == Sub::Run && a.cmd.is_empty() {
         return Err(lang
             .pick(
@@ -328,6 +394,8 @@ fn sub_name(s: Sub) -> &'static str {
         Sub::Rotate => "rotate",
         Sub::Disconnect => "disconnect",
         Sub::Run => "run",
+        Sub::Inbox => "inbox",
+        Sub::Call => "call",
         Sub::Help => "help",
     }
 }

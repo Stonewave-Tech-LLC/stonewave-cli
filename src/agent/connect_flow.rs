@@ -11,13 +11,14 @@ use super::Ctx;
 use super::dirs::Os;
 use super::engine::{self, Engine, Registered};
 use super::key::{Acl, check_writable, ensure_private_dir, write_private_file};
+use super::pending::{self, Pending};
 use super::signin::account_sentence;
 use super::state::{EntryRec, State};
 use super::station;
 use super::timefmt;
 use super::ui::Ui;
 use super::wave::{self, MintRequest, WaveError};
-use crate::connect::{Account, ConnectError, MAX_FAILURES, Purpose, Wait, Want};
+use crate::connect::{Account, ConnectError, MAX_FAILURES, Purpose, Started, Wait, Want};
 use crate::flow::Outcome;
 use crate::lang::Lang;
 use crate::term::Result;
@@ -35,6 +36,73 @@ pub struct ConnectOpts {
     pub no_browser: bool,
     /// Reads an environment variable (tests replace it).
     pub env: fn(&str) -> Option<String>,
+}
+
+/// Which part of `connect` runs. A sandboxed agent sees a command's output only when the command has ended, so it could not show the
+/// code while the same command waits: `--start` shows the code and ends, `--finish` fetches what the person confirmed.
+pub enum Step {
+    Whole,
+    Start,
+    /// The sign-in `--start` left behind; `left` is how long its code still lives, in seconds.
+    Finish {
+        started: Started,
+        left: u64,
+    },
+}
+
+/// The longest one `--finish` waits before it hands the turn back: sandboxes cut long commands off.
+pub const FINISH_WAIT_S: u64 = 50;
+
+/// `agent connect --finish`: everything the sign-in needs was kept by `--start`.
+pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Result<Outcome> {
+    let lang = ctx.lang;
+    let path = pending::file(&ctx.dirs.config);
+    let nothing = lang.pick("Es wurde nichts geändert.", "Nothing was changed.");
+    let again = lang.pick(
+        "Starte zuerst `stonewave agent connect --start`.",
+        "Run `stonewave agent connect --start` first.",
+    );
+    let Some(p) = Pending::load(&path) else {
+        return stop(
+            ui,
+            lang.pick("Es wartet keine Anmeldung", "No sign-in is waiting"),
+            again,
+            nothing,
+        );
+    };
+    let left = u64::try_from(p.expires_at - timefmt::now_secs()).unwrap_or(0);
+    let account = match Account::parse(&p.account) {
+        Ok(a) if left > 0 => a,
+        _ => {
+            let _ = std::fs::remove_file(&path);
+            return stop(
+                ui,
+                lang.pick("Der Code ist abgelaufen", "The code ran out"),
+                again,
+                nothing,
+            );
+        }
+    };
+    let o = ConnectOpts {
+        engine: Some(p.engine),
+        company: None,
+        name: None,
+        no_station: true,
+        yes: false,
+        account,
+        wave: wave_flag.or(p.wave),
+        no_browser: true,
+        env: real_env,
+    };
+    connect_step(
+        ctx,
+        ui,
+        &o,
+        Step::Finish {
+            started: p.started,
+            left,
+        },
+    )
 }
 
 pub fn real_env(name: &str) -> Option<String> {
@@ -171,6 +239,16 @@ fn days_en(d: i64) -> String {
 }
 
 pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcome> {
+    connect_step(ctx, ui, o, Step::Whole)
+}
+
+pub fn connect_step(
+    ctx: &Ctx<'_>,
+    ui: &mut dyn Ui,
+    o: &ConnectOpts,
+    step: Step,
+) -> Result<Outcome> {
+    let two_step = !matches!(step, Step::Whole);
     let lang = ctx.lang;
     let nothing = lang.pick("Es wurde nichts geändert.", "Nothing was changed.");
     let acl = Acl {
@@ -203,6 +281,8 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     };
     let mut engine = match o.engine {
         Some(e) => e,
+        // a sandboxed agent has nothing to configure: it talks to Wave through `agent inbox` and `agent call`
+        None if two_step => Engine::Other,
         None => match choose_engine(ctx, ui, o.yes)? {
             Ok(e) => e,
             Err(m) => {
@@ -227,59 +307,122 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
 
     // ---- sign in
     let http = (ctx.http_for)(&o.account);
-    let want = Want {
-        engine: engine.name().to_owned(),
-        agent_name: o.name.clone(),
-        company: o.company.clone(),
+    let pending_path = pending::file(&ctx.dirs.config);
+    let (started, resumed) = match step {
+        Step::Finish { mut started, left } => {
+            started.expires_in = left.min(FINISH_WAIT_S);
+            (started, Some(left))
+        }
+        Step::Whole | Step::Start => {
+            let want = Want {
+                engine: engine.name().to_owned(),
+                agent_name: o.name.clone(),
+                company: o.company.clone(),
+            };
+            let started =
+                match crate::connect::start_with(&*http, &o.account, ctx.host, ctx.os, Some(&want))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return stop(
+                            ui,
+                            lang.pick(
+                                "Das Anmelden ließ sich nicht starten",
+                                "Could not start the sign-in",
+                            ),
+                            &account_text(&e, lang),
+                            nothing,
+                        );
+                    }
+                };
+            (started, None)
+        }
     };
-    let started =
-        match crate::connect::start_with(&*http, &o.account, ctx.host, ctx.os, Some(&want)) {
-            Ok(s) => s,
+    // kept before the code is shown: a code that cannot be finished must not be confirmed
+    if two_step && resumed.is_none() {
+        let kept = ensure_private_dir(&ctx.dirs.config, &acl).and_then(|()| {
+            Pending {
+                started: Started {
+                    device_code: started.device_code.clone(),
+                    user_code: started.user_code.clone(),
+                    expires_in: started.expires_in,
+                    interval: started.interval,
+                    words: started.words.clone(),
+                    verification_uri_complete: None,
+                },
+                expires_at: timefmt::now_secs()
+                    .saturating_add(i64::try_from(started.expires_in).unwrap_or(0)),
+                account: o.account.base().to_owned(),
+                wave: o.wave.clone(),
+                engine,
+            }
+            .save(&pending_path, &acl)
+        });
+        match kept {
+            Ok(None) => {}
+            Ok(Some(w)) => ui.warn(&w),
             Err(e) => {
                 return stop(
                     ui,
                     lang.pick(
-                        "Das Anmelden ließ sich nicht starten",
-                        "Could not start the sign-in",
+                        "Die Anmeldung ließ sich nicht aufbewahren",
+                        "Could not keep the sign-in",
                     ),
-                    &account_text(&e, lang),
+                    &format!("{}: {e}", pending_path.display()),
                     nothing,
                 );
             }
-        };
+        }
+    }
     let mark = ui.mark();
-    let (link, prefilled) = started.link(&o.account);
-    ui.heading(lang.pick(
-        "Im Browser anmelden, um den Agenten zu verbinden",
-        "Sign in to connect this agent",
-    ));
-    ui.kv(
-        lang.pick("Seite", "Open"),
-        link.trim_start_matches("https://"),
-    );
-    ui.kv("Code", &started.user_code);
-    ui.kv(lang.pick("Wörter", "Words"), &started.words.join(" · "));
-    let opened = open_browser(ctx, o, &link);
-    ui.note(match (opened, prefilled) {
-        (true, true) => lang.pick(
-            "Dein Browser ist offen, der Code ist schon eingetragen.",
-            "Your browser is open, the code is already filled in.",
-        ),
-        (true, false) => lang.pick(
-            "Dein Browser ist offen. Gib dort den Code ein.",
-            "Your browser is open. Type the code on the page.",
-        ),
-        (false, _) => lang.pick(
-            "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
-            "Open the link on any device with a browser and type the code.",
-        ),
-    });
-    ui.note(lang.pick(
-        "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
-        "The page shows the same four words. Confirm only if they match and you started this yourself.",
-    ));
-    ui.blank();
-    ui.flush()?;
+    if resumed.is_none() {
+        let (link, prefilled) = started.link(&o.account);
+        ui.heading(lang.pick(
+            "Im Browser anmelden, um den Agenten zu verbinden",
+            "Sign in to connect this agent",
+        ));
+        ui.kv(
+            lang.pick("Seite", "Open"),
+            link.trim_start_matches("https://"),
+        );
+        ui.kv("Code", &started.user_code);
+        ui.kv(lang.pick("Wörter", "Words"), &started.words.join(" · "));
+        let opened = !two_step && open_browser(ctx, o, &link);
+        ui.note(match (opened, prefilled) {
+            (true, true) => lang.pick(
+                "Dein Browser ist offen, der Code ist schon eingetragen.",
+                "Your browser is open, the code is already filled in.",
+            ),
+            (true, false) => lang.pick(
+                "Dein Browser ist offen. Gib dort den Code ein.",
+                "Your browser is open. Type the code on the page.",
+            ),
+            (false, _) => lang.pick(
+                "Öffne den Link auf einem beliebigen Gerät mit Browser und gib den Code ein.",
+                "Open the link on any device with a browser and type the code.",
+            ),
+        });
+        ui.note(lang.pick(
+            "Die Seite zeigt dieselben vier Wörter. Bestätige nur, wenn sie gleich sind und du das selbst gestartet hast.",
+            "The page shows the same four words. Confirm only if they match and you started this yourself.",
+        ));
+        ui.blank();
+        ui.flush()?;
+    }
+    if two_step && resumed.is_none() {
+        ui.note(&lang.pick(
+            format!(
+                "Sag deinem Menschen den Code und die vier Wörter. Nach der Bestätigung: stonewave agent connect --finish (der Code gilt {} Minuten).",
+                started.expires_in / 60
+            ),
+            format!(
+                "Tell your person the code and the four words. Once they confirmed: stonewave agent connect --finish (the code lives {} minutes).",
+                started.expires_in / 60
+            ),
+        ));
+        ui.flush()?;
+        return Ok(Outcome::Done);
+    }
     let waited = {
         let mut pace = ui.pace();
         crate::connect::wait_for_approval_as(
@@ -305,6 +448,18 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
             );
         }
     };
+    if let Some(left) = resumed {
+        if matches!(waited.end, Wait::Expired) && left > FINISH_WAIT_S {
+            ui.note(lang.pick(
+                "Noch nicht bestätigt. Starte `stonewave agent connect --finish` noch einmal, sobald dein Mensch bestätigt hat.",
+                "Not confirmed yet. Run `stonewave agent connect --finish` again once your person has confirmed.",
+            ));
+            ui.flush()?;
+            return Ok(Outcome::Failed);
+        }
+        // approved, declined or run out: the code is used up
+        let _ = std::fs::remove_file(&pending_path);
+    }
     match waited.end {
         Wait::Denied => {
             ui.fail(lang.pick(
@@ -350,6 +505,7 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
     // what the person confirmed on the page wins over what the command line suggested
     if let Some(confirmed) = Engine::parse(&grant.engine)
         && confirmed != engine
+        && !(two_step && engine == Engine::Other)
     {
         ui.note(&lang.pick(
             format!(
@@ -941,6 +1097,10 @@ pub fn connect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &ConnectOpts) -> Result<Outcom
                 "stonewave agent run -- <your agent's command>",
             ),
         ),
+    }
+    if two_step {
+        ui.kv("Wave", "stonewave agent call start_here");
+        ui.kv(lang.pick("Neues", "News"), "stonewave agent inbox");
     }
     ui.kv(lang.pick("Prüfen", "Check"), "stonewave agent status");
     ui.kv(

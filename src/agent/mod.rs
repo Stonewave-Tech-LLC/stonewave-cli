@@ -27,6 +27,7 @@ pub mod exec;
 pub mod key;
 pub mod manage;
 pub mod menu;
+pub mod pending;
 pub mod sessions;
 pub mod signin;
 pub mod spawn;
@@ -34,6 +35,7 @@ pub mod state;
 pub mod station;
 pub mod station_cli;
 pub mod station_run;
+pub mod talk;
 pub mod timefmt;
 pub mod tui;
 pub mod ui;
@@ -142,12 +144,12 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
             return crate::no_input::refuse(lang, false, name, flag);
         }
     }
-    if running_as_root() {
+    if running_as_root() && !args.allow_root {
         eprintln!(
             "stonewave agent: {}",
             lang.pick(
-                "Starte das als dein normaler Benutzer, nicht als root (ein Schlüssel von root würde niemandem gehören, und nichts davon braucht sudo).",
-                "run this as your normal user, not as root (a key made by root would belong to nobody, and no part of this needs sudo)."
+                "Starte das als dein normaler Benutzer, nicht als root (ein Schlüssel von root würde niemandem gehören, und nichts davon braucht sudo). In einer Sandbox, die nur root kennt: --allow-root dazu.",
+                "run this as your normal user, not as root (a key made by root would belong to nobody, and no part of this needs sudo). In a sandbox that only has root: add --allow-root."
             )
         );
         return ExitCode::from(2);
@@ -174,6 +176,15 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
 
     match args.sub {
         cli::Sub::Run => return run(&ctx, &args),
+        cli::Sub::Inbox => return answer(talk::inbox(&ctx, args.agent.as_deref())),
+        cli::Sub::Call => {
+            return answer(talk::call(
+                &ctx,
+                args.agent.as_deref(),
+                args.tool.as_deref(),
+                args.tool_args.as_deref(),
+            ));
+        }
         cli::Sub::Status if args.json => {
             println!(
                 "{}",
@@ -185,7 +196,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
     }
 
     let account = match args.sub {
-        cli::Sub::Connect => {
+        cli::Sub::Connect if !args.finish => {
             let raw = args
                 .account
                 .clone()
@@ -219,10 +230,9 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
     let result = {
         let mut ui = ui::TermUi::new(&mut term, lang);
         match args.sub {
-            cli::Sub::Connect => connect_flow::connect(
-                &ctx,
-                &mut ui,
-                &connect_flow::ConnectOpts {
+            cli::Sub::Connect if args.finish => connect_flow::finish(&ctx, &mut ui, wave),
+            cli::Sub::Connect => {
+                let o = connect_flow::ConnectOpts {
                     engine: args.engine,
                     company: args.company.clone(),
                     name: args.name.clone(),
@@ -230,10 +240,15 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                     yes: args.yes,
                     account: account.expect("connect has an account address"),
                     wave,
-                    no_browser: args.no_browser,
+                    no_browser: args.no_browser || args.start,
                     env: connect_flow::real_env,
-                },
-            ),
+                };
+                if args.start {
+                    connect_flow::connect_step(&ctx, &mut ui, &o, connect_flow::Step::Start)
+                } else {
+                    connect_flow::connect(&ctx, &mut ui, &o)
+                }
+            }
             cli::Sub::Status => {
                 manage::status(&ctx, &mut ui, args.agent.as_deref(), wave.as_deref())
             }
@@ -250,7 +265,9 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                     keep_remote: args.keep_remote,
                 },
             ),
-            cli::Sub::Run | cli::Sub::Help => unreachable!("handled above"),
+            cli::Sub::Run | cli::Sub::Inbox | cli::Sub::Call | cli::Sub::Help => {
+                unreachable!("handled above")
+            }
         }
     };
     drop(term);
@@ -271,6 +288,20 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
         Err(term::Error::Io(e)) => {
             eprintln!("stonewave agent: {}", key::scrub(&e.to_string()));
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `agent inbox` and `agent call`: what Wave said on stdout, what went wrong on stderr.
+fn answer(r: Result<talk::Answer, String>) -> ExitCode {
+    match r {
+        Ok(a) => {
+            println!("{}", a.text);
+            ExitCode::from(u8::from(a.refused))
+        }
+        Err(e) => {
+            eprintln!("stonewave agent: {}", key::scrub(&e));
+            ExitCode::from(1)
         }
     }
 }
