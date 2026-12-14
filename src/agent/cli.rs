@@ -35,7 +35,9 @@ Optionen:
   --lang <de|en>        die Sprache aller Texte, für jeden Befehl, vor oder nach ihm (Standard: de = Deutsch; die Systemsprache wird nicht gefragt)
   --yes                 connect: den Weck-Dienst ohne Nachfrage einrichten; disconnect: nicht nachfragen
   --keep-remote         disconnect: nur hier aufräumen; der Schlüssel gilt in Wave weiter, bis jemand ihn widerruft
-  --json                status: maschinenlesbare Ausgabe
+  --json                status; connect --link und --finish: genau ein JSON-Objekt, ohne Geheimnisse (state: pending_approval,
+                        pending_setup, connected, declined, expired, error). Exit: 0 erledigt, 1 Fehler, 2 Aufruf abgelehnt;
+                        bei --finish außerdem 3 noch nicht, 4 abgelehnt, 5 abgelaufen
   --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind
   --account <url>       connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); https, http nur für diesen Computer
   --wave <url>          Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst sagt es das Konto); https, http nur für diesen Computer
@@ -79,7 +81,9 @@ Options:
   --lang <de|en>        the language of all text, for every command, before or after it (default: de = German; the locale is not used)
   --yes                 connect: set up the wake service without asking; disconnect: do not ask
   --keep-remote         disconnect: only clean up here; the key keeps working in Wave until someone revokes it
-  --json                status: machine-readable output
+  --json                status; connect --link and --finish: exactly one JSON object, no secrets (state: pending_approval,
+                        pending_setup, connected, declined, expired, error). Exit: 0 done, 1 error, 2 command line refused;
+                        with --finish also 3 not yet, 4 declined, 5 ran out
   --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here
   --account <url>       connect: address of the account (or STONEWAVE_ACCOUNT_URL); https, http only for this machine
   --wave <url>          address of Wave's API (or STONEWAVE_WAVE_URL; else the account tells); https, http only for this machine
@@ -349,6 +353,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             "--start",
             "--finish",
             "--link",
+            "--json",
         ],
         Sub::Status => &["--json", "--agent", "--wave"],
         Sub::Rotate => &["--agent", "--wave"],
@@ -393,6 +398,14 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             .pick(
                 "--finish braucht keine weiteren Angaben (sie kommen aus --start)",
                 "--finish takes no further options (they come from --start)",
+            )
+            .into());
+    }
+    if a.sub == Sub::Connect && a.json && !(a.link.is_some() || a.finish) {
+        return Err(lang
+            .pick(
+                "--json geht bei connect nur mit --link oder --finish",
+                "--json works with connect --link and connect --finish only",
             )
             .into());
     }

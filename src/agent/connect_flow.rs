@@ -12,6 +12,7 @@ use super::dirs::Os;
 use super::engine::{self, Engine, Registered};
 use super::key::{Acl, check_writable, ensure_private_dir, write_private_file};
 use super::pending::{self, Pending};
+use super::report::Report;
 use super::signin::account_sentence;
 use super::state::{EntryRec, State};
 use super::station;
@@ -84,6 +85,7 @@ pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Resu
         Ok(a) if left > 0 => a,
         _ => {
             let _ = std::fs::remove_file(&path);
+            ui.report(Report::Expired);
             return stop(
                 ui,
                 lang.pick("Der Code ist abgelaufen", "The code ran out"),
@@ -480,20 +482,33 @@ pub fn connect_step(
         ui.kv(lang.pick("Wörter", "Words"), &words);
         ui.note(&lang.pick(
             format!(
-                "Sag deinem Menschen: „Bitte bestätige in Wave. Meine vier Wörter sind: {words}“"
+                "Sag deinem Menschen: „Bitte bestätige innerhalb von {} Minuten in Wave, wenn diese vier Wörter stimmen: {words}. Schreib mir danach hier „bestätigt“.“",
+                started.expires_in / 60
             ),
-            format!("Tell your person: \"Please confirm in Wave. My four words are: {words}\""),
+            format!(
+                "Tell your person: \"Please confirm in Wave within {} minutes if these four words match: {words}. Then write me 'confirmed' here.\"",
+                started.expires_in / 60
+            ),
+        ));
+        ui.note(lang.pick(
+            "Damit endet deine Antwort: warte auf diese Nachricht. Bis dahin kein --finish und kein Nachsehen.",
+            "End your answer there and wait for it. Until then do not run --finish and do not check again.",
         ));
         ui.note(&lang.pick(
             format!(
-                "Dann: stonewave agent connect --finish, so oft bis bestätigt ist (die Anfrage gilt {} Minuten).",
+                "Erst danach: stonewave agent connect --finish (die Anfrage gilt {} Minuten).",
                 started.expires_in / 60
             ),
             format!(
-                "Then run: stonewave agent connect --finish, again until it is confirmed (the request lives {} minutes).",
+                "Only after that: stonewave agent connect --finish (the request lives {} minutes).",
                 started.expires_in / 60
             ),
         ));
+        ui.report(Report::Pending {
+            words: started.words.to_vec(),
+            expires_in: started.expires_in,
+            retry_after: started.interval,
+        });
         ui.flush()?;
         return Ok(Outcome::Done);
     }
@@ -534,11 +549,11 @@ pub fn connect_step(
     if two_step && resumed.is_none() {
         ui.note(&lang.pick(
             format!(
-                "Sag deinem Menschen den Code und die vier Wörter. Nach der Bestätigung: stonewave agent connect --finish (der Code gilt {} Minuten).",
+                "Sag deinem Menschen den Code und die vier Wörter, bitte ihn, dir nach der Bestätigung zu schreiben, und beende damit deine Antwort. Erst danach: stonewave agent connect --finish (der Code gilt {} Minuten).",
                 started.expires_in / 60
             ),
             format!(
-                "Tell your person the code and the four words. Once they confirmed: stonewave agent connect --finish (the code lives {} minutes).",
+                "Tell your person the code and the four words, ask them to write you once they have confirmed, and end your answer there. Only then: stonewave agent connect --finish (the code lives {} minutes).",
                 started.expires_in / 60
             ),
         ));
@@ -555,7 +570,13 @@ pub fn connect_step(
         match poll_a_while(&*http, &o.account, &started, &mut *pace)? {
             Ok(Some(w)) => Ok(w),
             Ok(None) => {
+                let expires_in = started.expires_in.saturating_sub(pace.elapsed().as_secs());
                 drop(pace);
+                ui.report(Report::Pending {
+                    words: started.words.to_vec(),
+                    expires_in,
+                    retry_after: started.interval,
+                });
                 ui.note(lang.pick(
                     "Noch nicht bestätigt. Starte `stonewave agent connect --finish` noch einmal, sobald dein Mensch bestätigt hat.",
                     "Not confirmed yet. Run `stonewave agent connect --finish` again once your person has confirmed.",
@@ -579,6 +600,12 @@ pub fn connect_step(
     let waited = match waited {
         Ok(w) => w,
         Err(e) => {
+            if resumed.is_some() {
+                ui.report(Report::Retry {
+                    message: format!("Lost the connection to the account: {e}"),
+                    retry_after: started.interval,
+                });
+            }
             return stop(
                 ui,
                 lang.pick(
@@ -596,6 +623,7 @@ pub fn connect_step(
     }
     match waited.end {
         Wait::Denied => {
+            ui.report(Report::Declined);
             ui.fail(lang.pick(
                 "Nicht verbunden: Die Anmeldung wurde abgelehnt",
                 "Not connected: the sign-in was declined",
@@ -605,6 +633,7 @@ pub fn connect_step(
             return Ok(Outcome::Declined);
         }
         Wait::Expired => {
+            ui.report(Report::Expired);
             return stop(
                 ui,
                 lang.pick("Der Code ist abgelaufen", "The code ran out"),
@@ -898,6 +927,11 @@ pub fn connect_step(
                     && matches!(&e, WaveError::Api { status, .. } if (400..500).contains(status))
                 {
                     let _ = std::fs::remove_file(&pending_path);
+                } else if two_step {
+                    ui.report(Report::Retry {
+                        message: format!("Wave did not give a key: {}", e.text(Lang::En)),
+                        retry_after: 30,
+                    });
                 }
                 return stop(
                     ui,
@@ -919,6 +953,10 @@ pub fn connect_step(
             ctx.timing.mint_max_wait
         };
         if two_step && slept + pause > max_wait {
+            ui.report(Report::PendingSetup {
+                message: msg.to_owned(),
+                retry_after: pause.as_secs().max(1),
+            });
             ui.note(&format!(
                 "{msg}. {}",
                 lang.pick(
@@ -1253,6 +1291,13 @@ pub fn connect_step(
             format!(" (in {})", days_en(d))
         ))
     );
+    if all_well {
+        ui.report(Report::Connected {
+            agent: minted.agent.name.clone(),
+            team: minted.team.name.clone(),
+            company: approved.company_name.clone(),
+        });
+    }
     ui.heading(&lang.pick(
         format!(
             "{} ist verbunden mit {} · Team {}",

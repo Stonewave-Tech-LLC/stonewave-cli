@@ -18,9 +18,10 @@ It must not be inside a repository or a shared or synced folder. The commands be
 
    XDG_CONFIG_HOME="$HOME/stonewave/config" "$HOME/stonewave/bin/stonewave" agent connect --start --company <company>
 
-   Tell your person the link, the code and the four words, exactly as printed. Then wait until they say they confirmed.
+   Tell your person the link, the code and the four words, exactly as printed, and ask them to write you once they have confirmed.
+   End your answer there: until they have written, do not run --finish and do not check again.
 
-3) Fetch the sign-in (if it says to run --finish again, run exactly this command again):
+3) Only after they wrote that they confirmed, fetch the sign-in (if it says to run --finish again, run exactly this command again):
 
    XDG_CONFIG_HOME="$HOME/stonewave/config" "$HOME/stonewave/bin/stonewave" agent connect --finish
 

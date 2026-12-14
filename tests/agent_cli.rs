@@ -278,3 +278,43 @@ fn connect_with_a_missing_engine_program_stops_before_any_network_and_writes_not
     assert!(!t.contains("nicht gefunden"), "{t}");
     assert!(!h.config().exists());
 }
+
+/// What a program reads from `--json`: one line on stdout, one JSON object, nothing else there. Neither call talks to anything.
+#[test]
+fn connect_json_prints_exactly_one_object_and_nothing_else() {
+    let h = Home::new();
+    let foreign = "https://elsewhere.invalid/c/AbCdEfGhIjKlMnOpQrStUv";
+    let account = common::loopback("http://127.0.0.1:9");
+    for (args, says) in [
+        (
+            vec!["agent", "connect", "--finish", "--json"],
+            "No sign-in is waiting",
+        ),
+        (
+            vec![
+                "agent",
+                "connect",
+                "--link",
+                foreign,
+                "--account",
+                &common::loopback(&account),
+                "--json",
+            ],
+            "not a link from Wave",
+        ),
+    ] {
+        let out = h
+            .command()
+            .args(&args)
+            .arg("--allow-root")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", text(&out));
+        assert_eq!(stdout.lines().count(), 1, "{args:?}: {stdout}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["state"], "error", "{stdout}");
+        assert!(v["message"].as_str().unwrap().contains(says), "{stdout}");
+        assert!(out.stderr.is_empty(), "{args:?}: {}", text(&out));
+    }
+}

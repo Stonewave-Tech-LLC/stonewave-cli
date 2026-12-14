@@ -1,7 +1,9 @@
 //! The commands against scripted answers: what they ask, what they write, what they say.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -11,12 +13,13 @@ use super::engine::Engine;
 use super::exec::fake::{Fake, failed, ok_out};
 use super::key::testdir::TempDir;
 use super::manage::{self, DisconnectOpts};
+use super::report::{Clock, JsonUi};
 use super::state::{self, State};
-use super::testkit::{FakeHttp, Shared, TestUi, reply};
+use super::testkit::{FakeHttp, FakePace, Shared, TestUi, reply};
 use super::ui::Kind;
 use super::{Ctx, Timing};
 use super::{cli, talk};
-use crate::connect::{Account, ConnectError, Http, Reply};
+use crate::connect::{Account, ConnectError, Http, Pace, Reply};
 use crate::flow::Outcome;
 use crate::lang::Lang;
 
@@ -2368,6 +2371,16 @@ fn a_link_asks_with_its_code_shows_only_the_words_and_is_finished_like_any_start
     );
     let all = ui.text();
     assert!(all.contains("amber") && all.contains("in Wave"), "{all}");
+    // the hand-over comes before the next command: the agent asks, ends its answer and waits
+    let at = |s: &str| all.find(s).unwrap_or_else(|| panic!("{s}: {all}"));
+    assert!(
+        at("write me 'confirmed' here") < at("do not run --finish"),
+        "{all}"
+    );
+    assert!(
+        at("do not run --finish") < at("Only after that: stonewave agent connect --finish"),
+        "{all}"
+    );
     assert!(!all.contains("WAVE-7K4Q-X2MP"), "no code to type: {all}");
     let body: Value = serde_json::from_str(rig.account.seen()[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["link"], "AbCdEfGhIjKlMnOpQrStUv");
@@ -2441,4 +2454,214 @@ fn link_takes_nothing_else_and_allows_root_like_the_two_steps() {
     }
     assert!(p(&["connect", "--link", LINK, "--finish"]).is_err());
     assert!(p(&["status", "--link", LINK]).is_err());
+}
+
+// ------------------------------------------------------------------ connect --link / --finish with --json
+
+/// The clock of the tests: it only counts.
+#[derive(Default)]
+struct Counting(Rc<Cell<Duration>>);
+
+impl Clock for Counting {
+    fn pause(&mut self, d: Duration) -> crate::term::Result<()> {
+        self.0.set(self.0.get() + d);
+        Ok(())
+    }
+
+    fn pace(&mut self) -> Box<dyn Pace + '_> {
+        Box::new(FakePace(self.0.clone()))
+    }
+}
+
+/// What a program would read: `--link --json` with a link, `--finish --json` without.
+fn json_step(rig: &Rig, link: Option<&str>) -> (Value, u8) {
+    let exec = Fake::new(&[]);
+    let mut ui = JsonUi::new(Counting::default());
+    match link {
+        Some(link) => {
+            let mut o = opts(None);
+            o.link = Some(link.to_owned());
+            rig.run(&exec, |ctx| {
+                connect_step(ctx, &mut ui, &o, Step::Start).unwrap()
+            });
+        }
+        None => {
+            rig.run(&exec, |ctx| finish(ctx, &mut ui, None).unwrap());
+        }
+    }
+    let (v, code) = ui.answer(link.is_none());
+    let text = v.to_string();
+    for secret in [
+        SECRET_PART,
+        TOKEN,
+        "abcdefghijklmnopqrstuvwxyz",
+        "WAVE-7K4Q",
+    ] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+    (v, code)
+}
+
+fn linked(
+    account: Vec<Result<Reply, ConnectError>>,
+    wave: Vec<Result<Reply, ConnectError>>,
+) -> Rig {
+    let started = STARTED.replacen('{', "{\"link\":true,", 1);
+    let mut all = vec![reply(200, &started)];
+    all.extend(account);
+    Rig::new(Os::Linux, all, wave)
+}
+
+#[test]
+fn json_asks_once_stays_pending_until_confirmed_and_then_connects() {
+    let mut account: Vec<_> = (0..9).map(|_| pending()).collect();
+    account.push(reply(200, &approved(json!({}))));
+    let rig = linked(account, vec![reply(201, &minted(true))]);
+
+    let (v, code) = json_step(&rig, Some(LINK));
+    assert_eq!(
+        (v["state"].as_str(), code),
+        (Some("pending_approval"), 0),
+        "{v}"
+    );
+    assert_eq!(v["words"], json!(["amber", "river", "cedar", "fox"]));
+    assert_eq!(v["expires_in_seconds"], 600);
+    assert_eq!(v["retry_after_seconds"], 5);
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("End your answer and wait"),
+        "{v}"
+    );
+    // the start only asks: nothing is polled before the person had a turn
+    assert_eq!(rig.account.seen().len(), 1);
+
+    // too early: it says so with its own exit code and keeps the request
+    let (v, code) = json_step(&rig, None);
+    assert_eq!(
+        (v["state"].as_str(), code),
+        (Some("pending_approval"), 3),
+        "{v}"
+    );
+    assert!(v["expires_in_seconds"].as_u64().unwrap() < 600, "{v}");
+    assert!(super::pending::file(&rig.dirs.config).exists());
+
+    let (v, code) = json_step(&rig, None);
+    assert_eq!((v["state"].as_str(), code), (Some("connected"), 0), "{v}");
+    assert_eq!(v["agent"], "Grok (Mac)");
+    assert_eq!(v["team"], "Ops");
+    assert_eq!(v["company"], "Acme GmbH");
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), KEY);
+
+    // and nothing is left to loop on
+    let (v, code) = json_step(&rig, None);
+    assert_eq!((v["state"].as_str(), code), (Some("error"), 1), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("No sign-in is waiting"),
+        "{v}"
+    );
+}
+
+#[test]
+fn json_declined_and_ran_out_end_the_request() {
+    for (answer, state, code) in [
+        (r#"{"error":"access_denied"}"#, "declined", 4),
+        (r#"{"error":"expired_token"}"#, "expired", 5),
+    ] {
+        let rig = linked(vec![reply(400, answer)], vec![]);
+        json_step(&rig, Some(LINK));
+        let (v, c) = json_step(&rig, None);
+        assert_eq!((v["state"].as_str(), c), (Some(state), code), "{v}");
+        assert!(!super::pending::file(&rig.dirs.config).exists());
+        let (v, c) = json_step(&rig, None);
+        assert_eq!((v["state"].as_str(), c), (Some("error"), 1), "{v}");
+        assert_eq!(rig.account.seen().len(), 2, "{state}: asked again");
+    }
+
+    // a request that ran out on this machine is not asked about at all
+    let rig = linked(vec![], vec![]);
+    json_step(&rig, Some(LINK));
+    let path = super::pending::file(&rig.dirs.config);
+    let mut p: Value = serde_json::from_str(&read(&path)).unwrap();
+    p["expires_at"] = json!(1);
+    std::fs::write(&path, p.to_string()).unwrap();
+    let (v, c) = json_step(&rig, None);
+    assert_eq!((v["state"].as_str(), c), (Some("expired"), 5), "{v}");
+    assert_eq!(rig.account.seen().len(), 1);
+}
+
+#[test]
+fn json_says_when_wave_has_no_key_yet_and_when_the_link_is_not_one() {
+    let not_ready = || {
+        reply(
+            409,
+            r#"{"error":{"code":"agent_not_ready","message":"not yet"}}"#,
+        )
+    };
+    let rig = linked(
+        vec![reply(200, &approved(json!({})))],
+        (0..40).map(|_| not_ready()).collect(),
+    );
+    json_step(&rig, Some(LINK));
+    let (v, c) = json_step(&rig, None);
+    assert_eq!((v["state"].as_str(), c), (Some("pending_setup"), 3), "{v}");
+    assert!(super::pending::file(&rig.dirs.config).exists());
+
+    // the account or Wave does not answer: an error, but the request is kept and worth another try
+    let gone = || Err(ConnectError::Network("no route".into()));
+    for (account, wave) in [
+        ((0..9).map(|_| gone()).collect::<Vec<_>>(), vec![]),
+        (
+            vec![reply(200, &approved(json!({})))],
+            vec![reply(503, "{}")],
+        ),
+    ] {
+        let rig = linked(account, wave);
+        json_step(&rig, Some(LINK));
+        let (v, c) = json_step(&rig, None);
+        assert_eq!((v["state"].as_str(), c), (Some("error"), 1), "{v}");
+        assert!(v["retry_after_seconds"].as_u64().is_some(), "{v}");
+        assert!(
+            v["next"].as_str().unwrap().contains("The request is kept"),
+            "{v}"
+        );
+        assert!(super::pending::file(&rig.dirs.config).exists());
+    }
+
+    let rig = Rig::new(Os::Linux, vec![], vec![]);
+    let (v, c) = json_step(
+        &rig,
+        Some("https://elsewhere.test/c/AbCdEfGhIjKlMnOpQrStUv"),
+    );
+    assert_eq!((v["state"].as_str(), c), (Some("error"), 1), "{v}");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("not a link from Wave"),
+        "{v}"
+    );
+    assert!(rig.account.seen().is_empty());
+}
+
+#[test]
+fn json_goes_with_link_and_finish_only() {
+    let p = |w: &[&str]| {
+        cli::parse(
+            &w.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(),
+            Lang::En,
+        )
+    };
+    assert!(
+        p(&["connect", "--link", LINK, "--json", "--allow-root"])
+            .unwrap()
+            .json
+    );
+    assert!(p(&["connect", "--finish", "--json"]).unwrap().json);
+    assert!(p(&["connect", "--start", "--json"]).is_err());
+    assert!(p(&["connect", "--json"]).is_err());
 }
