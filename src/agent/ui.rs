@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use super::key::scrub;
+use super::report::Report;
 use crate::connect::Pace;
 use crate::flow;
 use crate::lang::Lang;
@@ -39,6 +40,9 @@ pub trait Ui {
     fn finish_wait(&mut self, mark: usize);
     /// Is there a person who can answer a question?
     fn can_ask(&self) -> bool;
+
+    /// Where a connect stands, for `--json`. The screens say it in words and ignore this.
+    fn report(&mut self, _r: Report) {}
 
     fn heading(&mut self, text: &str) {
         self.emit(Kind::Heading, &scrub(text), "");

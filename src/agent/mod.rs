@@ -28,6 +28,7 @@ pub mod key;
 pub mod manage;
 pub mod menu;
 pub mod pending;
+pub mod report;
 pub mod sessions;
 pub mod signin;
 pub mod spawn;
@@ -144,22 +145,22 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
             return crate::no_input::refuse(lang, false, name, flag);
         }
     }
+    // a program that asked for JSON gets one object for a refusal too
+    let json_connect = args.json && args.sub == cli::Sub::Connect;
     if running_as_root() && !args.allow_root {
-        eprintln!(
-            "stonewave agent: {}",
+        // like every text in a JSON answer, this one is English
+        let lang = if json_connect { Lang::En } else { lang };
+        return refused(
+            json_connect,
             lang.pick(
                 "Starte das als dein normaler Benutzer, nicht als root (ein Schlüssel von root würde niemandem gehören, und nichts davon braucht sudo). In einer Sandbox, die nur root kennt: --allow-root dazu.",
                 "run this as your normal user, not as root (a key made by root would belong to nobody, and no part of this needs sudo). In a sandbox that only has root: add --allow-root."
-            )
+            ),
         );
-        return ExitCode::from(2);
     }
     let dirs = match dirs::Dirs::system() {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!("stonewave agent: {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return refused(json_connect, &e.to_string()),
     };
     let host = Host::detect(None, None, None);
     let exec = exec::System;
@@ -204,14 +205,37 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
                 .unwrap_or_else(|| crate::connect::DEFAULT_ACCOUNT.to_owned());
             match Account::parse(&raw) {
                 Ok(a) => Some(a),
-                Err(e) => {
-                    eprintln!("stonewave agent: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return refused(json_connect, &e.to_string()),
             }
         }
         _ => None,
     };
+
+    // a program reads this one: no terminal screen, no banner, one object (the parser allows --json only with --link, --start and --finish)
+    if args.json && args.sub == cli::Sub::Connect {
+        // the texts in the answer are for the agent, always English
+        let ctx = Ctx {
+            lang: Lang::En,
+            ..ctx
+        };
+        let mut ui = report::JsonUi::new(report::Quiet);
+        let result = if args.finish {
+            connect_flow::finish(&ctx, &mut ui, wave)
+        } else {
+            let o = connect_opts(&args, account, wave);
+            connect_flow::connect_step(&ctx, &mut ui, &o, connect_flow::Step::Start)
+        };
+        if let Err(e) = &result {
+            let why = match e {
+                term::Error::Interrupted => "Stopped.".to_owned(),
+                term::Error::Io(e) => e.to_string(),
+            };
+            ui::Ui::fail(&mut ui, &why);
+        }
+        let (answer, code) = ui.answer(args.finish);
+        println!("{answer}");
+        return ExitCode::from(code);
+    }
 
     // the sign-in screens speak German unless `--lang en` asks for English (the locale is not asked)
     let mut term = match term::Term::open(&term::Options {
@@ -232,18 +256,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
         match args.sub {
             cli::Sub::Connect if args.finish => connect_flow::finish(&ctx, &mut ui, wave),
             cli::Sub::Connect => {
-                let o = connect_flow::ConnectOpts {
-                    engine: args.engine,
-                    company: args.company.clone(),
-                    name: args.name.clone(),
-                    no_station: args.no_station,
-                    yes: args.yes,
-                    account: account.expect("connect has an account address"),
-                    wave,
-                    no_browser: args.no_browser || args.start,
-                    link: args.link.clone(),
-                    env: connect_flow::real_env,
-                };
+                let o = connect_opts(&args, account, wave);
                 if args.start {
                     connect_flow::connect_step(&ctx, &mut ui, &o, connect_flow::Step::Start)
                 } else {
@@ -290,6 +303,36 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
             eprintln!("stonewave agent: {}", key::scrub(&e.to_string()));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The command is not run: said on stderr, or as the one object of `--json`. Exit code 2 either way.
+fn refused(json: bool, why: &str) -> ExitCode {
+    if json {
+        println!("{}", serde_json::json!({"state": "error", "message": why}));
+    } else {
+        eprintln!("stonewave agent: {why}");
+    }
+    ExitCode::from(2)
+}
+
+/// What `connect` was asked to do, from the command line.
+fn connect_opts(
+    args: &cli::Args,
+    account: Option<Account>,
+    wave: Option<String>,
+) -> connect_flow::ConnectOpts {
+    connect_flow::ConnectOpts {
+        engine: args.engine,
+        company: args.company.clone(),
+        name: args.name.clone(),
+        no_station: args.no_station,
+        yes: args.yes,
+        account: account.expect("connect has an account address"),
+        wave,
+        no_browser: args.no_browser || args.start,
+        link: args.link.clone(),
+        env: connect_flow::real_env,
     }
 }
 
