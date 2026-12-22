@@ -42,9 +42,22 @@ before(async () => {
       if (wire.mode === 'redirect') { wire.redirected = true; res.writeHead(302, { location: 'http://127.0.0.1:1/elsewhere' }); return res.end(); }
       if (wire.mode === '401') { res.writeHead(401, { 'content-type': 'application/json' }); return res.end('{"error":{"code":"unauthorized"}}'); }
       if (/^\d{3}$/.test(wire.mode)) { res.writeHead(Number(wire.mode)); return res.end(); }
+      if (wire.mode === 'no-answer') return; // the client must abort this pending HTTP request
+      if (wire.mode === 'not-json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(`server text, not JSON: ${KEY}\nfleet: forged line`);
+      }
       const rpc = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const { name, arguments: a } = rpc.params; wire.calls.push({ name, args: a });
       const reply = (data, isError = false) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { isError, content: [{ type: 'text', text: JSON.stringify(data) }] } })); };
+      if (wire.mode === 'not-json-content' || wire.mode.startsWith('protocol-')) {
+        const hostile = `server text: ${KEY}\nfleet: forged line`;
+        const payload = wire.mode === 'not-json-content'
+          ? { result: { content: [{ type: 'text', text: hostile }] } }
+          : { error: { code: wire.mode === 'protocol-number' ? -32603 : hostile, message: hostile, data: hostile } };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, ...payload }));
+      }
       if (name === 'rooms') return reply({ items: wire.rooms });
       if (name === 'inbox') {
         const mine = wire.items.filter((i) => i.seq > a.since_seq).slice(0, a.limit);
@@ -551,6 +564,23 @@ test('no error line holds a piece of the key, whatever Wave answers or whether i
     noPartOfKey(r.lines.join('\n'));
   }
 });
+
+for (const [mode, reason] of [
+  ['not-json', 'answer is not JSON'],
+  ['not-json-content', 'answer is not JSON'],
+  ['protocol-number', 'protocol error -32603'],
+  ['protocol-text', 'protocol error'],
+  ['no-answer', 'no answer in time'],
+]) {
+  test(`one safe inbox error line: ${mode}`, { timeout: 5000 }, async () => {
+    wire.mode = mode;
+    const r = await once({ timeoutMs: 500 });
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.lines, [`fleet: cannot read the inbox: ${reason}.`]);
+    assert.deepEqual(wire.keysSeen, [`Bearer ${KEY}`], 'one actual HTTP request reached the stub');
+    noPartOfKey(r.lines.join('\n'));
+  });
+}
 
 test('a refusal shows the code only when it looks like one of Wave; anything else is just "error"', async () => {
   wire.mode = 'ok'; wire.rooms = [];
