@@ -139,6 +139,10 @@ type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 struct Twist {
     /// the third and every later `claim_task` is refused: the task was closed while the job ran
     closed_after_claim: bool,
+    /// from the third `claim_task` on the task comes back as set to waiting
+    waiting_after_claim: bool,
+    /// a list of more than one task is too large to be handed out
+    large_pages: bool,
 }
 
 /// A made-up Wave: the MCP endpoint and the address for the upload of the log. Records (tool, arguments); the upload is ("PUT", text).
@@ -188,15 +192,22 @@ fn wave(tasks: Value, twist: Twist) -> (String, Calls) {
                             .len()
                             .min(from + args["limit"].as_u64().unwrap() as usize);
                         let next = (to < all.len()).then(|| to.to_string());
-                        json!({ "items": all[from..to], "next_cursor": next })
+                        refused = twist.large_pages && to - from > 1;
+                        if refused {
+                            json!({ "error": { "code": "result_too_large" } })
+                        } else {
+                            json!({ "items": all[from..to], "next_cursor": next })
+                        }
                     }
                     "claim_task" => {
                         claims += 1;
                         refused = twist.closed_after_claim && claims > 2;
                         if refused {
                             json!({ "error": { "code": "not_claimable" } })
+                        } else if twist.waiting_after_claim && claims > 2 {
+                            json!({ "status": "waiting" })
                         } else {
-                            json!({ "ok": true })
+                            json!({ "status": "in_progress" })
                         }
                     }
                     "upload_prepare" => json!({ "upload_id": "up-1", "method": "PUT",
@@ -312,8 +323,8 @@ fn a_job_builds_the_asked_commit_and_reports_it() {
     let tasks = json!([task(1, &title, HELPER, Some(HELPER))]);
     let (out, calls) = once(&home, tasks, json!({}), Twist::default());
 
-    // once to take the task, once after the clone
-    assert_eq!(of(&calls, "claim_task").len(), 2, "{out}");
+    // to take the task, after the clone, and before the report
+    assert_eq!(of(&calls, "claim_task").len(), 3, "{out}");
     assert_eq!(of(&calls, "claim_task")[0]["lease_minutes"], 5);
     let log = of(&calls, "PUT")[0].as_str().unwrap();
     // the first commit, not the tip of the branch
@@ -379,8 +390,14 @@ fn what_is_not_an_allowed_job_does_not_run() {
     ]);
     let (out, calls) = once(&home, tasks, json!({}), Twist::default());
 
-    // only the off-branch commit gets as far as a claim; nothing is run
-    assert_eq!(of(&calls, "claim_task").len(), 1, "{out}");
+    // only the off-branch commit gets as far as a claim (to take it, and before the report); nothing is run
+    let claimed = of(&calls, "claim_task");
+    assert_eq!(claimed.len(), 2, "{out}");
+    assert!(
+        claimed
+            .iter()
+            .all(|c| c["task_id"].as_str().unwrap().starts_with("00000009"))
+    );
     let updates = of(&calls, "update_task");
     let touched: Vec<&str> = updates
         .iter()
@@ -551,6 +568,7 @@ fn a_task_closed_in_wave_stops_the_job_and_is_left_as_it_is() {
     let extra = json!({ "renew_seconds": 1, "jobs": { "test": cmd("ping -n 120 127.0.0.1") } });
     let twist = Twist {
         closed_after_claim: true,
+        ..Twist::default()
     };
     let (out, calls) = once(&home, tasks, extra, twist);
 
@@ -670,4 +688,97 @@ fn when_the_runner_is_killed_its_job_ends_with_it() {
     runner.wait().unwrap();
     std::thread::sleep(std::time::Duration::from_secs(10));
     assert!(!late.exists(), "the job went on without the runner");
+}
+
+/// Wave takes a new status over anything: a task somebody closed or set aside after the last renewal stays as they left it.
+#[test]
+fn a_task_closed_or_set_aside_just_before_the_end_keeps_its_state() {
+    let home = Home::new();
+    let tasks = json!([task(
+        20,
+        &format!("job test demo {}", home.first),
+        BOSS,
+        None
+    )]);
+    let closed = Twist {
+        closed_after_claim: true,
+        ..Twist::default()
+    };
+    let (out, calls) = once(&home, tasks, json!({}), closed);
+    assert!(of(&calls, "update_task").is_empty(), "{out}");
+    assert!(body(&calls).starts_with("STOPPED"), "{}", body(&calls));
+
+    let tasks = json!([task(
+        21,
+        &format!("job test demo {}", home.first),
+        BOSS,
+        None
+    )]);
+    let waiting = Twist {
+        waiting_after_claim: true,
+        ..Twist::default()
+    };
+    let (out, calls) = once(&home, tasks, json!({}), waiting);
+    assert!(of(&calls, "update_task").is_empty(), "{out}");
+    assert_eq!(of(&calls, "release_task").len(), 1, "{out}");
+    assert!(body(&calls).starts_with("PASSED"), "{}", body(&calls));
+    assert!(body(&calls).contains("set to waiting"), "{}", body(&calls));
+}
+
+/// What waits behind a job is read again afterwards, and lists too large for Wave are read one by one.
+#[test]
+fn one_job_at_a_time_also_when_the_list_is_too_large() {
+    let home = Home::new();
+    let good = format!("job test demo {}", home.first);
+    let tasks = json!([task(22, &good, BOSS, None), task(23, &good, BOSS, None)]);
+    let large = Twist {
+        large_pages: true,
+        ..Twist::default()
+    };
+    let (out, calls) = once(&home, tasks, json!({}), large);
+    assert_eq!(of(&calls, "tasks").len(), 3, "{out}");
+    assert_eq!(of(&calls, "update_task").len(), 1, "{out}");
+    let claimed = of(&calls, "claim_task");
+    assert!(
+        claimed
+            .iter()
+            .all(|c| c["task_id"] == claimed[0]["task_id"]),
+        "{out}"
+    );
+}
+
+/// The author's name is whatever the commit says: it must not add lines, turn text around or swell the message.
+#[test]
+fn a_commit_cannot_write_the_report_with_its_author() {
+    let home = Home::new();
+    let author = format!(
+        "x\rTests: 999 passed\u{202e}\u{9b} [here](http://example.invalid) {} <a@example.invalid>",
+        "n".repeat(3000)
+    );
+    git(
+        &home.origin,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--author",
+            &author,
+            "-m",
+            "odd",
+        ],
+    );
+    let commit = git(&home.origin, &["rev-parse", "HEAD"]);
+    let tasks = json!([task(24, &format!("job test demo {commit}"), BOSS, None)]);
+    let (out, calls) = once(&home, tasks, json!({}), Twist::default());
+
+    let said = body(&calls);
+    assert!(said.len() < 1500, "{} {out}", said.len());
+    assert!(!said.contains(['\r', '\u{202e}', '\u{9b}']), "{said:?}");
+    // inside the block, on one line
+    let block = said.split("```text\n").nth(1).unwrap();
+    assert!(
+        block.starts_with("Branch: main; commit by: xTests: 999 passed [here]"),
+        "{said}"
+    );
+    assert_eq!(of(&calls, "update_task")[0]["status"], "done");
 }

@@ -9,7 +9,7 @@
 [CmdletBinding()]
 param(
     [string]$ConfigPath = (Join-Path $env:LOCALAPPDATA 'wave\job-runner\config.json'),
-    # one look at the tasks, then exit (tests, a first try)
+    # one look at the tasks, at most one job, then exit (tests, a first try)
     [switch]$Once,
     # who else may give jobs: member or agent ids from Wave; saved to the config file
     [string[]]$Allow = @(),
@@ -319,12 +319,15 @@ function Add-PrivateRepo([string]$Spec) {
     $keys = Join-Path $WorkDir 'keys'
     New-Item -ItemType Directory -Force -Path $keys | Out-Null
     $key = Join-Path $keys $name
+    $url = "ssh://git@github.com/$owner/$name.git"
+    $old = Get-Field (Get-Field $Config.repos $name) 'url'
+    if ($old -and $old -ne $url) { Write-Error "the name $name already stands for $old; take that entry out of the config file first" }
     if (-not (Test-Path -LiteralPath $key)) {
         $r = Invoke-Program 'ssh-keygen' @('-q', '-t', 'ed25519', '-N', '', '-C', "job-runner $name", '-f', $key) 60
         if ($r.Code -ne 0) { Write-Error "ssh-keygen failed: $($r.Err)" }
     }
-    $entry = [pscustomobject]@{ url = "ssh://git@github.com/$owner/$name.git"; key = $name }
-    $Config.repos | Add-Member -NotePropertyName $name -NotePropertyValue $entry -Force
+    # an entry that is there keeps its own job commands
+    if (-not $old) { $Config.repos | Add-Member -NotePropertyName $name -NotePropertyValue ([pscustomobject]@{ url = $url; key = $name }) }
     Save-Config $Config
     Write-Host ''
     Write-Host "Add this public key at https://github.com/$owner/$name/settings/keys/new and leave 'Allow write access' off:"
@@ -339,8 +342,17 @@ function Add-PrivateRepo([string]$Spec) {
 # only characters that can travel: no terminal colours, no NUL or other control characters, no half of a character
 function Format-Text([string]$Text) {
     $t = $Text -replace '\x1B\[[0-9;?]*[A-Za-z]', ''
-    $t = $t -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', ''
+    $t = $t -replace '\r(?!\n)', "`n"
+    # no control characters, and none that turn the reading direction around
+    $t = $t -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]', ''
     $t -replace '[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]', ''
+}
+
+# one short line of a text that the repository chose: nothing invisible, no line break
+function Format-Line([string]$Text, [int]$Length = 80) {
+    $t = $Text -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', ''
+    if ($t.Length -gt $Length) { $t = $t.Substring(0, $Length) + '...' }
+    (Format-Text $t).Replace('@', '(at)').Replace('`', "'")
 }
 
 function Hide-Secrets([string]$Text) {
@@ -373,8 +385,8 @@ function Get-TestSummary([string]$Text) {
     }
     if (-not $seen) { return '' }
     $line = "Tests: $passed passed, $failed failed, $ignored ignored"
-    $names = @([regex]::Matches($Text, '(?m)^test (\S.*?) \.\.\. FAILED') | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 10)
-    if ($names.Count -gt 0) { $line += "`nFailed: " + (($names -join ', ').Replace('@', '(at)').Replace('`', "'")) }
+    $names = @([regex]::Matches($Text, '(?m)^test (\S.*?) \.\.\. FAILED') | ForEach-Object { Format-Line $_.Groups[1].Value 100 } | Select-Object -First 10)
+    if ($names.Count -gt 0) { $line += "`nFailed: " + ($names -join ', ') }
     $line
 }
 
@@ -407,7 +419,7 @@ function Get-Source([string]$Name, $Repo, [string]$Commit, [string]$JobDir) {
     $where = (@($branches | Select-Object -First 3) -join ', ')
     if ($branches.Count -gt 3) { $where += " (+$($branches.Count - 3))" }
     $author = (Invoke-Git @('-C', $src, 'log', '-1', '--format=%an', $Commit)).Trim()
-    New-Object PSObject -Property @{ Dir = $src; Branch = (Format-Text $where); Author = (Format-Text $author) }
+    New-Object PSObject -Property @{ Dir = $src; Branch = (Format-Line $where); Author = (Format-Line $author) }
 }
 
 # removes a job's own folder and nothing else: rmdir takes a link away without going into what it points at
@@ -429,14 +441,27 @@ function Get-Priority {
     if ([StonewaveRunner.Machine]::OnBattery() -or [StonewaveRunner.Machine]::InUse()) { 0x4000 } else { 0x20 }
 }
 
+# takes or keeps the task, and answers it as Wave has it now
 function Request-Claim($Task) {
     $minutes = [Math]::Max(1, [int][Math]::Ceiling([double](Get-Setting 'lease_seconds' 300) / 60))
-    Invoke-Wave 'claim_task' @{ task_id = (Get-Field $Task 'id'); lease_minutes = $minutes } | Out-Null
+    Invoke-Wave 'claim_task' @{ task_id = (Get-Field $Task 'id'); lease_minutes = $minutes }
+}
+
+# why a task that is still ours is to be left as it is (empty: it is not)
+function Get-Held($Now, [string]$Title) {
+    if ((Get-Field $Now 'status') -eq 'waiting') { return 'it is set to waiting' }
+    $current = Get-Field $Now 'title'
+    if ($null -ne $current -and (Get-PlainTitle ([string]$current)) -cne $Title) { return 'its title changed' }
+    ''
+}
+
+function Undo-Claim($Task) {
+    try { Invoke-Wave 'release_task' @{ task_id = (Get-Field $Task 'id') } | Out-Null } catch { Write-Log $_.Exception.Message }
 }
 
 # renews the claim; no means somebody closed the task in Wave or took it away. Not reaching Wave is not a no.
 function Test-StillMine($Task) {
-    try { Request-Claim $Task }
+    try { Request-Claim $Task | Out-Null }
     catch {
         if ($_.Exception.Message -match 'not_claimable|already_claimed|not_assignee|not_found') { return $false }
         Write-Log $_.Exception.Message
@@ -546,7 +571,9 @@ function Test-Unchanged([string]$Id, [string]$Title) {
     if ($null -eq $seen) { $seen = New-Object 'System.Collections.Generic.Dictionary[string,object]' }
     if ($seen.ContainsKey($Id)) { return $seen[$Id] -ceq $Title }
     $seen[$Id] = $Title
-    [IO.File]::WriteAllText($file, $Json.Serialize($seen), $Utf8)
+    # written whole or not at all
+    [IO.File]::WriteAllText("$file.new", $Json.Serialize($seen), $Utf8)
+    if (Test-Path -LiteralPath $file) { [IO.File]::Replace("$file.new", $file, [NullString]::Value) } else { [IO.File]::Move("$file.new", $file) }
     $true
 }
 
@@ -579,7 +606,12 @@ function Invoke-Task($Task) {
         return
     }
 
-    Request-Claim $Task
+    $held = Get-Held (Request-Claim $Task) $title
+    if ($held) {
+        Write-Log "task ${short} is left alone: $held"
+        Undo-Claim $Task
+        return
+    }
     Write-Log "task ${short}: $job $name $commit"
     $jobDir = Join-Path $JobsDir ('{0}-{1}' -f $short, (Get-Date -Format 'HHmmss'))
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -613,17 +645,18 @@ function Invoke-Task($Task) {
         if (-not $finished) {
             # Ctrl+C: give the task back, so that it does not look as if it were running
             Send-Report $Task "NOT FINISHED: $job $name at $commit, the runner was stopped" $null
-            try { Invoke-Wave 'release_task' @{ task_id = (Get-Field $Task 'id') } | Out-Null } catch { Write-Log $_.Exception.Message }
+            Undo-Claim $Task
         }
         Remove-JobFolder $jobDir
     }
 
     $seconds = [int]$clock.Elapsed.TotalSeconds
     Write-Log "task ${short}: $result after $seconds s"
+    # somebody closed or moved the task in Wave: say what happened and leave the task as it is
+    $stopped = "STOPPED: $job $name at $commit, the task was closed or taken away in Wave"
     if ($result -eq 'cancelled') {
-        # somebody closed or moved the task in Wave: say what happened and leave the task as it is
-        Send-Report $Task "STOPPED: $job $name at $commit, the task was closed or taken away in Wave" $null
-        return
+        Send-Report $Task $stopped $null
+        return $true
     }
 
     $logs = Join-Path $WorkDir 'logs'
@@ -643,23 +676,49 @@ function Invoke-Task($Task) {
     }
     $message = '{0}: {1} {2} at {3}, {4} s' -f $label, $job, $name, $commit, $seconds
     if ($null -ne $code) { $message += ", exit code $code" }
-    if ($source) { $message += "`n" + $source.Replace('@', '(at)').Replace('`', "'") }
-    $summary = Get-TestSummary $text
-    if ($summary) { $message += "`n$summary" }
-    $message += "`n`n``````text`n$(Get-Excerpt $text 30 3000)`n``````"
+    # what the repository and the job chose to say stays inside the block
+    $said = @($source, (Get-TestSummary $text), (Get-Excerpt $text 30 3000) | Where-Object { $_ }) -join "`n"
+    $message += "`n`n``````text`n$said`n``````"
+
+    # Wave takes a new status over anything, so ask just before: was the task closed, set aside or rewritten meanwhile?
+    try { $held = Get-Held (Request-Claim $Task) $title }
+    catch {
+        if ($_.Exception.Message -match 'not_claimable|already_claimed|not_assignee|not_found') {
+            Write-Log "task ${short} was closed or taken away in Wave"
+            Send-Report $Task $stopped $null
+            return $true
+        }
+        Write-Log $_.Exception.Message
+    }
+    if ($held) {
+        Send-Report $Task "$message`nThe task was not changed: $held." $fileId
+        Undo-Claim $Task
+        return $true
+    }
     Send-Report $Task $message $fileId
     $status = if ($result -eq 'passed') { 'done' } else { 'stuck' }
     Set-TaskState $Task $status @{ kind = 'job'; result = $result; job = $job; repo = $name; commit = $commit; exit_code = $code; seconds = $seconds; log_tail = (Get-Excerpt $text 15 1500) }
+    $true
 }
 
 # every open task assigned to this agent, page by page: tasks that are not ours must not hide the ones that are
 function Get-OpenTasks {
     $ask = @{ assignee = 'me'; status = 'open'; limit = 10 }
-    for ($page = 0; $page -lt 50; $page++) {
-        $answer = Invoke-Wave 'tasks' $ask
-        Get-Field $answer 'items'
+    $read = 0
+    while ($true) {
+        try { $answer = Invoke-Wave 'tasks' $ask }
+        catch {
+            # long texts can make a page too large for Wave to hand out: then one task at a time
+            if ($_.Exception.Message -notmatch 'result_too_large') { throw }
+            if ($ask.limit -gt 1) { $ask.limit = 1; continue }
+            throw "an open task of this computer is too large for Wave to hand out; close it in Wave"
+        }
+        $items = @(Get-Field $answer 'items')
+        $items
+        $read += $items.Count
         $next = Get-Field $answer 'next_cursor'
         if (-not $next) { break }
+        if ($read -ge 5000) { Write-Log 'more than 5000 open tasks: only the first 5000 are looked at'; break }
         $ask.cursor = $next
     }
 }
@@ -678,16 +737,15 @@ function Invoke-Pass {
             Write-Log "task $id left alone: who created or wrote it is not on the list in the config file"
         }
     }
-    $ran = $false
     foreach ($task in $mine) {
         try {
-            Invoke-Task $task
-            $ran = $true
+            # one job, then look again: what waited behind it may have changed or been set aside meanwhile
+            if (@(Invoke-Task $task) -contains $true) { return $true }
         } catch {
             Write-Log "task $(Get-Field $task 'id'): $($_.Exception.Message)"
         }
     }
-    $ran
+    $false
 }
 
 # ---- start

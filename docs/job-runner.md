@@ -41,7 +41,8 @@ job build <repository> <full 40-character commit id>
 
 `<repository>` is its name in the config file (`stonewave-cli` is there from the start). The runner claims the task, clones the
 repository afresh, shows in its window which branch the commit is on and who wrote it, runs the command and posts the result,
-branch and author, a count of the tests, the last lines and the log in the channel.
+branch and author, a count of the tests, the last lines and the log in the channel. The author is what the commit says and
+is not checked.
 
 | What happened | The task | The message starts with |
 |---|---|---|
@@ -49,9 +50,11 @@ branch and author, a count of the tests, the last lines and the log in the chann
 | it failed | stuck | `FAILED` |
 | over the time or disk limit, or the computer slept | stuck | `NOT FINISHED` |
 | it could not be run (unknown commit, changed title, ...) | stuck | `NOT RUN` or `Not run` |
-| somebody closed or changed the task in Wave while it ran | left as it is | `STOPPED` |
+| somebody closed the task or gave it away while it ran | left as it is | `STOPPED` |
+| somebody set it to waiting or changed its title while it ran | left as it is | the result, and that the task was not changed |
 
-To run it again, set the task back to open. For another commit, create a new task.
+To run it again, set the task back to open. Whoever may write in the channel can do that with a finished task too, so a job
+should do nothing that must not happen twice. For another commit, create a new task. Jobs run one after another.
 
 While a job runs, the claim on the task lasts five minutes and is renewed. If the computer sleeps, loses power or the window is
 closed, the claim runs out and Wave shows the task as open again, not as running.
