@@ -141,8 +141,12 @@ struct Twist {
     closed_after_claim: bool,
     /// from the third `claim_task` on the task comes back as set to waiting
     waiting_after_claim: bool,
-    /// a list of more than one task is too large to be handed out
+    /// from the third `claim_task` on the task comes back with another title
+    renamed_after_claim: bool,
+    /// a page that starts at the first task and holds more than it is too large to be handed out
     large_pages: bool,
+    /// only the first page of the list is handed out
+    rate_limited_list: bool,
 }
 
 /// A made-up Wave: the MCP endpoint and the address for the upload of the log. Records (tool, arguments); the upload is ("PUT", text).
@@ -192,9 +196,13 @@ fn wave(tasks: Value, twist: Twist) -> (String, Calls) {
                             .len()
                             .min(from + args["limit"].as_u64().unwrap() as usize);
                         let next = (to < all.len()).then(|| to.to_string());
-                        refused = twist.large_pages && to - from > 1;
-                        if refused {
+                        let large = twist.large_pages && from == 0 && to > 1;
+                        let limited = twist.rate_limited_list && from > 0;
+                        refused = large || limited;
+                        if large {
                             json!({ "error": { "code": "result_too_large" } })
+                        } else if limited {
+                            json!({ "error": { "code": "rate_limited" } })
                         } else {
                             json!({ "items": all[from..to], "next_cursor": next })
                         }
@@ -204,6 +212,8 @@ fn wave(tasks: Value, twist: Twist) -> (String, Calls) {
                         refused = twist.closed_after_claim && claims > 2;
                         if refused {
                             json!({ "error": { "code": "not_claimable" } })
+                        } else if twist.renamed_after_claim && claims > 2 {
+                            json!({ "status": "in_progress", "title": "another" })
                         } else if twist.waiting_after_claim && claims > 2 {
                             json!({ "status": "waiting" })
                         } else {
@@ -781,4 +791,57 @@ fn a_commit_cannot_write_the_report_with_its_author() {
         "{said}"
     );
     assert_eq!(of(&calls, "update_task")[0]["status"], "done");
+}
+
+/// A long list from others must not stop the runner: a large task costs one small page, and a list cut off is still worked on.
+#[test]
+fn a_long_list_is_read_in_part_rather_than_not_at_all() {
+    let home = Home::new();
+    let good = format!("job test demo {}", home.first);
+    let mut tasks = vec![task(25, &good, BOSS, None)];
+    tasks.extend((200..212).map(|n| task(n, &good, STRANGER, None)));
+    let large = Twist {
+        large_pages: true,
+        ..Twist::default()
+    };
+    let (out, calls) = once(&home, json!(tasks), json!({}), large);
+    // ten refused, the large one alone, then ten again and the rest
+    let limits: Vec<u64> = of(&calls, "tasks")
+        .iter()
+        .map(|c| c["limit"].as_u64().unwrap())
+        .collect();
+    assert_eq!(limits, [10, 1, 10, 10], "{out}");
+
+    tasks[0] = task(26, &good, BOSS, None);
+    let cut = Twist {
+        rate_limited_list: true,
+        ..Twist::default()
+    };
+    let (out, calls) = once(&home, json!(tasks), json!({}), cut);
+    assert_eq!(of(&calls, "update_task")[0]["status"], "done", "{out}");
+    assert!(out.contains("the list of tasks ends after 10"), "{out}");
+}
+
+/// A new title while the job runs is refused like any other: the old one's result does not finish the task.
+#[test]
+fn a_title_changed_while_the_job_ran_does_not_count_as_done() {
+    let home = Home::new();
+    let tasks = json!([task(
+        27,
+        &format!("job test demo {}", home.first),
+        BOSS,
+        None
+    )]);
+    let renamed = Twist {
+        renamed_after_claim: true,
+        ..Twist::default()
+    };
+    let (out, calls) = once(&home, tasks, json!({}), renamed);
+    assert_eq!(of(&calls, "update_task")[0]["status"], "stuck", "{out}");
+    let said = body(&calls);
+    assert!(said.starts_with("PASSED"), "{said}");
+    assert!(
+        said.contains("The title changed while the job ran"),
+        "{said}"
+    );
 }

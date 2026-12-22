@@ -51,7 +51,8 @@ is not checked.
 | over the time or disk limit, or the computer slept | stuck | `NOT FINISHED` |
 | it could not be run (unknown commit, changed title, ...) | stuck | `NOT RUN` or `Not run` |
 | somebody closed the task or gave it away while it ran | left as it is | `STOPPED` |
-| somebody set it to waiting or changed its title while it ran | left as it is | the result, and that the task was not changed |
+| somebody set it to waiting while it ran | left waiting | the result, and that the task was not changed |
+| somebody changed its title while it ran | stuck | the result for the old title; the new one is not run |
 
 To run it again, set the task back to open. Whoever may write in the channel can do that with a finished task too, so a job
 should do nothing that must not happen twice. For another commit, create a new task. Jobs run one after another.
