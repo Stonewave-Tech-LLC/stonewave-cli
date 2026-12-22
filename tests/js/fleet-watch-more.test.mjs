@@ -192,8 +192,27 @@ test('command line: needs the address and the key (exit 2), prints no key, --hel
     assert.equal(ok.status, 0, ok.stderr); assert.ok(ok.stdout.split('\n').filter(Boolean).every((l) => l.startsWith('fleet:')));
     assert.ok(ok.stdout.includes('entry-4') && !ok.stdout.includes('SECRET') && !ok.stderr.includes('SECRET'));
     assert.equal(wire.calls.find((c) => c.name === 'inbox').args.session, 'cli');
+    assert.equal(JSON.parse(readFileSync(join(d, 's.json'), 'utf8')).next_seq, 4);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+for (const option of ['--state', '--session']) {
+  for (const [label, args] of [
+    ['missing value', ['--once', option]],
+    ['next option as value', [option, '--once']],
+    ['empty value', ['--once', option, '']],
+  ]) {
+    test(`command line: ${option} rejects ${label} before setup`, () => {
+      // No Wave credentials or address: a bad option must fail in argument parsing,
+      // not later in setup, and the script cannot contact a server or write state.
+      const bad = spawnSync(process.execPath, [SCRIPT, ...args],
+        { env: CLEAN, encoding: 'utf8', timeout: 5000 });
+      assert.equal(bad.status, 2, bad.stderr);
+      assert.equal(bad.stdout, `fleet: setup error: ${option} requires a value\n`);
+      assert.equal(bad.stderr, '');
+    });
+  }
+}
 
 test('invisible characters (tag block, U+061C, U+2060-2064, private use, unassigned) are removed; the cut is by code points', () => {
   const tag = String.fromCodePoint(0xe0041, 0xe0042, 0xe007f);

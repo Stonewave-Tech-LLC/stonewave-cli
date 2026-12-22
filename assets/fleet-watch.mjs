@@ -310,8 +310,12 @@ function parseArgs(argv, env) {
     else if (x === '--from-start') a.fromStart = true;
     else if (x === '--no-stream') a.stream = false;
     else if (x === '--interval') { const n = Number(argv[++i]); if (!(n >= 1 && n <= 3600)) throw new Error('--interval is seconds between 1 and 3600'); a.intervalMs = n * 1000; }
-    else if (x === '--session') a.session = argv[++i] ?? '';
-    else if (x === '--state') a.statePath = argv[++i] ?? '';
+    else if (x === '--session' || x === '--state') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error(`${x} requires a value`);
+      if (x === '--session') a.session = value;
+      else a.statePath = value;
+    }
     else if (x === '--help' || x === '-h') a.help = true;
     else throw new Error(`unknown option ${oneLine(x, 30)}`);
   }
