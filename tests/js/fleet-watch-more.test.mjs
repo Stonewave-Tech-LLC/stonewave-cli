@@ -209,6 +209,25 @@ test('command line: needs the address and the key (exit 2), prints no key, --hel
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test('command line: both help switches list every option and environment variable', () => {
+  // Public CLI contract: keep these names in sync with parseArgs and setupFrom.
+  const options = ['--once', '--interval', '--no-stream', '--session', '--state', '--from-start', '--help', '-h'];
+  const variables = ['WAVE_MCP_URL', 'WAVE_AGENT_KEY', 'WAVE_AGENT_KEY_FILE', 'FLEET_STREAM', 'FLEET_SESSION', 'FLEET_STATE'];
+  const run = (flag) => spawnSync(process.execPath, [SCRIPT, flag], { env: CLEAN, encoding: 'utf8', timeout: 5000 });
+  const long = run('--help'), short = run('-h');
+  for (const result of [long, short]) {
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+  }
+  assert.equal(short.stdout, long.stdout, 'both help switches show the same text without Wave setup');
+  // Only count options at the beginning of a help line (including comma-separated aliases).
+  const documented = new Set([...long.stdout.matchAll(/^[ \t]+(--[a-z-]+|-h)(?:,[ \t]*(--[a-z-]+|-h))?(?=\s|$)/gm)]
+    .flatMap((m) => m.slice(1).filter(Boolean)));
+  const envNames = new Set(long.stdout.match(/\b(?:WAVE|FLEET)_[A-Z_]+\b/g));
+  assert.deepEqual(options.filter((name) => !documented.has(name)), [], 'CLI options missing from help');
+  assert.deepEqual(variables.filter((name) => !envNames.has(name)), [], 'environment variables missing from help');
+});
+
 test('command line: script, key file and state path with spaces, umlauts and #', async () => {
   const d = mkdtempSync(join(tmpdir(), 'fleet watch Ä ö # '));
   try {

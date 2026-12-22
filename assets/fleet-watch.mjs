@@ -330,6 +330,7 @@ const HELP = `fleet-watch: prints one line ("fleet: ...") for each new thing add
   --session <name>   name of your session in Wave's log (default fleet-watch; or FLEET_SESSION)
   --state <file>     where it remembers what it told (default ~/.fleet-watch/<id>.json; or FLEET_STATE)
   --from-start       on the first start also print the older items (default: skip them)
+  --help, -h         print this help and exit
 The key comes from WAVE_AGENT_KEY, or from the file named by WAVE_AGENT_KEY_FILE, and is never printed.
 http:// is accepted for localhost only.`;
 
