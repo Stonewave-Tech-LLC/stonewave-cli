@@ -10,8 +10,10 @@
 //! The text of each service file comes from a pure function (tested on every OS); installing goes through [`Exec`].
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use super::dirs::{Dirs, Os, text};
 use super::exec::Exec;
@@ -300,7 +302,6 @@ pub fn prepare_log(dirs: &Dirs, agent: &str, acl: &Acl<'_>) -> io::Result<PathBu
     }
     let len = fs::metadata(&log)?.len();
     let bytes = if len > LOG_READ_MAX {
-        use std::io::{Read, Seek, SeekFrom};
         let mut f = fs::File::open(&log)?;
         f.seek(SeekFrom::Start(len - LOG_READ_MAX))?;
         let mut b = Vec::new();
@@ -324,6 +325,41 @@ pub fn prepare_log(dirs: &Dirs, agent: &str, acl: &Acl<'_>) -> io::Result<PathBu
         atomic_write(&log, body.as_bytes(), 0o600)?;
     }
     Ok(log)
+}
+
+// ------------------------------------------------------------------ can the service read?
+
+/// How much of the end of the wake log is searched for the reason.
+const LOG_TAIL: u64 = 64 * 1024;
+
+/// Where the wake script of an agent keeps what it told (`defaultStatePath` in `fleet-watch.mjs`; both sides pin the same example).
+pub fn watch_state_file(home: &Path, mcp_url: &str, agent_id: &str) -> PathBuf {
+    let sum = Sha256::digest(format!("{mcp_url}|{}", agent_id.to_ascii_lowercase()));
+    let name: String = sum[..8].iter().map(|b| format!("{b:02x}")).collect();
+    home.join(".fleet-watch").join(format!("{name}.json"))
+}
+
+/// `Some` when the last ask of the wake service for the inbox failed: the script then keeps `outage` in its state file and clears it
+/// when Wave answers again. The reason is the newest such line of the log, when there is one.
+pub fn inbox_outage(state_file: &Path, log: Option<&Path>) -> Option<Option<String>> {
+    let state: serde_json::Value = serde_json::from_slice(&fs::read(state_file).ok()?).ok()?;
+    (state["outage"].as_bool() == Some(true)).then(|| log.and_then(last_inbox_error))
+}
+
+fn last_inbox_error(log: &Path) -> Option<String> {
+    let mut f = fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL))).ok()?;
+    let mut bytes = Vec::new();
+    f.take(LOG_TAIL).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes).lines().rev().find_map(|l| {
+        // only the whole line the script writes: a line with an entry from Wave carries `|` and never matches
+        let why = l
+            .strip_prefix("fleet: cannot read the inbox: ")?
+            .strip_suffix(". Trying again; no news until it works.")?;
+        (why.chars().count() <= 80 && !why.contains('|') && !why.chars().any(char::is_control))
+            .then(|| scrub(why))
+    })
 }
 
 pub fn write_script(dirs: &Dirs) -> io::Result<PathBuf> {

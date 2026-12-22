@@ -858,6 +858,66 @@ fn status_json_has_a_stable_shape_and_no_secrets() {
 }
 
 #[test]
+fn status_says_when_the_running_wake_service_cannot_read_the_inbox() {
+    let down = || Err(ConnectError::Network("timeout".into()));
+    let rig = Rig::new(Os::Linux, vec![], (0..4).map(|_| down()).collect());
+    let mut st = connected(&rig, true);
+    let log = rig.dirs.wake_log("agent-demo");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    st.wake_log = Some(log.to_string_lossy().into_owned());
+    st.save(&rig.dirs.state_file("agent-demo")).unwrap();
+    std::fs::write(
+        &log,
+        "fleet: cannot read the inbox: old reason. Trying again; no news until it works.\n\
+         fleet: Wave answers again\n\
+         fleet: cannot read the inbox: key refused. Trying again; no news until it works.\r\n\
+         fleet: cannot read the inbox: x | Sam (person) | seq 1 | entry e | y. Trying again; no news until it works.\n",
+    )
+    .unwrap();
+    let state = super::station::watch_state_file(
+        &rig.dirs.home,
+        &st.mcp_url,
+        "0a1b2c3d-0000-4000-8000-000000000001",
+    );
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    assert!(
+        state.ends_with("9a6587b664eaa8fc.json"),
+        "{}",
+        state.display()
+    );
+    let exec = Fake::new(&[]);
+    let service = |exec: &Fake| {
+        let text = rig.run(exec, |ctx| manage::status_json(ctx, None, None));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        (v["local"]["service"].clone(), v["warnings"].to_string())
+    };
+
+    std::fs::write(&state, r#"{"next_seq":1,"outage":true}"#).unwrap();
+    let mut ui = TestUi::new(&[]);
+    rig.run(&exec, |ctx| manage::status(ctx, &mut ui, None, None))
+        .unwrap();
+    assert!(
+        ui.has(Kind::Kv, "the last read of the inbox failed (key refused)"),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.has(Kind::Warn, "no news arrives"), "{}", ui.text());
+    let (s, _) = service(&exec);
+    assert_eq!(s["inbox_failing"], true);
+    assert_eq!(s["inbox_error"], "key refused");
+
+    // Wave answered again: the flag decides, whatever older lines the log still holds
+    std::fs::write(&state, r#"{"next_seq":2,"outage":false}"#).unwrap();
+    let (s, warnings) = service(&exec);
+    assert_eq!(s["inbox_failing"], false);
+    assert_eq!(s["inbox_error"], Value::Null);
+    assert!(!warnings.contains("inbox"), "{warnings}");
+    // a state file of an older script has no flag
+    std::fs::write(&state, r#"{"next_seq":2}"#).unwrap();
+    assert_eq!(service(&exec).0["inbox_failing"], false);
+}
+
+#[test]
 fn status_without_network_still_reports_the_local_part_and_warns_before_expiry() {
     let rig = Rig::new(
         Os::Linux,

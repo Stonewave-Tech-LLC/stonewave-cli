@@ -212,6 +212,72 @@ test('errors: said once per outage with a short reason, again when it works; the
   assert.ok(bad.lines.every((l) => l.startsWith('fleet:')) && !bad.lines.join('').includes('SECRET'));
 });
 
+test('outage survives restart: durable recovery is said once, --once neither says nor clears it', async () => {
+  const recover = 'fleet: Wave answers again';
+  const first = opts({ fromStart: true });
+  wire.items = [item(7)];
+  await watch(first.o);
+  const statePath = first.o.statePath;
+  const durable = async () => {
+    const r = opts({ statePath, once: false, stopped: () => true });
+    assert.equal(await watch(r.o), 0);
+    return r.lines;
+  };
+  wire.mode = '401';
+  assert.match((await durable())[0], /^fleet: cannot read the inbox: key refused/);
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.deepEqual(saved, { next_seq: 7, tasks: [], stuck: [], fresh: false, outage: true });
+  wire.mode = 'ok';
+  const quiet = await once({ statePath });
+  assert.equal(quiet.code, 0);
+  assert.deepEqual(quiet.lines, []);
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).outage, true);
+  assert.equal((await durable()).filter((l) => l === recover).length, 1);
+  assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).outage, false);
+  assert.ok(!(await durable()).includes(recover));
+});
+
+test('outage on first start preserves baseline skipping across restart', async () => {
+  const first = opts({ once: false, stopped: () => true });
+  wire.mode = '503';
+  await watch(first.o);
+  const statePath = first.o.statePath;
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(saved.outage, true);
+  assert.equal(saved.fresh, true);
+  wire.mode = 'ok';
+  wire.items = [item(10)];
+  const restarted = opts({ statePath, once: false, stopped: () => true });
+  await watch(restarted.o);
+  assert.ok(restarted.lines.includes('fleet: 1 older item(s) in the inbox skipped on the first start (use --from-start to see them)'));
+  assert.ok(!restarted.lines.some((l) => l.includes('entry-10')));
+  assert.equal(restarted.lines.filter((l) => l === 'fleet: Wave answers again').length, 1);
+  const recovered = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(recovered.next_seq, 10);
+  assert.equal(recovered.fresh, false);
+  assert.equal(recovered.outage, false);
+});
+
+test('a failing --once does not create a durable outage', async () => {
+  wire.mode = '401';
+  const r = opts({});
+  assert.equal(await watch(r.o), 1);
+  assert.ok(!existsSync(r.o.statePath));
+  wire.mode = 'ok';
+  const durable = opts({ once: false, stopped: () => true, statePath: r.o.statePath });
+  await watch(durable.o);
+  assert.ok(!durable.lines.includes('fleet: Wave answers again'));
+});
+
+test('legacy saved cursor without outage fields resumes without a recovery line', async () => {
+  const r = opts({ once: false, stopped: () => true });
+  writeFileSync(r.o.statePath, JSON.stringify({ next_seq: 20, tasks: [], stuck: [] }));
+  wire.items = [item(20), item(21)];
+  assert.equal(await watch(r.o), 0);
+  assert.deepEqual(r.lines, [`fleet: ${NOTICE}`, 'fleet: ops | Sam (person) | seq 21 | entry entry-21 | message 21']);
+  assert.deepEqual(JSON.parse(readFileSync(r.o.statePath, 'utf8')), { next_seq: 21, tasks: [], stuck: [], fresh: false, outage: false });
+});
+
 test('a redirect is an error: the key is not sent on to another address', async () => {
   wire.mode = 'redirect'; wire.redirected = false;
   const r = await once({});
@@ -766,4 +832,10 @@ test('a refusal shows the code only when it looks like one of Wave; anything els
     assert.match(said, /refused: error\./, String(odd));
     noPartOfKey(said);
   }
+});
+
+// `stonewave agent status` finds this file from Rust (watch_state_file in src/agent/station.rs): both sides pin the same example.
+test('the state file name is the one agent status reads', () => {
+  const path = defaultStatePath('https://wave.test/mcp', 'wak_0a1b2c3d-0000-4000-8000-000000000001_x');
+  assert.ok(path.replaceAll('\\', '/').endsWith('/.fleet-watch/9a6587b664eaa8fc.json'), path);
 });
