@@ -30,6 +30,7 @@ before(async () => {
       if (req.method === 'GET' && req.url === '/mcp/stream') {         // the doorbell of Wave: one SSE line that stays open
         wire.streamKeys.push(req.headers.authorization);
         if (wire.stream === 'down') return req.socket.destroy();
+        if (wire.stream === 'no-headers') { wire.streams.push(res); return; }
         if (wire.stream === '404') { res.writeHead(404, { 'content-type': 'application/json' }); return res.end('{}'); }
         if (wire.stream === 'redirect') { res.writeHead(302, { location: url.replace('/mcp', '/elsewhere') }); return res.end(); }
         if (wire.stream === '401') { res.writeHead(401); return res.end(); }
@@ -73,7 +74,10 @@ before(async () => {
       if (name === 'inbox') {
         const mine = wire.items.filter((i) => i.seq > a.since_seq).slice(0, a.limit);
         if (mine.some((i) => i.huge)) return reply({ error: { code: 'result_too_large' } }, true);          // the answer would be over the limit of the MCP endpoint
-        return reply({ notice: NOTICE, items: mine, tasks: wire.tasks, stuck: wire.stuck, next_seq: mine.length ? mine[mine.length - 1].seq : a.since_seq });
+        // A cursor that does not advance can make a full-page loop run forever.
+        // Return a normal answer after two malformed ones to bound the red test.
+        const stalled = wire.mode === 'stalled-cursor' && wire.calls.filter((c) => c.name === 'inbox').length <= 2;
+        return reply({ notice: NOTICE, items: mine, tasks: wire.tasks, stuck: wire.stuck, next_seq: stalled ? a.since_seq : mine.length ? mine[mine.length - 1].seq : a.since_seq });
       }
       reply({ error: { code: wire.code ?? 'nope' } }, true);
     });
@@ -196,6 +200,23 @@ test('paging: more than one page of news is read completely and in order', async
   assert.deepEqual(seqs, Array.from({ length: 120 }, (_, i) => i + 1));
   assert.equal(wire.calls.filter((c) => c.name === 'inbox').length, 3);
 });
+
+for (const count of [1, 50]) {
+  test(`paging: a non-advancing cursor with ${count} item(s) is refused without printing or saving them`, async () => {
+    wire.items = Array.from({ length: count }, (_, i) => item(i + 1));
+    wire.mode = 'stalled-cursor';
+    const r = opts({ fromStart: true });
+    assert.equal(await watch(r.o), 1);
+    assert.deepEqual(r.lines, ['fleet: cannot read the inbox: inbox cursor did not advance.']);
+    assert.equal(wire.calls.filter((c) => c.name === 'inbox').length, 1, 'no repeat request with the same cursor');
+    assert.ok(!existsSync(r.o.statePath));
+    wire.mode = 'ok';
+    const recovered = await once({ statePath: r.o.statePath, fromStart: true });
+    assert.equal(recovered.code, 0);
+    assert.deepEqual(recovered.lines.filter((l) => l.includes('| entry ')).map((l) => Number(/seq (\d+)/.exec(l)[1])),
+      Array.from({ length: count }, (_, i) => i + 1));
+  });
+}
 
 test('errors: said once per outage with a short reason, again when it works; the key is in no line, also on 401; --once exits 1', async () => {
   const r = opts({ once: false }); let n = 0;
@@ -342,6 +363,7 @@ const assertCheck = (r, status, expected) => {
 
 for (const [label, mode, stream, streamEnv, status, inbox, live] of [
   ['healthy', 'ok', 'ok', 'on', 0, 'Wave reachable, key accepted', 'available'],
+  ['oversized entry', 'ok', 'ok', 'on', 0, 'Wave reachable, key accepted; oversized entry will be skipped by the watcher', 'available'],
   ['key refused', '401', 'ok', 'on', 1, 'key refused (401)', 'not checked (inbox failed)'],
   ['unreachable', 'down', 'ok', 'on', 1, 'cannot reach Wave', 'not checked (inbox failed)'],
   ['missing live endpoint', 'ok', '404', 'on', 1, 'Wave reachable, key accepted', 'not available (polling fallback)'],
@@ -357,7 +379,7 @@ for (const [label, mode, stream, streamEnv, status, inbox, live] of [
     utimesSync(path, 1_600_000_000, 1_600_000_000);
     const before = statSync(path);
     wire.mode = mode; wire.stream = stream;
-    wire.items = [item(8, { title: 'Private title', body: KEY })];
+    wire.items = [item(8, { title: 'Private title', body: KEY, huge: label === 'oversized entry' })];
     const r = await runCheck(path, { FLEET_STREAM: streamEnv });
     assertCheck(r, status, ['setup: address and key present', `inbox: ${inbox}`, `live: ${live}`,
       'state: readable and writable (access check); cursor=7, outage=true']);
@@ -852,6 +874,21 @@ for (const [label, stream, override, expectStream] of [
     }
   });
 }
+
+test('fallback: an SSE request that never sends headers is timed out and retried', async () => {
+  wire.stream = 'no-headers';
+  const w = live({ intervalMs: 60, streamIdleMs: 200, streamBackoffMs: 20 });
+  try {
+    await until(() => wire.streamKeys.length === 1);
+    const hung = wire.streams[0];
+    wire.items.push(item(70));
+    await until(() => w.lines.some((l) => l.includes('entry-70')));
+    wire.stream = 'ok';
+    await until(() => wire.streams.some((r) => r !== hung && r.headersSent && !r.destroyed)); // reconnect without server closing the first socket
+    assert.ok(hung.destroyed || hung.closed, 'the hung request was aborted');
+    assert.ok(wire.streamKeys.length >= 2, 'the service tries the live endpoint again');
+  } finally { await w.stop(); }
+});
 
 test('a line that has only headers (a proxy holds the body back) is not up: polling goes on at the interval', async () => {
   wire.stream = 'silent';

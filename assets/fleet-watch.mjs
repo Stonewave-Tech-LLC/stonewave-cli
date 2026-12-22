@@ -178,12 +178,16 @@ export async function cycle(o, st) {
   for (;;) {
     const { data, limit } = await inboxPage(o, st, say);
     last = data;
+    const items = Array.isArray(data.items) ? data.items : [];
+    // Without progress this page would be emitted again on the next poll,
+    // or loop forever for a full page. Wait for a consistent answer instead.
+    if (items.length && (!Number.isSafeInteger(data.next_seq) || data.next_seq <= st.next_seq))
+      throw new Error('inbox cursor did not advance');
     if (!o.noticeShown && typeof data.notice === 'string') {
       const line = `${PREFIX} ${oneLine(data.notice, 200)}`;
       if (o.once) pendingNotice = line; else say(line);
       o.noticeShown = true;
     }
-    const items = Array.isArray(data.items) ? data.items : [];
     if (items.some((it) => !o.rooms.has(it.room_id)) && rooms++ < ROOMS_REFRESH_MAX) await roomNames(o).catch(() => {});
     for (const it of items) { if (baseline) skipped++; else say(itemLine(o, it)); }
     if (Number.isSafeInteger(data.next_seq) && data.next_seq > st.next_seq) st.next_seq = data.next_seq;
@@ -247,6 +251,7 @@ async function runStream(o, w) {
     const arm = () => { clearTimeout(idle); idle = setTimeout(() => ac.abort(), o.streamIdleMs ?? 70_000); idle.unref?.(); };
     let long = false;
     try {
+      arm(); // also bound the wait for HTTP headers, not only the body
       const res = await o.fetch(url, { headers: { authorization: `Bearer ${o.key}`, accept: 'text/event-stream' }, redirect: 'error', signal: ac.signal });
       if (res.status === 404 || res.status === 405) { await res.body?.cancel?.(); await pause(o.streamMissingMs ?? 600_000); continue; }
       if (res.status !== 200 || !res.body) { await res.body?.cancel?.(); throw new Error('refused'); }
@@ -387,11 +392,17 @@ async function check(o) {
     inboxOk = true;
     say('inbox', 'Wave reachable, key accepted');
   } catch (e) {
-    // Only fixed diagnoses, never echo a response, URL, key, path or thrown message.
-    const reason = ['key refused (401)', 'key not allowed (403)', 'agent or company paused (423)', 'cannot reach Wave',
-      'no answer in time', 'Wave answered with a redirect (not followed)', 'too many calls (429)', 'Wave is busy (503)'].includes(e?.message)
-      ? e.message : 'inbox read failed';
-    say('inbox', reason);
+    if (e?.code === 'result_too_large') {
+      // The authenticated inbox answered; the normal watcher handles oversized entries.
+      inboxOk = true;
+      say('inbox', 'Wave reachable, key accepted; oversized entry will be skipped by the watcher');
+    } else {
+      // Only fixed diagnoses, never echo a response, URL, key, path or thrown message.
+      const reason = ['key refused (401)', 'key not allowed (403)', 'agent or company paused (423)', 'cannot reach Wave',
+        'no answer in time', 'Wave answered with a redirect (not followed)', 'too many calls (429)', 'Wave is busy (503)'].includes(e?.message)
+        ? e.message : 'inbox read failed';
+      say('inbox', reason);
+    }
   }
   const live = !o.stream ? { ok: true, text: 'disabled (polling)' }
     : !inboxOk ? { ok: false, text: 'not checked (inbox failed)' } : await checkStream(o);
