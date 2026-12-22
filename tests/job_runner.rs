@@ -257,6 +257,8 @@ fn runner_command(home: &Home, url: &str, extra: Value, args: &[&str]) -> Comman
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fleet/job-runner.ps1");
     let mut c = Command::new("powershell");
     common::offline(&mut c);
+    // PowerShell keeps a cache below the profile; with a made-up profile it would land in the current folder
+    c.current_dir(&home.dir);
     c.args([
         "-NoProfile",
         "-NonInteractive",
