@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -308,7 +308,7 @@ test('command line: needs the address and the key (exit 2), prints no key, --hel
 
 test('command line: both help switches list every option and environment variable', () => {
   // Public CLI contract: keep these names in sync with parseArgs and setupFrom.
-  const options = ['--once', '--interval', '--no-stream', '--session', '--state', '--from-start', '--help', '-h'];
+  const options = ['--once', '--check', '--interval', '--no-stream', '--session', '--state', '--from-start', '--help', '-h'];
   const variables = ['WAVE_MCP_URL', 'WAVE_AGENT_KEY', 'WAVE_AGENT_KEY_FILE', 'FLEET_STREAM', 'FLEET_SESSION', 'FLEET_STATE'];
   const run = (flag) => spawnSync(process.execPath, [SCRIPT, flag], { env: CLEAN, encoding: 'utf8', timeout: 5000 });
   const long = run('--help'), short = run('-h');
@@ -323,6 +323,80 @@ test('command line: both help switches list every option and environment variabl
   const envNames = new Set(long.stdout.match(/\b(?:WAVE|FLEET)_[A-Z_]+\b/g));
   assert.deepEqual(options.filter((name) => !documented.has(name)), [], 'CLI options missing from help');
   assert.deepEqual(variables.filter((name) => !envNames.has(name)), [], 'environment variables missing from help');
+});
+
+// Diagnostic uses real child processes and the local Wave stub; no production state.
+const runCheck = (statePath, extraEnv = {}, extraArgs = []) => new Promise((resolve) => {
+  const d = dirname(statePath);
+  execFile(process.execPath, [SCRIPT, '--check', '--state', statePath, ...extraArgs], {
+    env: { ...CLEAN, HOME: d, USERPROFILE: d, WAVE_MCP_URL: url, WAVE_AGENT_KEY: KEY, ...extraEnv },
+    encoding: 'utf8', timeout: 12_000,
+  }, (err, stdout, stderr) => resolve({ status: err ? err.code : 0, stdout, stderr }));
+});
+const assertCheck = (r, status, expected) => {
+  assert.equal(r.status, status);
+  assert.equal(r.stderr, '');
+  noPartOfKey(r.stdout);
+  assert.deepEqual(r.stdout.trimEnd().split(/\r?\n/), expected.map((line) => `fleet: check ${line}`));
+};
+
+for (const [label, mode, stream, streamEnv, status, inbox, live] of [
+  ['healthy', 'ok', 'ok', 'on', 0, 'Wave reachable, key accepted', 'available'],
+  ['key refused', '401', 'ok', 'on', 1, 'key refused (401)', 'not checked (inbox failed)'],
+  ['unreachable', 'down', 'ok', 'on', 1, 'cannot reach Wave', 'not checked (inbox failed)'],
+  ['missing live endpoint', 'ok', '404', 'on', 1, 'Wave reachable, key accepted', 'not available (polling fallback)'],
+  ['disabled live endpoint', 'ok', 'ok', 'off', 0, 'Wave reachable, key accepted', 'disabled (polling)'],
+  ['silent live endpoint', 'ok', 'silent', 'on', 1, 'Wave reachable, key accepted', 'no live response (polling fallback)'],
+  ['hostile inbox response', 'not-json', 'ok', 'on', 1, 'inbox read failed', 'not checked (inbox failed)'],
+  ['redirected live endpoint', 'ok', 'redirect', 'on', 1, 'Wave reachable, key accepted', 'no live response (polling fallback)'],
+]) {
+  test(`check: ${label}`, async () => {
+    dir = mkdtempSync(join(tmpdir(), 'fleet-watch-check-'));
+    const path = join(dir, 'state.json'), original = '{"next_seq":7,"tasks":[],"stuck":[],"outage":true}\n';
+    writeFileSync(path, original);
+    utimesSync(path, 1_600_000_000, 1_600_000_000);
+    const before = statSync(path);
+    wire.mode = mode; wire.stream = stream;
+    wire.items = [item(8, { title: 'Private title', body: KEY })];
+    const r = await runCheck(path, { FLEET_STREAM: streamEnv });
+    assertCheck(r, status, ['setup: address and key present', `inbox: ${inbox}`, `live: ${live}`,
+      'state: readable and writable (access check); cursor=7, outage=true']);
+    assert.equal(readFileSync(path, 'utf8'), original);
+    assert.equal(statSync(path).mtimeMs, before.mtimeMs, 'the state file was not rewritten');
+    assert.deepEqual(readdirSync(dir), ['state.json']);
+    assert.equal(wire.keysSeen.length, 1, 'no retries or other requests');
+    assert.equal(wire.streamKeys.length, mode === 'ok' && streamEnv === 'on' ? 1 : 0);
+    assert.equal(wire.elsewhere, 0, 'never follows the redirect');
+    assert.ok(wire.calls.every((c) => c.name === 'inbox' && c.args.limit === 1 && c.args.since_seq === 7), 'only read at the saved cursor; no acknowledgments');
+    if (wire.streams.length) {
+      await until(() => wire.streams.every((r) => r.destroyed || r.closed));
+    }
+  });
+}
+
+test('check: corrupt state stays byte-identical and is not renamed', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'fleet-watch-check-'));
+  const path = join(dir, 'state.json'), original = `not JSON: ${KEY}`;
+  writeFileSync(path, original);
+  const r = await runCheck(path, { FLEET_STREAM: 'off' });
+  assertCheck(r, 1, ['setup: address and key present', 'inbox: Wave reachable, key accepted', 'live: disabled (polling)', 'state: invalid JSON']);
+  assert.equal(readFileSync(path, 'utf8'), original);
+  assert.deepEqual(readdirSync(dir), ['state.json']);
+});
+
+test('check: fresh state and missing parent stay absent; invalid setup never contacts Wave', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'fleet-watch-check-'));
+  const path = join(dir, 'missing', 'state.json');
+  const r = await runCheck(path, { FLEET_STREAM: 'off' });
+  assertCheck(r, 0, ['setup: address and key present', 'inbox: Wave reachable, key accepted', 'live: disabled (polling)',
+    'state: not initialized; parent writable; cursor=none, outage=unknown']);
+  assert.deepEqual(readdirSync(dir), []);
+  const bad = await runCheck(path, { WAVE_AGENT_KEY: '' });
+  assertCheck(bad, 2, ['setup: set WAVE_AGENT_KEY (the key of your agent) or WAVE_AGENT_KEY_FILE (a file that holds it)']);
+  const arg = await runCheck(path, {}, [KEY]);
+  assertCheck(arg, 2, ['setup: invalid options']);
+  assert.equal(wire.keysSeen.length, 1, 'only healthy setup contacted Wave');
+  assert.deepEqual(readdirSync(dir), []);
 });
 
 test('command line: script, key file and state path with spaces, umlauts and #', async () => {

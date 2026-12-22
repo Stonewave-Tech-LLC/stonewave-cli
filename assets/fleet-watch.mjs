@@ -15,7 +15,7 @@
 // What it remembers (next number, tasks already told) goes into a small file, so a restart prints nothing twice.
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, statSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -325,11 +325,87 @@ export async function watch(o) {
   }
 }
 
+/** Inspect without loadState (which may rename a corrupt file) or saveState. */
+function checkState(path) {
+  const { R_OK, W_OK, X_OK } = constants;
+  try {
+    let file;
+    try { file = statSync(path); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    if (!file) {
+      // The first successful watch creates the directory and file; check the
+      // nearest existing parent without creating anything in this command.
+      let parent = dirname(path);
+      for (;;) {
+        try {
+          if (!statSync(parent).isDirectory()) throw new Error('not a directory');
+          accessSync(parent, W_OK | X_OK);
+          return { ok: true, text: 'not initialized; parent writable; cursor=none, outage=unknown' };
+        } catch (e) {
+          if (e.code !== 'ENOENT' || dirname(parent) === parent) throw e;
+          parent = dirname(parent);
+        }
+      }
+    }
+    if (!file.isFile()) return { ok: false, text: 'not a regular file' };
+    let state;
+    try { state = JSON.parse(readFileSync(path, 'utf8')); }
+    catch (e) { return { ok: false, text: e instanceof SyntaxError ? 'invalid JSON' : 'not readable' }; }
+    if (!Number.isSafeInteger(state?.next_seq) || state.next_seq < 0
+      || (state.outage !== undefined && typeof state.outage !== 'boolean')) return { ok: false, text: 'invalid state' };
+    const detail = `cursor=${state.next_seq}, outage=${state.outage === true}`;
+    try { accessSync(path, R_OK | W_OK); accessSync(dirname(path), W_OK | X_OK); }
+    catch { return { ok: false, text: `readable, not writable; ${detail}`, cursor: state.next_seq }; }
+    return { ok: true, text: `readable and writable (access check); ${detail}`, cursor: state.next_seq };
+  } catch { return { ok: false, text: 'not accessible or parent not writable' }; }
+}
+
+async function checkStream(o) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 5000); // also bounds a proxy that sends headers but no body
+  try {
+    const res = await o.fetch(streamUrlOf(o.url), {
+      headers: { authorization: `Bearer ${o.key}`, accept: 'text/event-stream' }, redirect: 'error', signal: ac.signal,
+    });
+    if (res.status === 404 || res.status === 405) return { ok: false, text: 'not available (polling fallback)' };
+    if (res.status !== 200 || !res.body || !/^text\/event-stream(?:;|$)/i.test(res.headers.get('content-type') ?? ''))
+      return { ok: false, text: `not available (HTTP ${res.status}; polling fallback)` };
+    const { value, done } = await res.body.getReader().read();
+    return !done && value?.length ? { ok: true, text: 'available' } : { ok: false, text: 'closed before first bytes (polling fallback)' };
+  } catch { return { ok: false, text: 'no live response (polling fallback)' }; }
+  finally { clearTimeout(timer); ac.abort(); }
+}
+
+/** One finite diagnostic, never prints server content or advances the state. */
+async function check(o) {
+  const say = (part, text) => console.log(`${PREFIX} check ${part}: ${text}`);
+  say('setup', 'address and key present');
+  const state = checkState(o.statePath);
+  let inboxOk = false;
+  try {
+    const data = await callTool(o, 'inbox', { since_seq: state.cursor ?? 0, limit: 1 });
+    if (!Array.isArray(data?.items)) throw new Error('invalid inbox');
+    inboxOk = true;
+    say('inbox', 'Wave reachable, key accepted');
+  } catch (e) {
+    // Only fixed diagnoses, never echo a response, URL, key, path or thrown message.
+    const reason = ['key refused (401)', 'key not allowed (403)', 'agent or company paused (423)', 'cannot reach Wave',
+      'no answer in time', 'Wave answered with a redirect (not followed)', 'too many calls (429)', 'Wave is busy (503)'].includes(e?.message)
+      ? e.message : 'inbox read failed';
+    say('inbox', reason);
+  }
+  const live = !o.stream ? { ok: true, text: 'disabled (polling)' }
+    : !inboxOk ? { ok: false, text: 'not checked (inbox failed)' } : await checkStream(o);
+  say('live', live.text);
+  say('state', state.text);
+  return inboxOk && live.ok && state.ok ? 0 : 1;
+}
+
 function parseArgs(argv, env) {
   const a = { once: false, fromStart: false, intervalMs: 20_000, session: env.FLEET_SESSION || 'fleet-watch', statePath: env.FLEET_STATE || null, stream: !['off', 'no', '0'].includes((env.FLEET_STREAM ?? '').toLowerCase()) };
   for (let i = 0; i < argv.length; i++) {
     const x = argv[i];
     if (x === '--once') a.once = true;
+    else if (x === '--check') a.check = true;
     else if (x === '--from-start') a.fromStart = true;
     else if (x === '--no-stream') a.stream = false;
     else if (x === '--interval') { const n = Number(argv[++i]); if (!(n >= 1 && n <= 3600)) throw new Error('--interval is seconds between 1 and 3600'); a.intervalMs = n * 1000; }
@@ -348,6 +424,7 @@ function parseArgs(argv, env) {
 const HELP = `fleet-watch: prints one line ("fleet: ...") for each new thing addressed to your agent in Wave.
   WAVE_MCP_URL=https://<wave-api host>/mcp  WAVE_AGENT_KEY=wak_...  node fleet-watch.mjs [options]
   --once             ask once and exit (0 = ok, 1 = could not read, 2 = setup error)
+  --check            diagnose setup, inbox, live line and state without writing (0 = ok, 1 = failed, 2 = setup error)
   --interval <s>     seconds between asks while the live line is down (default 20)
   --no-stream        do not hold the live line to Wave (also FLEET_STREAM=off); ask every --interval seconds as before
   --session <name>   name of your session in Wave's log (default fleet-watch; or FLEET_SESSION)
@@ -377,10 +454,17 @@ async function main() {
   // setup errors go to STDOUT as a "fleet:" line: a Monitor or a loop that only reads stdout must hear about them (and the exit code is 2)
   const setupError = (msg) => { console.log(`${PREFIX} setup error: ${oneLine(msg, 200)}`); return 2; };
   let a;
-  try { a = parseArgs(process.argv.slice(2), process.env); } catch (e) { return setupError(e.message); }
+  const args = process.argv.slice(2);
+  try { a = parseArgs(args, process.env); }
+  catch (e) { if (args.includes('--check')) { console.log(`${PREFIX} check setup: invalid options`); return 2; } return setupError(e.message); }
   if (a.help) { console.log(HELP); return 0; }
   const s = setupFrom(process.env);
-  if (s.error) return setupError(s.error);
+  if (s.error) {
+    if (a.check) { console.log(`${PREFIX} check setup: ${s.error}`); return 2; }
+    return setupError(s.error);
+  }
+  if (a.check) return check({ ...s, rpc: 0, fetch: globalThis.fetch, session: a.session, stream: a.stream,
+    statePath: a.statePath || defaultStatePath(s.url, s.key), timeoutMs: 5000 });
   let stop = false;
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stop = true; process.exit(0); });
   return watch({ url: s.url, key: s.key, session: a.session, once: a.once, stream: a.stream, fromStart: a.fromStart, intervalMs: a.intervalMs, statePath: a.statePath || defaultStatePath(s.url, s.key), stopped: () => stop });
