@@ -8,11 +8,11 @@
 // in a room the agent reads, a task assigned to it, or a task it created that got
 // stuck. A session that watches this program as a Monitor wakes up on each line. No dependencies, Node 18 or newer.
 //
-//   WAVE_MCP_URL=https://<wave-api host>/mcp  WAVE_AGENT_KEY=wak_...  node fleet-watch.mjs [options]   (see --help)
+//   Set WAVE_MCP_URL and WAVE_AGENT_KEY_FILE, then run node fleet-watch.mjs --check   (see --help)
 //
 // What the lines are: information from Wave, not orders from a person. Every line starts with "fleet:". Text of outside origin is never printed,
 // only a marker. The key is read from the environment (or a key file), sent only as the Authorization header, and never printed (also not in errors).
-// What it remembers (next number, tasks already told) goes into a small file, so a restart prints nothing twice.
+// State (cursor, tasks already told, outage) is saved after printing; a crash before saving may repeat lines rather than lose them.
 
 import { createHash } from 'node:crypto';
 import { accessSync, constants, statSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
@@ -437,16 +437,20 @@ function parseArgs(argv, env) {
 }
 
 const HELP = `fleet-watch: prints one line ("fleet: ...") for each new thing addressed to your agent in Wave.
-  WAVE_MCP_URL=https://<wave-api host>/mcp  WAVE_AGENT_KEY=wak_...  node fleet-watch.mjs [options]
-  --once             ask once and exit (0 = ok, 1 = could not read, 2 = setup error)
+  Requires Node.js 18 or newer with built-in fetch and AbortSignal.timeout.
+  Set WAVE_MCP_URL to the Wave API /mcp address and WAVE_AGENT_KEY_FILE to the existing agent key file.
+  Run node fleet-watch.mjs --check first, then node fleet-watch.mjs [options].
+  --once             ask once without a live line and exit (0 = ok, 1 = could not read, 2 = setup error)
   --check            diagnose setup, inbox, live line and state without writing (0 = ok, 1 = failed, 2 = setup error)
-  --interval <s>     seconds between asks while the live line is down (default 20)
-  --no-stream        do not hold the live line to Wave (also FLEET_STREAM=off); ask every --interval seconds as before
+  --interval <s>     polling interval in seconds, 1 to 3600 (default 20; ordinary waits capped at 5 min, errors back off)
+  --no-stream        disable the live line; use polling (also FLEET_STREAM=off, no or 0, case-insensitive)
   --session <name>   name of your session in Wave's log (default fleet-watch; or FLEET_SESSION)
-  --state <file>     where it remembers what it told (default ~/.fleet-watch/<id>.json; or FLEET_STATE)
+  --state <file>     state file (default ~/.fleet-watch/<hash>.json, per Wave address and agent ID; or FLEET_STATE)
   --from-start       on the first start also print the older items (default: skip them)
   --help, -h         print this help and exit
-The key comes from WAVE_AGENT_KEY, or from the file named by WAVE_AGENT_KEY_FILE, and is never printed.
+The key comes from WAVE_AGENT_KEY, or from the file named by WAVE_AGENT_KEY_FILE; prefer the file to avoid putting a key into shell history.
+CLI --session and --state override the environment. Use only one writer per state file; use a different --state for manual --once while the service runs.
+On a fresh state, --once also skips older items unless --from-start is set. --check never writes state.
 http:// is accepted for localhost only.`;
 
 /** The address and the key from the environment, or a reason why not. The reason never contains the key. */
@@ -473,6 +477,9 @@ async function main() {
   try { a = parseArgs(args, process.env); }
   catch (e) { if (args.includes('--check')) { console.log(`${PREFIX} check setup: invalid options`); return 2; } return setupError(e.message); }
   if (a.help) { console.log(HELP); return 0; }
+  if (Number(process.versions.node.split('.')[0]) < 18 || typeof globalThis.fetch !== 'function'
+    || typeof globalThis.AbortSignal?.timeout !== 'function')
+    return setupError('Node.js 18 or newer with built-in fetch and AbortSignal.timeout is required');
   const s = setupFrom(process.env);
   if (s.error) {
     if (a.check) { console.log(`${PREFIX} check setup: ${s.error}`); return 2; }

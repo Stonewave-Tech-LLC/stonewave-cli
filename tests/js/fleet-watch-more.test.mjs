@@ -327,6 +327,28 @@ test('command line: needs the address and the key (exit 2), prints no key, --hel
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
+test('command line: missing Node runtime APIs fail immediately including --check', () => {
+  dir = mkdtempSync(join(tmpdir(), 'fleet-watch-old-node-'));
+  const preload = join(dir, 'old-node.cjs'), state = join(dir, 'state.json');
+  const env = { ...CLEAN, HOME: dir, USERPROFILE: dir, WAVE_MCP_URL: url, WAVE_AGENT_KEY: KEY };
+  for (const disabled of ['delete globalThis.fetch;', 'delete AbortSignal.timeout;']) {
+    writeFileSync(preload, disabled);
+    for (const args of [[], ['--once'], ['--check']]) {
+      const r = spawnSync(process.execPath, ['--require', preload, SCRIPT, '--state', state, ...args],
+        { env, encoding: 'utf8', timeout: 3000 });
+      assert.equal(r.status, 2, `${disabled} ${args}: ${r.error?.code ?? r.stdout}`);
+      assert.match(r.stdout, /^fleet: setup error: Node\.js 18 or newer/);
+      assert.equal(r.stderr, '');
+      noPartOfKey(r.stdout);
+      assert.ok(!existsSync(state), 'unsupported runtime must not touch state');
+    }
+    const help = spawnSync(process.execPath, ['--require', preload, SCRIPT, '--help'], { env, encoding: 'utf8', timeout: 3000 });
+    assert.equal(help.status, 0, 'help remains available on an unsupported runtime');
+    assert.match(help.stdout, /--check/);
+  }
+  assert.equal(wire.keysSeen.length, 0, 'unsupported runtime never contacted Wave');
+});
+
 test('command line: both help switches list every option and environment variable', () => {
   // Public CLI contract: keep these names in sync with parseArgs and setupFrom.
   const options = ['--once', '--check', '--interval', '--no-stream', '--session', '--state', '--from-start', '--help', '-h'];
@@ -395,6 +417,28 @@ for (const [label, mode, stream, streamEnv, status, inbox, live] of [
     }
   });
 }
+
+test('manual setup: key file, check, then a separate first read', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'fleet-watch-manual-'));
+  const keyFile = join(dir, 'agent.key'), state = join(dir, 'manual-state.json');
+  writeFileSync(keyFile, KEY + '\n');
+  wire.items = [item(8)];
+  const env = { ...CLEAN, HOME: dir, USERPROFILE: dir, WAVE_MCP_URL: url, WAVE_AGENT_KEY_FILE: keyFile };
+  const run = (args) => new Promise((resolve) => execFile(process.execPath, [SCRIPT, ...args],
+    { env, cwd: dir, encoding: 'utf8', timeout: 12_000 }, (err, stdout, stderr) => resolve({ status: err ? err.code : 0, stdout, stderr })));
+  const checked = await run(['--check']);
+  assertCheck(checked, 0, ['setup: address and key present', 'inbox: Wave reachable, key accepted', 'live: available',
+    'state: not initialized; parent writable; cursor=none, outage=unknown']);
+  assert.deepEqual(readdirSync(dir), ['agent.key']);
+  const first = await run(['--once', '--from-start', '--state', './manual-state.json']);
+  assert.equal(first.status, 0);
+  assert.equal(first.stderr, '');
+  assert.match(first.stdout, /entry entry-8/);
+  noPartOfKey(first.stdout);
+  assert.equal(JSON.parse(readFileSync(state, 'utf8')).next_seq, 8);
+  assert.equal(readFileSync(keyFile, 'utf8'), KEY + '\n');
+  assert.equal(wire.streamKeys.length, 1, '--once does not open a live line');
+});
 
 test('check: corrupt state stays byte-identical and is not renamed', async () => {
   dir = mkdtempSync(join(tmpdir(), 'fleet-watch-check-'));
