@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -207,6 +207,35 @@ test('command line: needs the address and the key (exit 2), prints no key, --hel
     assert.equal(wire.calls.find((c) => c.name === 'inbox').args.session, 'cli');
     assert.equal(JSON.parse(readFileSync(join(d, 's.json'), 'utf8')).next_seq, 4);
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('command line: script, key file and state path with spaces, umlauts and #', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'fleet watch Ä ö # '));
+  try {
+    const script = join(d, 'wake ü #.mjs');
+    const keyFile = join(d, 'key ä #.txt');
+    const state = join(d, 'state ö #.json');
+    copyFileSync(SCRIPT, script);
+    writeFileSync(keyFile, `${KEY}\n`, { mode: 0o600 });
+    wire.items = [item(101)];
+    // The executable path, key file and state file are all real filesystem paths,
+    // not encoded URLs. No shell is involved, and no real key file can get in.
+    const r = await new Promise((resolve) => execFile(process.execPath,
+      [script, '--once', '--from-start', '--state', state], {
+        cwd: d, env: { ...CLEAN, HOME: d, USERPROFILE: d, WAVE_MCP_URL: url, WAVE_AGENT_KEY_FILE: keyFile },
+        encoding: 'utf8', timeout: 10_000,
+      }, (err, stdout, stderr) => resolve({ status: err ? err.code : 0, stdout, stderr })));
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trimEnd().split(/\r?\n/), [
+      `fleet: ${NOTICE}`,
+      'fleet: ops | Sam (person) | seq 101 | entry entry-101 | message 101',
+    ], 'the copied script must actually run, not just exit successfully');
+    assert.equal(r.stderr, '');
+    assert.equal(JSON.parse(readFileSync(state, 'utf8')).next_seq, 101);
+    assert.ok(wire.keysSeen.length > 0 && wire.keysSeen.every((k) => k === `Bearer ${KEY}`));
+    noPartOfKey(r.stdout + r.stderr);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+  assert.ok(!existsSync(d), 'the temporary directory was removed');
 });
 
 for (const option of ['--state', '--session']) {
