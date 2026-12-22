@@ -319,16 +319,22 @@ test('fallback: no doorbell on this Wave (404) keeps polling as before; nothing 
 });
 
 test('fallback: while the line is down it polls at the interval, and when it is back the rings work again', async () => {
-  const w = live({ intervalMs: 80, streamBackoffMs: 150 });
+  const w = live({ intervalMs: 80, streamBackoffMs: 150, safetyMs: 7000 });
   try {
     await until(() => wire.streams.length === 1);
+    await until(() => wire.calls.filter((c) => c.name === 'inbox').length >= 2);                // the stream's initial wake was consumed
     wire.stream = 'down'; for (const r of wire.streams.splice(0)) r.destroy();                 // the line breaks
     wire.items.push(item(41));
-    await until(() => w.lines.some((l) => l.includes('entry-41')));                              // found by polling while it is down
+    await until(() => w.lines.some((l) => l.includes('entry-41')));                              // the disconnect wake alone may find this
+    await until(() => wire.streamKeys.length >= 2);                                            // the reconnect attempt also failed
+    wire.items.push(item(42));                                                                // new work AFTER the first look, without any ring
+    await until(() => w.lines.some((l) => l.includes('entry-42')))
+      .catch(() => assert.fail('a second entry must arrive by polling before the stream recovers'));
+    assert.equal(wire.streams.length, 0, 'the line is still down');
     wire.stream = 'ok';
     await until(() => wire.streams.length === 1, 4000);                                          // it comes back by itself
-    wire.items.push(item(42)); ring();
-    const took = await until(() => w.lines.some((l) => l.includes('entry-42')));
+    wire.items.push(item(43)); ring();
+    const took = await until(() => w.lines.some((l) => l.includes('entry-43')));
     assert.ok(took < 2500, `took ${took} ms`);
   } finally { await w.stop(); }
 });
