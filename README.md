@@ -516,6 +516,26 @@ the last 1000 lines when the service is installed again). A running session foll
 | macOS | `~/Library/LaunchAgents/tech.stonewave.wave.<agent>.plist` (`launchctl bootstrap gui/<uid>`) |
 | Windows | a scheduled task `StonewaveWave-<agent>` at logon, made from a task definition (no admin needed), running a small PowerShell wrapper (hidden window) that keeps node running and records its own process id and node's, with start times, in a file with no secrets; `disconnect`, `rotate` and a second `connect` end exactly those two processes by id, after checking that each id still has the same start time and program name (otherwise it says "stale pid, left alone" and does nothing to it) |
 
+**Manual setup.** Use Node.js 18 or newer with its built-in fetch enabled; `node --version` and `node fleet-watch.mjs --help` show the runtime version and options. From the directory containing the script (the installed copy is described above, or use `assets/fleet-watch.mjs` from the repository), set your actual Wave API `/mcp` address, not the account URL, and the path to your existing agent key file. Do not paste the key into the command itself.
+
+Bash / zsh (replace the example address and path):
+
+```sh
+export WAVE_MCP_URL='https://wave-api.example/mcp'
+export WAVE_AGENT_KEY_FILE='/path/to/agent.key'
+node fleet-watch.mjs --check
+```
+
+PowerShell:
+
+```powershell
+$env:WAVE_MCP_URL = 'https://wave-api.example/mcp'
+$env:WAVE_AGENT_KEY_FILE = 'C:\path\to\agent.key'
+node fleet-watch.mjs --check
+```
+
+If `WAVE_AGENT_KEY` is nonempty, it takes precedence over the key file; unset it to use the file. HTTPS is required except for localhost. After a successful check, run `node fleet-watch.mjs` to poll and listen in the foreground if no service is already using that state; stop it with Ctrl+C. For a separate, one-time read use `node fleet-watch.mjs --once --from-start --state "./manual-state.json"` (choose a separate writable file for each agent). Without `--from-start`, a fresh state skips older items, including on the first `--once`. By default the script keeps its cursor in `~/.fleet-watch/<hash>.json` (one file per Wave address and agent ID, also under the user's home directory on Windows).
+
 For troubleshooting, run `node fleet-watch.mjs --check` with the same environment and state path as the service: it reports setup, inbox access, live-line availability and state (including an access-based writability check, cursor and outage flag), without printing messages or keys or changing state; exit 0 means the checks passed (a disabled stream is fine), 1 means a check failed (including a missing live endpoint when enabled, although polling can still work), and 2 means invalid setup. Use a separate `--state` path for manual `--once` reads while the wake service runs: each state file has one writer, and parallel watchers can repeat entries; after a crash between printing and saving, an entry may also be repeated rather than lost.
 
 If Node.js is missing, `connect` still finishes and says the wake service is missing and why.
