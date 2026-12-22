@@ -414,6 +414,54 @@ test('fallback: while the line is down it polls at the interval, and when it is 
   } finally { await w.stop(); }
 });
 
+test('fallback: stream 401 is silent, keeps polling, and retries with increasing backoff', async () => {
+  wire.stream = '401'; // only the stream refuses; the inbox still works
+  const pauses = [];
+  let release, stopping = false;
+  const w = live({
+    intervalMs: 50, streamBackoffMs: 100,
+    streamSleep: (ms) => {
+      pauses.push(ms);
+      return stopping ? Promise.resolve() : new Promise((resolve) => { release = resolve; });
+    },
+  });
+  try {
+    await until(() => pauses.length >= 1);
+    assert.deepEqual(pauses, [100]);
+    assert.equal(wire.streamKeys.length, 1);
+    assert.equal(wire.streams.length, 0);
+
+    // Keep the first retry blocked. Two separately arriving entries must still
+    // be seen by the polling loop, with no second stream attempt or wake frame.
+    for (const seq of [81, 82]) {
+      wire.items.push(item(seq));
+      await until(() => w.lines.some((l) => l.includes(`entry-${seq}`)));
+      assert.equal(wire.streamKeys.length, 1, 'no reconnect before the wait is released');
+    }
+
+    // Advance only the stream's retry clock, not the polling clock.
+    for (const count of [2, 3, 4]) {
+      release();
+      await until(() => pauses.length >= count);
+      assert.equal(wire.streamKeys.length, count, 'one connection attempt per released wait');
+    }
+    assert.deepEqual(pauses, [100, 200, 400, 800], 'each refusal doubles the wait');
+    assert.equal(wire.streams.length, 0);
+    assert.ok(wire.streamKeys.every((k) => k === `Bearer ${KEY}`));
+    assert.deepEqual(w.lines, [
+      `fleet: ${NOTICE}`,
+      'fleet: ops | Sam (person) | seq 81 | entry entry-81 | message 81',
+      'fleet: ops | Sam (person) | seq 82 | entry entry-82 | message 82',
+    ], 'stream refusals and retries must not produce any lines');
+    noPartOfKey(w.lines.join('\n'));
+  } finally {
+    stopping = true;
+    const stopped = w.stop();
+    release?.();
+    await stopped;
+  }
+});
+
 test('the doorbell never follows a redirect: the key stays with Wave', async () => {
   wire.stream = 'redirect';
   const w = live({ intervalMs: 60, streamBackoffMs: 100 });
