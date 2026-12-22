@@ -32,7 +32,7 @@ export function oneLine(x, max = TEXT_MAX) {
 
 /** The id part of a key `wak_<agent id>_<secret>`: safe to put in a file name. Never the secret. */
 export function agentIdOf(key) {
-  const m = /^wak_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_/i.exec(key ?? '');
+  const m = /^wak_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_./i.exec(key ?? '');
   return m ? m[1].toLowerCase() : null;
 }
 
@@ -95,7 +95,12 @@ async function callTool(o, name, args) {
   const texts = (j?.result?.content ?? []).map((c) => c?.text).filter((t) => typeof t === 'string');
   let data;
   try { data = JSON.parse(texts[texts.length - 1]); } catch { throw fail('answer is not JSON'); }
-  if (j.result.isError) { const code = oneLine(data?.error?.code ?? 'error', 40); throw fail(`refused: ${code}`, { code }); }
+  if (j.result.isError) {
+    // the code is printed: only something shaped like one of Wave's codes, and nothing that is part of the key
+    const said = data?.error?.code;
+    const code = typeof said === 'string' && /^[a-z_]{1,40}$/.test(said) && !o.key.includes(said) ? said : 'error';
+    throw fail(`refused: ${code}`, { code });
+  }
   return data;
 }
 

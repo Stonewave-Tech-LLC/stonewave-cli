@@ -668,6 +668,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
 | `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `intro.rs` (the banner's wave when the menu starts), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |
+| `tests/js/` | tests of the wake script (`node --test tests/js/*.test.mjs`; `cargo test` runs them where Node is installed) |
 | `src/flow.rs` | the screens (real `connect` and the demos) |
 | `install/install.sh.in` | install script template |
 | `scripts/` | release, install test, media renderer |
