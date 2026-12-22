@@ -516,6 +516,8 @@ the last 1000 lines when the service is installed again). A running session foll
 | macOS | `~/Library/LaunchAgents/tech.stonewave.wave.<agent>.plist` (`launchctl bootstrap gui/<uid>`) |
 | Windows | a scheduled task `StonewaveWave-<agent>` at logon, made from a task definition (no admin needed), running a small PowerShell wrapper (hidden window) that keeps node running and records its own process id and node's, with start times, in a file with no secrets; `disconnect`, `rotate` and a second `connect` end exactly those two processes by id, after checking that each id still has the same start time and program name (otherwise it says "stale pid, left alone" and does nothing to it) |
 
+For troubleshooting, run `node fleet-watch.mjs --check` with the same environment and state path as the service: it reports setup, inbox access, live-line availability and state (including an access-based writability check, cursor and outage flag), without printing messages or keys or changing state; exit 0 means the checks passed (a disabled stream is fine), 1 means a check failed (including a missing live endpoint when enabled, although polling can still work), and 2 means invalid setup.
+
 If Node.js is missing, `connect` still finishes and says the wake service is missing and why.
 
 **What was and was not tested.** The protocol, the files, the rights, the Codex block, the argument lists for `claude`/`grok`/`codex`
