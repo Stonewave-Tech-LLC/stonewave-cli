@@ -200,7 +200,40 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         Some(false) => lang.pick("fehlt", "missing"),
         None => lang.pick("unbekannt", "unknown"),
     };
-    let (service_line, service_json) = service_text(st, ctx.exec, lang);
+    let (service_line, mut service_json) = service_text(st, ctx.exec, lang);
+    let mut service_line = service_line.to_owned();
+    // a service that runs may still read nothing
+    let outage = if service_json["active"].as_bool() == Some(true) {
+        // the script names its state file after the id in the key
+        let id = key
+            .as_ref()
+            .ok()
+            .and_then(|k| k.expose().strip_prefix("wak_")?.get(..36))
+            .unwrap_or(&st.agent_id);
+        station::inbox_outage(
+            &station::watch_state_file(&dirs.home, &st.mcp_url, id),
+            st.wake_log.as_deref().map(Path::new),
+        )
+    } else {
+        None
+    };
+    service_json["inbox_failing"] = json!(outage.is_some());
+    service_json["inbox_error"] = json!(outage.clone().flatten());
+    if let Some(why) = &outage {
+        service_line.push_str(lang.pick(
+            " · Eingänge zuletzt nicht lesbar",
+            " · the last read of the inbox failed",
+        ));
+        if let Some(why) = why {
+            service_line.push_str(&format!(" ({why})"));
+        }
+        warnings.push((
+            "Der Weck-Dienst konnte die Eingänge zuletzt nicht lesen; solange das so ist, kommt nichts an"
+                .to_owned(),
+            "the wake service could not read the inbox on its last try; no news arrives until it can"
+                .to_owned(),
+        ));
+    }
 
     // Wave itself
     let mut remote_json = json!({"reachable": false, "error": null, "status": null});
@@ -361,7 +394,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         (label("Schlüsseldatei", "Key file"), key_line),
         (label("Schlüssel bis", "Key ends"), expires_line),
         (label("Wave-Eintrag", "Wave entry"), entry_line.to_owned()),
-        (label("Weck-Dienst", "Wake"), service_line.to_owned()),
+        (label("Weck-Dienst", "Wake"), service_line),
         ("Wave".to_owned(), remote_line),
     ];
     Report {
