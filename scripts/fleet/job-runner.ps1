@@ -449,9 +449,9 @@ function Request-Claim($Task) {
 
 # why a task that is still ours is to be left as it is (empty: it is not)
 function Get-Held($Now, [string]$Title) {
-    if ((Get-Field $Now 'status') -eq 'waiting') { return 'it is set to waiting' }
+    if ((Get-Field $Now 'status') -eq 'waiting') { return 'waiting' }
     $current = Get-Field $Now 'title'
-    if ($null -ne $current -and (Get-PlainTitle ([string]$current)) -cne $Title) { return 'its title changed' }
+    if ($null -ne $current -and (Get-PlainTitle ([string]$current)) -cne $Title) { return 'changed' }
     ''
 }
 
@@ -608,7 +608,7 @@ function Invoke-Task($Task) {
 
     $held = Get-Held (Request-Claim $Task) $title
     if ($held) {
-        Write-Log "task ${short} is left alone: $held"
+        Write-Log "task ${short} is left alone, it was just set to waiting or renamed ($held)"
         Undo-Claim $Task
         return
     }
@@ -690,13 +690,15 @@ function Invoke-Task($Task) {
         }
         Write-Log $_.Exception.Message
     }
-    if ($held) {
-        Send-Report $Task "$message`nThe task was not changed: $held." $fileId
+    if ($held -eq 'waiting') {
+        Send-Report $Task "$message`nThe task was not changed: it is set to waiting." $fileId
         Undo-Claim $Task
         return $true
     }
+    # a title that changed is refused like any other: the result counts for the old one only
+    if ($held) { $message += "`nThe title changed while the job ran: this result is for the title as it was, the new one is not run." }
     Send-Report $Task $message $fileId
-    $status = if ($result -eq 'passed') { 'done' } else { 'stuck' }
+    $status = if ($result -eq 'passed' -and -not $held) { 'done' } else { 'stuck' }
     Set-TaskState $Task $status @{ kind = 'job'; result = $result; job = $job; repo = $name; commit = $commit; exit_code = $code; seconds = $seconds; log_tail = (Get-Excerpt $text 15 1500) }
     $true
 }
@@ -705,14 +707,25 @@ function Invoke-Task($Task) {
 function Get-OpenTasks {
     $ask = @{ assignee = 'me'; status = 'open'; limit = 10 }
     $read = 0
+    $pages = 0
     while ($true) {
+        # Wave counts calls per minute: a long list is read slowly, so that claim and report still get through
+        if ($pages -ge 40) { Start-Sleep -Milliseconds 750 }
+        $pages++
         try { $answer = Invoke-Wave 'tasks' $ask }
         catch {
+            $problem = $_.Exception.Message
             # long texts can make a page too large for Wave to hand out: then one task at a time
-            if ($_.Exception.Message -notmatch 'result_too_large') { throw }
-            if ($ask.limit -gt 1) { $ask.limit = 1; continue }
-            throw "an open task of this computer is too large for Wave to hand out; close it in Wave"
+            if ($problem -match 'result_too_large') {
+                if ($ask.limit -gt 1) { $ask.limit = 1; continue }
+                $problem = 'an open task of this computer is too large for Wave to hand out; close it in Wave'
+            }
+            if ($read -eq 0) { throw $problem }
+            # what was read so far is still worth working on
+            Write-Log "the list of tasks ends after ${read}: $problem"
+            break
         }
+        $ask.limit = 10
         $items = @(Get-Field $answer 'items')
         $items
         $read += $items.Count
