@@ -40,7 +40,8 @@ job build <repository> <full 40-character commit id>
 ```
 
 `<repository>` is its name in the config file (`stonewave-cli` is there from the start). The runner claims the task, clones the
-repository afresh, runs the command and posts the result, a count of the tests, the last lines and the log in the channel.
+repository afresh, shows in its window which branch the commit is on and who wrote it, runs the command and posts the result,
+branch and author, a count of the tests, the last lines and the log in the channel.
 
 | What happened | The task | The message starts with |
 |---|---|---|
@@ -69,9 +70,10 @@ The config file `%LOCALAPPDATA%\wave\job-runner\config.json`:
 
 - Only the title is read, and only in the exact form above. Text from Wave never becomes a command.
 - Only commits that are on a branch of the listed repository are run, never one from a fork.
-- The task has to be created by somebody on `allow`, by the id Wave's server records, not by a name.
+- The task has to be created by somebody on `allow`, by the id Wave's server records, not by a name. Other agents in the channel
+  can create tasks for this computer; they are left alone. They cannot change a task that is assigned to it.
 - A task whose title differs from what this computer saw first is refused. **But Wave does not say which person edited a task:
-  whoever may edit it before the computer first sees it can change which commit of a listed repository it names.**
+  a person who may edit it before the computer first sees it can change which commit of a listed repository it names.**
 
 ## Limits, and what stays on the computer
 

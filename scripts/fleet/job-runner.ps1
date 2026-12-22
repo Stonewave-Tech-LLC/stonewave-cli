@@ -399,10 +399,15 @@ function Get-Source([string]$Name, $Repo, [string]$Commit, [string]$JobDir) {
     }
     # only commits on a branch of this repository: never one that is merely reachable there, such as from a fork
     $on = ''
-    try { $on = Invoke-Git @('-C', $src, 'for-each-ref', '--count=1', "--contains=$Commit", '--format=%(refname)', 'refs/remotes/origin') } catch { }
-    if (-not "$on".Trim()) { throw "commit $Commit is not on any branch of $Name" }
+    try { $on = Invoke-Git @('-C', $src, 'for-each-ref', "--contains=$Commit", '--format=%(refname)', 'refs/remotes/origin') } catch { }
+    $branches = @("$on" -split "`r?`n" | ForEach-Object { $_.Trim() -replace '^refs/remotes/origin/', '' } | Where-Object { $_ -and $_ -cne 'HEAD' })
+    if ($branches.Count -eq 0) { throw "commit $Commit is not on any branch of $Name" }
     Invoke-Git @('-C', $src, 'checkout', '--quiet', '--detach', $Commit) | Out-Null
-    $src
+    # what is about to run, in words: both come from the repository
+    $where = (@($branches | Select-Object -First 3) -join ', ')
+    if ($branches.Count -gt 3) { $where += " (+$($branches.Count - 3))" }
+    $author = (Invoke-Git @('-C', $src, 'log', '-1', '--format=%an', $Commit)).Trim()
+    New-Object PSObject -Property @{ Dir = $src; Branch = (Format-Text $where); Author = (Format-Text $author) }
 }
 
 # removes a job's own folder and nothing else: rmdir takes a link away without going into what it points at
@@ -580,15 +585,18 @@ function Invoke-Task($Task) {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $finished = $false
     $code = $null
+    $source = ''
     try {
         try {
             New-Item -ItemType Directory -Force -Path $jobDir | Out-Null
             $free = (New-Object IO.DriveInfo([IO.Path]::GetPathRoot($jobDir))).AvailableFreeSpace
             if ($free -lt 5GB) { throw ('only {0:N1} GB are free, a job needs 5' -f ($free / 1GB)) }
             $src = Get-Source $name $repo $commit $jobDir
+            $source = "Branch: $($src.Branch); commit by: $($src.Author)"
+            Write-Log "task ${short}: starting $job of $name, $source"
             # a slow clone must not cost the claim
             if (Test-StillMine $Task) {
-                $run = Invoke-Job $command $Task $jobDir $src
+                $run = Invoke-Job $command $Task $jobDir $src.Dir
                 $result = $run.Result
                 $code = $run.Code
                 $text = Hide-Secrets $run.Text
@@ -635,6 +643,7 @@ function Invoke-Task($Task) {
     }
     $message = '{0}: {1} {2} at {3}, {4} s' -f $label, $job, $name, $commit, $seconds
     if ($null -ne $code) { $message += ", exit code $code" }
+    if ($source) { $message += "`n" + $source.Replace('@', '(at)').Replace('`', "'") }
     $summary = Get-TestSummary $text
     if ($summary) { $message += "`n$summary" }
     $message += "`n`n``````text`n$(Get-Excerpt $text 30 3000)`n``````"

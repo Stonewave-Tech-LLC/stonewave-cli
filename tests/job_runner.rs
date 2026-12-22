@@ -330,6 +330,10 @@ fn a_job_builds_the_asked_commit_and_reports_it() {
         "{body}"
     );
     assert!(body.contains("marker-first"), "{body}");
+    assert!(body.contains("Branch: main; commit by: t\n"), "{body}");
+    // said before the job starts, on the computer itself
+    let said = "starting test of demo, Branch: main; commit by: t";
+    assert!(out.contains(said), "{out}");
     let update = of(&calls, "update_task")[0];
     assert_eq!(update["status"], "done");
     assert_eq!(update["evidence"]["result"], "passed");
