@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -473,14 +473,64 @@ test('the doorbell never follows a redirect: the key stays with Wave', async () 
   } finally { await w.stop(); }
 });
 
-test('--no-stream and FLEET_STREAM=off: no connection is opened', async () => {
-  const w = live({ stream: false, intervalMs: 50 });
-  try {
-    wire.items.push(item(61));
-    await until(() => w.lines.some((l) => l.includes('entry-61')));
-    assert.equal(wire.streamKeys.length, 0);
-  } finally { await w.stop(); }
-});
+// Real child processes, not watch() options or --once (which always disables the stream).
+for (const [label, stream, override, expectStream] of [
+  ['FLEET_STREAM=off', 'off', false, false],
+  ['FLEET_STREAM=no', 'no', false, false],
+  ['FLEET_STREAM=0', '0', false, false],
+  ['FLEET_STREAM=OFF', 'OFF', false, false],
+  ['FLEET_STREAM=NO', 'NO', false, false],
+  ['--no-stream with FLEET_STREAM=on, --session/--state overrides', 'on', true, false],
+  ['FLEET_STREAM=on (positive control)', 'on', false, true],
+]) {
+  test(`command line: ${label}; session and state precedence`, async () => {
+    const d = mkdtempSync(join(tmpdir(), 'fleet-watch-env-'));
+    const envState = join(d, 'env.json'), cliState = join(d, 'cli.json');
+    const chosenState = override ? cliState : envState;
+    const session = override ? 'cli-session' : 'env-session';
+    const args = ['--from-start', '--interval', '1'];
+    if (override) args.push('--no-stream', '--session', session, '--state', cliState);
+    // Even the default path stays inside this test's temp directory if a regression
+    // ignores FLEET_STATE. Refuse the stream only; polling remains available.
+    wire.stream = '401';
+    wire.items = [item(91)];
+    const child = spawn(process.execPath, [SCRIPT, ...args], {
+      cwd: d, stdio: 'ignore',
+      env: { ...CLEAN, HOME: d, USERPROFILE: d, WAVE_MCP_URL: url, WAVE_AGENT_KEY: KEY,
+        FLEET_STREAM: stream, FLEET_SESSION: 'env-session', FLEET_STATE: envState },
+    });
+    let childError;
+    child.on('error', (err) => { childError = err; });
+    const closed = new Promise((resolve) => child.once('close', resolve));
+    const cursor = () => {
+      try { return JSON.parse(readFileSync(chosenState, 'utf8')).next_seq; }
+      catch { return null; }
+    };
+    try {
+      await until(() => cursor() === 91 || childError || child.exitCode !== null || child.signalCode !== null
+        || (override && existsSync(envState)) || existsSync(join(d, '.fleet-watch')), 6000);
+      assert.ifError(childError);
+      assert.equal(child.exitCode, null, 'the watcher is still running');
+      assert.equal(child.signalCode, null, 'the watcher was not killed');
+      if (override) assert.ok(!existsSync(envState), 'the CLI state path overrides FLEET_STATE');
+      assert.ok(!existsSync(join(d, '.fleet-watch')), 'the default path was not used');
+      assert.equal(cursor(), 91, 'the first inbox item is persisted in the selected file');
+      wire.items.push(item(92));
+      await until(() => cursor() === 92, 6000); // a separate polling cycle, not --once
+      const inbox = wire.calls.filter((c) => c.name === 'inbox');
+      assert.ok(inbox.length >= 2 && inbox.every((c) => c.args.session === session), 'each inbox request uses the selected session');
+      assert.equal(inbox.find((c) => c.args.since_seq === 91)?.args.session, session);
+      if (override) assert.ok(!existsSync(envState), 'the CLI state path overrides FLEET_STATE');
+      assert.ok(!existsSync(join(d, '.fleet-watch')), 'the default path was not used');
+      if (expectStream) await until(() => wire.streamKeys.length > 0);
+      else assert.equal(wire.streamKeys.length, 0, 'no stream requests in either inbox cycle');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      const force = setTimeout(() => child.kill('SIGKILL'), 1500);
+      try { await closed; } finally { clearTimeout(force); rmSync(d, { recursive: true, force: true }); }
+    }
+  });
+}
 
 test('a line that has only headers (a proxy holds the body back) is not up: polling goes on at the interval', async () => {
   wire.stream = 'silent';
