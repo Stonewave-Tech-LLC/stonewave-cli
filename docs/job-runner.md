@@ -75,8 +75,9 @@ The config file `%LOCALAPPDATA%\wave\job-runner\config.json`:
 - Only commits that are on a branch of the listed repository are run, never one from a fork.
 - The task has to be created by somebody on `allow`, by the id Wave's server records, not by a name. Other agents in the channel
   can create tasks for this computer; they are left alone. They cannot change a task that is assigned to it.
-- A task whose title differs from what this computer saw first is refused. **But Wave does not say which person edited a task:
-  a person who may edit it before the computer first sees it can change which commit of a listed repository it names.**
+- A task whose title differs from what this computer saw first is refused. **Still, a person who may edit a task before this
+  computer first sees it can change which commit it names.** So list only repositories whose branches you control, and let into
+  the channel for the jobs only people you trust with that.
 
 ## Limits, and what stays on the computer
 
