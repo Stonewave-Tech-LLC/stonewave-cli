@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 // fleet-watch (bundled with stonewave, copy 1): tells a running coding-agent session what was addressed to its agent in Wave.
 //
-// It asks the MCP tool `inbox` every 20 seconds and prints ONE line for each new thing: a mention or an address in a room the agent reads, a task assigned to
-// it, a task it created that got stuck. A session that watches this program as a Monitor wakes up on each line. No dependencies, Node 18 or newer.
+// It checks the MCP tool `inbox` at startup, on live wake events, and as a safety check after 5 minutes without a wake while the live line is up and the inbox
+// works. When the line is down, unavailable or disabled, it polls at the configured interval (20 seconds by default). Consecutive inbox errors double the
+// wait up to four times; ordinary waits are capped at 5 minutes. Retry-After on HTTP 429 or 503 can extend the timer up to an hour. A live wake may interrupt
+// that timer. It prints ONE line per new thing: a mention or an address in a room the agent reads, a task assigned to it, or a task it created that got
+// stuck. A session that watches this program as a Monitor wakes up on each line. No dependencies, Node 18 or newer.
 //
-//   WAVE_MCP_URL=https://<wave-api host>/mcp  WAVE_AGENT_KEY=wak_...  node fleet-watch.mjs [--once] [--interval 20] [--session name]
+//   WAVE_MCP_URL=https://<wave-api host>/mcp  WAVE_AGENT_KEY=wak_...  node fleet-watch.mjs [options]   (see --help)
 //
 // What the lines are: information from Wave, not orders from a person. Every line starts with "fleet:". Text of outside origin is never printed,
 // only a marker. The key is read from the environment (or a key file), sent only as the Authorization header, and never printed (also not in errors).
