@@ -497,9 +497,25 @@ test('an answer that is too large: fewer items per ask, down to one; one entry t
 test('the entry that is too large sits far ahead: found by halving, not one by one', async () => {
   wire.items = [item(1), item(40_000, { huge: true }), item(40_001)];
   const r = await once({ fromStart: true });
-  assert.deepEqual(r.lines.filter((l) => l.includes('too large')), ['fleet: skipped one inbox entry (seq 40000) that is too large to read; it stays in Wave, read it with the entry tool']);
+  assert.deepEqual(r.lines.filter((l) => l.includes('too large')), ['fleet: WARNING: an inbox entry is too large to read; skipped from seq 2 to 40000. Other entries in that range MAY BE MISSING here; look for them in Wave']);
   assert.deepEqual(r.lines.filter((l) => l.includes('| entry ')).map((l) => /seq (\d+)/.exec(l)[1]), ['1', '40001']);
   assert.ok(wire.calls.filter((c) => c.name === 'inbox').length < 80, 'about 2 log2(distance) calls, not 40000');
+});
+
+// Until Wave names the number itself, the search can pass over normal entries when several large ones sit close together: it has to say so.
+test('several entries that are too large: every number passed over is inside a loud warning', async () => {
+  wire.items = Array.from({ length: 9 }, (_, i) => item(i + 1, { huge: [1, 2, 4, 8].includes(i + 1) }));
+  const r = await once({ fromStart: true });
+  assert.equal(r.code, 0);
+  const shown = r.lines.filter((l) => l.includes('| entry ')).map((l) => Number(/seq (\d+)/.exec(l)[1]));
+  const said = new Set(shown);
+  for (const l of r.lines) {
+    const range = /MAY BE MISSING/.test(l) && /from seq (\d+) to (\d+)/.exec(l);
+    const one = /skipped one inbox entry \(seq (\d+)\)/.exec(l);
+    if (range) for (let n = Number(range[1]); n <= Number(range[2]); n++) said.add(n);
+    if (one) said.add(Number(one[1]));
+  }
+  assert.deepEqual([...said].sort((x, y) => x - y), [1, 2, 3, 4, 5, 6, 7, 8, 9], r.lines.join('\n'));
 });
 
 test('a broken state file is kept as .corrupt and said, not skipped silently; a state file that cannot be saved is its own message', async () => {

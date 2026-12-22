@@ -148,7 +148,7 @@ async function findTooLarge(o, since) {
 
 /**
  * One page of the inbox. When Wave refuses the answer as too large (`result_too_large`), ask for fewer items, down to one; if one single entry is too large,
- * skip exactly that number with a warning line instead of asking the same thing for ever.
+ * skip it with a warning line instead of asking the same thing for ever.
  */
 async function inboxPage(o, st, say) {
   let limit = PAGE;
@@ -158,7 +158,11 @@ async function inboxPage(o, st, say) {
       if (e?.code !== 'result_too_large') throw e;
       if (limit > 1) { limit = Math.max(1, Math.floor(limit / 2)); continue; }
       const seq = await findTooLarge(o, st.next_seq);
-      say(`${PREFIX} skipped one inbox entry (seq ${seq}) that is too large to read; it stays in Wave, read it with the entry tool`);
+      // The search assumes a single entry that is too large. With several close together it can land on a later one, and everything
+      // before that is passed over. Only a step of one number is certain to be exactly one entry; else say so loudly.
+      say(seq === st.next_seq + 1
+        ? `${PREFIX} skipped one inbox entry (seq ${seq}) that is too large to read; it stays in Wave, read it with the entry tool`
+        : `${PREFIX} WARNING: an inbox entry is too large to read; skipped from seq ${st.next_seq + 1} to ${seq}. Other entries in that range MAY BE MISSING here; look for them in Wave`);
       st.next_seq = seq; limit = PAGE;
     }
   }
