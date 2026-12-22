@@ -37,6 +37,17 @@ before(async () => {
         res.writeHead(200, { 'content-type': 'text/event-stream' }); res.write('retry: 3000\n\n'); wire.streams.push(res); return;
       }
       wire.keysSeen.push(req.headers.authorization);
+      if (wire.mode === 'retry-gated') {
+        const retry = wire.retry;
+        retry.requests++;
+        const respond = () => {
+          if (res.writableEnded) return;
+          res.writeHead(retry.status, retry.header === null ? {} : { 'Retry-After': retry.header });
+          res.end();
+        };
+        if (retry.requests === 1) { retry.respond = respond; return; }
+        return respond();
+      }
       if (wire.mode === 'down') return req.socket.destroy();
       if (wire.mode === '429') { res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '7' }); return res.end('{"error":{"code":"rate_limited"}}'); }
       if (wire.mode === 'redirect') { wire.redirected = true; res.writeHead(302, { location: 'http://127.0.0.1:1/elsewhere' }); return res.end(); }
@@ -412,6 +423,78 @@ const until = async (pred, ms = 3000) => { const t0 = Date.now(); while (!pred()
 /** a watcher that stops when told; polling is slow (60 s) so only the doorbell can make it quick */
 const live = (o = {}) => { const r = opts({ once: false, stream: true, intervalMs: 60_000, debounceMs: 5, fromStart: true, ...o }); let stop = false; r.o.stopped = () => stop; const done = watch(r.o); return { ...r, stop: async () => { stop = true; for (const x of wire.streams) x.destroy(); await Promise.race([done, new Promise((res) => setTimeout(res, 1500))]); } };
 };
+
+for (const [status, header, intervalMs] of [[429, '60', 50], [503, '1', 5000], [429, null, 10_000]]) {
+  test(`doorbell: HTTP ${status} Retry-After ${header ?? 'absent'} and pending wakes`, async () => {
+    const retry = { status, header, requests: 0 };
+    wire.retry = retry;
+    const pauses = [];
+    let releaseSleep, reads = 0, stopping = false;
+    const w = live({
+      intervalMs,
+      sleep: (ms) => {
+        pauses.push(ms);
+        return stopping ? Promise.resolve() : new Promise((resolve) => { releaseSleep = resolve; });
+      },
+      // Count reads on the real SSE response. The next reader.read() proves that
+      // runStream has consumed the preceding frame before we release the HTTP reply.
+      fetch: async (target, options) => {
+        const res = await globalThis.fetch(target, options);
+        if (!target.endsWith('/stream') || res.status !== 200) return res;
+        return { status: res.status, body: { getReader: () => {
+          const reader = res.body.getReader();
+          return { read: () => { reads++; return reader.read(); } };
+        } } };
+      },
+    });
+    const ringAndRead = async () => {
+      const before = reads;
+      ring();
+      await until(() => reads > before);
+    };
+    try {
+      await until(() => wire.streams.length === 1 && reads >= 2);
+      await until(() => wire.calls.filter((c) => c.name === 'inbox').length >= 2);
+      wire.mode = 'retry-gated';
+      await ringAndRead();
+      await until(() => retry.respond);
+      await ringAndRead(); // a wake is already pending while the HTTP request is in flight
+
+      if (header !== null) {
+        retry.respond();
+        // Without the fix the pending wake immediately starts a second request.
+        await until(() => pauses.length > 0 || retry.requests > 1);
+        assert.equal(retry.requests, 1, 'pending wake must not skip Retry-After');
+        assert.deepEqual(pauses, [Number(header) * 1000], 'honor the full Retry-After floor');
+        await ringAndRead(); // also cannot interrupt the Retry-After wait itself
+        await new Promise((r) => setTimeout(r, 100));
+        assert.equal(retry.requests, 1, 'a new wake must not skip Retry-After');
+        wire.mode = 'ok';
+        wire.items.push(item(111));
+        releaseSleep(); // controlled expiry; no actual 60 s wait
+      } else {
+        wire.mode = 'ok';
+        wire.items.push(item(111));
+        retry.respond(); // without Retry-After, the pending wake should work as before
+      }
+      await until(() => w.lines.some((l) => l.includes('entry-111')));
+      if (header === null) assert.deepEqual(pauses, [], 'no hard wait without Retry-After');
+      wire.items.push(item(112));
+      await ringAndRead();
+      await until(() => w.lines.some((l) => l.includes('entry-112')));
+      assert.equal(w.lines.filter((l) => l.includes('entry-111')).length, 1);
+      assert.equal(w.lines.filter((l) => l.includes('entry-112')).length, 1);
+    } finally {
+      stopping = true;
+      wire.mode = 'ok';
+      const stopped = w.stop();
+      retry.respond?.();
+      releaseSleep?.();
+      await stopped;
+      wire.retry = null;
+    }
+  });
+}
 
 test('doorbell: a frame makes the watcher read the inbox at once; the line comes in moments although polling is a minute apart', async () => {
   const w = live();

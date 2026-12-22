@@ -3,8 +3,9 @@
 //
 // It checks the MCP tool `inbox` at startup, on live wake events, and as a safety check after 5 minutes without a wake while the live line is up and the inbox
 // works. When the line is down, unavailable or disabled, it polls at the configured interval (20 seconds by default). Consecutive inbox errors double the
-// wait up to four times; ordinary waits are capped at 5 minutes. Retry-After on HTTP 429 or 503 can extend the timer up to an hour. A live wake may interrupt
-// that timer. It prints ONE line per new thing: a mention or an address in a room the agent reads, a task assigned to it, or a task it created that got
+// wait up to four times; ordinary waits are capped at 5 minutes. Retry-After on HTTP 429 or 503 is a minimum wait (up to an hour) that live wakes cannot
+// shorten; pending wakes are handled after it expires. Other waits can be interrupted by wakes. It prints ONE line per new thing: a mention or an address
+// in a room the agent reads, a task assigned to it, or a task it created that got
 // stuck. A session that watches this program as a Monitor wakes up on each line. No dependencies, Node 18 or newer.
 //
 //   WAVE_MCP_URL=https://<wave-api host>/mcp  WAVE_AGENT_KEY=wak_...  node fleet-watch.mjs [options]   (see --help)
@@ -298,7 +299,14 @@ export async function watch(o) {
     if (w) {
       // the stream up: a safety look every few minutes (the doorbell can miss, the inbox cannot); errors and a stream that is down: the polling rhythm as before
       const poll = Math.min(o.intervalMs * 2 ** Math.min(fails, 4), 300_000);
-      await w.wait(Math.max(w.up && fails === 0 ? (o.safetyMs ?? 300_000) : poll, wait ?? 0));
+      const delay = w.up && fails === 0 ? (o.safetyMs ?? 300_000) : poll;
+      // Retry-After is a minimum delay, not a wakeable timer. Preserve pending
+      // wakes while sleeping; after the floor expires, the usual wait consumes them.
+      if (wait !== null) {
+        await o.sleep(wait);
+        if (o.stopped?.()) return 0;
+      }
+      await w.wait(Math.max(0, delay - (wait ?? 0)));
       if (!o.stopped?.()) await new Promise((r) => setTimeout(r, o.debounceMs ?? 30));      // several frames at once are one look
     } else await o.sleep(Math.max(Math.min(o.intervalMs * 2 ** Math.min(fails, 4), 300_000), wait ?? 0));
     if (o.stopped?.()) return 0;
