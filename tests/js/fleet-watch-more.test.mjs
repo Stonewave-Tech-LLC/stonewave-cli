@@ -646,27 +646,44 @@ for (const [label, stream, override, expectStream] of [
     let childError;
     child.on('error', (err) => { childError = err; });
     const closed = new Promise((resolve) => child.once('close', resolve));
-    const cursor = () => {
-      try { return JSON.parse(readFileSync(chosenState, 'utf8')).next_seq; }
-      catch { return null; }
+    const state = () => {
+      try {
+        const cursor = JSON.parse(readFileSync(chosenState, 'utf8')).next_seq;
+        return { cursor, detail: `cursor=${Number.isSafeInteger(cursor) ? cursor : 'invalid'}` };
+      } catch (err) {
+        return { cursor: null, detail: err.code === 'ENOENT' ? 'state file missing'
+          : err instanceof SyntaxError ? 'state file is not valid JSON' : `state file unreadable (${err.code ?? 'error'})` };
+      }
+    };
+    const progress = () => {
+      const current = state();
+      return `selected state: ${current.detail}; inbox requests: ${wire.calls.filter((c) => c.name === 'inbox').length}; `
+        + `live requests: ${wire.streamKeys.length}; child exit code: ${child.exitCode}, signal: ${child.signalCode}`;
+    };
+    const waitForChild = async (label, ready, ms) => {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        if (childError) assert.fail(`${label}: child process error (${childError.code ?? 'error'}); ${progress()}`);
+        if (child.exitCode !== null || child.signalCode !== null) assert.fail(`${label}: child process exited; ${progress()}`);
+        if (ready()) return;
+        if (Date.now() >= deadline) assert.fail(`${label}: not observed within ${ms} ms; ${progress()}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
     };
     try {
-      await until(() => cursor() === 91 || childError || child.exitCode !== null || child.signalCode !== null
-        || (override && existsSync(envState)) || existsSync(join(d, '.fleet-watch')), 6000);
-      assert.ifError(childError);
-      assert.equal(child.exitCode, null, 'the watcher is still running');
-      assert.equal(child.signalCode, null, 'the watcher was not killed');
+      await waitForChild('first inbox item (cursor 91)', () => state().cursor === 91
+        || (override && existsSync(envState)) || existsSync(join(d, '.fleet-watch')), 15_000);
       if (override) assert.ok(!existsSync(envState), 'the CLI state path overrides FLEET_STATE');
       assert.ok(!existsSync(join(d, '.fleet-watch')), 'the default path was not used');
-      assert.equal(cursor(), 91, 'the first inbox item is persisted in the selected file');
+      assert.equal(state().cursor, 91, 'the first inbox item is persisted in the selected file');
       wire.items.push(item(92));
-      await until(() => cursor() === 92, 6000); // a separate polling cycle, not --once
+      await waitForChild('second inbox item (cursor 92)', () => state().cursor === 92, 6000); // a separate polling cycle, not --once
       const inbox = wire.calls.filter((c) => c.name === 'inbox');
       assert.ok(inbox.length >= 2 && inbox.every((c) => c.args.session === session), 'each inbox request uses the selected session');
       assert.equal(inbox.find((c) => c.args.since_seq === 91)?.args.session, session);
       if (override) assert.ok(!existsSync(envState), 'the CLI state path overrides FLEET_STATE');
       assert.ok(!existsSync(join(d, '.fleet-watch')), 'the default path was not used');
-      if (expectStream) await until(() => wire.streamKeys.length > 0);
+      if (expectStream) await waitForChild('live request', () => wire.streamKeys.length > 0, 3000);
       else assert.equal(wire.streamKeys.length, 0, 'no stream requests in either inbox cycle');
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill();
