@@ -45,7 +45,7 @@ export function defaultStatePath(url, key) {
   return join(homedir(), '.fleet-watch', `${createHash('sha256').update(`${url}|${id}`).digest('hex').slice(0, 16)}.json`);
 }
 
-const freshState = () => ({ next_seq: 0, tasks: new Set(), stuck: new Set(), fresh: true, warn: null });
+const freshState = () => ({ next_seq: 0, tasks: new Set(), stuck: new Set(), fresh: true, outage: false, warn: null });
 
 /** No file is a normal first start. A file that is there but unreadable or broken is NOT silent: it is kept as `<file>.corrupt` and the user is told. */
 function loadState(path) {
@@ -54,7 +54,7 @@ function loadState(path) {
   catch (e) { return e?.code === 'ENOENT' ? freshState() : { ...freshState(), warn: `the state file cannot be read (${e?.code ?? 'error'}); starting from now, older items are skipped` }; }
   try {
     const s = JSON.parse(raw);
-    if (Number.isSafeInteger(s.next_seq) && s.next_seq >= 0) return { next_seq: s.next_seq, tasks: new Set(Array.isArray(s.tasks) ? s.tasks : []), stuck: new Set(Array.isArray(s.stuck) ? s.stuck : []), fresh: false, warn: null };
+    if (Number.isSafeInteger(s.next_seq) && s.next_seq >= 0) return { next_seq: s.next_seq, tasks: new Set(Array.isArray(s.tasks) ? s.tasks : []), stuck: new Set(Array.isArray(s.stuck) ? s.stuck : []), fresh: s.fresh === true, outage: s.outage === true, warn: null };
   } catch { /* broken: below */ }
   let kept = '';
   try { renameSync(path, `${path}.corrupt`); kept = `, kept as ${path}.corrupt`; } catch { /* leave it */ }
@@ -64,8 +64,14 @@ function loadState(path) {
 function saveState(path, st) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ next_seq: st.next_seq, tasks: [...st.tasks], stuck: [...st.stuck] }), { mode: 0o600 });
+  writeFileSync(tmp, JSON.stringify({ next_seq: st.next_seq, tasks: [...st.tasks], stuck: [...st.stuck], fresh: st.fresh === true, outage: st.outage === true }), { mode: 0o600 });
   renameSync(tmp, path);
+}
+
+// A state file that cannot be written is not an inbox error; warn once and go on.
+function rememberState(o, st, say) {
+  try { saveState(o.statePath, st); }
+  catch (e) { if (!o.saveFailed) { o.saveFailed = true; say(`${PREFIX} cannot save the state file (${oneLine(e?.code ?? 'error', 20)}); after a restart you may see lines again`); } }
 }
 
 /** Seconds (or an HTTP date) of a Retry-After header as milliseconds, at most an hour; null when there is none. */
@@ -189,9 +195,10 @@ export async function cycle(o, st) {
   for (const t of last.tasks ?? []) if (!st.tasks.has(t.id)) say(taskLine('task assigned to you', t));
   for (const s of last.stuck ?? []) if (s.task && !st.stuck.has(s.task.id)) say(taskLine('task you created is stuck', s.task));
   st.tasks = now.tasks; st.stuck = now.stuck; st.fresh = false;
-  // a state file that cannot be written is not an inbox error: say so once, and go on (after a restart some lines may come again)
-  try { saveState(o.statePath, st); }
-  catch (e) { if (!o.saveFailed) { o.saveFailed = true; say(`${PREFIX} cannot save the state file (${oneLine(e?.code ?? 'error', 20)}); after a restart you may see lines again`); } }
+  // Keep the outage across restarts, including quiet --once calls. A durable
+  // watch announces recovery before clearing the flag on disk (a crash may repeat it).
+  if (!o.once && st.outage) { say(`${PREFIX} Wave answers again`); st.outage = false; }
+  rememberState(o, st, say);
   return printed;
 }
 
@@ -285,10 +292,15 @@ export async function watch(o) {
     let wait = null;
     try {
       await cycle(o, st);
-      if (down) { o.out(`${PREFIX} Wave answers again`); down = null; }
+      down = null;
       fails = 0;
     } catch (e) {
       const why = oneLine(e?.message ?? 'error', 80);
+      // Persist only a boolean; never put the error text or key in state.
+      // Preserve fresh so a failed initial read cannot change baseline skipping.
+      if (!o.once && (!st.outage || o.saveFailed)) {
+        st.outage = true; rememberState(o, st, o.out);
+      }
       if (down !== why) { o.out(`${PREFIX} cannot read the inbox: ${why}.${o.once ? '' : ' Trying again; no news until it works.'}`); down = why; }
       fails++;
       wait = e?.retryAfterMs ?? null;                            // Wave said how long to keep away: do not ask sooner
