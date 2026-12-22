@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import test, { after, afterEach, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { oneLine, setupFrom, watch } from '../../assets/fleet-watch.mjs';
+import { defaultStatePath, oneLine, setupFrom, streamUrlOf, watch } from '../../assets/fleet-watch.mjs';
 
 // fleet-watch against a small stand-in for Wave on 127.0.0.1: one line for each new thing, nothing twice, errors once per outage, no piece of the
 // key in the output, hostile text cannot forge a line, and the live connection ("doorbell"). Run: node --test tests/js/*.test.mjs
@@ -271,6 +271,62 @@ test('Retry-After is respected (Wave said how long to keep away)', async () => {
   await watch(r.o);
   assert.ok(sleeps[0] >= 7000, `waited ${sleeps[0]} ms`);
   assert.deepEqual(r.lines.map((l) => /inbox: (.*?)\./.exec(l)[1]), ['too many calls (429)']);
+});
+
+test('defaultStatePath: one state per address and agent, independent of the secret', () => {
+  const address = 'https://wave.example/mcp';
+  const state = defaultStatePath(address, KEY);
+  const rotated = KEY.replace(/_[^_]+$/, '_rotated-test-secret');
+  assert.equal(dirname(state), join(homedir(), '.fleet-watch'));
+  assert.match(basename(state), /^[0-9a-f]{16}\.json$/);
+  assert.equal(defaultStatePath(address, rotated), state);
+  assert.notEqual(defaultStatePath('https://other.example/mcp', KEY), state);
+  assert.notEqual(defaultStatePath(address, KEY.replace('11111111', '22222222')), state);
+  noPartOfKey(state);
+  assert.ok(!state.includes('rotated-test-secret'));
+});
+
+test('streamUrlOf: keeps the address and path, removes trailing slashes, query and fragment', () => {
+  const expected = 'https://wave.example:8443/api/mcp/stream';
+  for (const suffix of ['', '/', '///', '?session=test#fragment', '/?session=test#fragment']) {
+    assert.equal(streamUrlOf('https://wave.example:8443/api/mcp' + suffix), expected);
+  }
+  assert.equal(streamUrlOf('http://127.0.0.1:8080/mcp/'), 'http://127.0.0.1:8080/mcp/stream');
+});
+
+test('Retry-After dates and seconds are capped at one hour; unusable values use normal backoff', async () => {
+  const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const date = (seconds) => new Date(now + seconds * 1000).toUTCString();
+  const cases = [
+    [date(7), 7000],
+    [date(7200), 3_600_000],
+    ['7200', 3_600_000],
+    [null, 2000],
+    ['not a date', 2000],
+    [date(-7), 2000],
+    ['0', 2000],
+  ];
+  // Freeze only the clock consulted by Retry-After; fetch and sleep are stubs.
+  const realNow = Date.now;
+  Date.now = () => now;
+  try {
+    for (const status of [429, 503]) {
+      for (const [header, expected] of cases) {
+        const sleeps = [];
+        const r = opts({
+          once: false, intervalMs: 1000,
+          fetch: async () => new Response(null, {
+            status, headers: header === null ? {} : { 'Retry-After': header },
+          }),
+          sleep: async (ms) => sleeps.push(ms),
+          stopped: () => sleeps.length >= 1,
+        });
+        assert.equal(await watch(r.o), 0);
+        // The first failed call doubles the usual 1 s interval.
+        assert.deepEqual(sleeps, [expected], `HTTP ${status}, Retry-After: ${header}`);
+      }
+    }
+  } finally { Date.now = realNow; }
 });
 
 test('setup: http only for localhost, the key from a file, no key in any message', () => {
