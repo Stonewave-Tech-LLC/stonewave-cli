@@ -525,6 +525,11 @@ only checked as text and as the commands that would be run; they have not been s
 follows its documentation but has not been run against Codex, and `claude mcp add` has not been run by this tool on a machine
 with Claude Code.** Grok 1.0.62 was seen to fill the `${WAVE_AGENT_KEY}` header in from its environment (against a local test server, not against Wave itself).
 
+## Job runner: build and test on another computer
+
+A Windows computer with a connected agent can build or test a fixed commit when a task in Wave asks for it, without a language
+model: [docs/job-runner.md](docs/job-runner.md). It is a script for now, not a command of the program.
+
 ## setup and revoke
 
 ```bash
