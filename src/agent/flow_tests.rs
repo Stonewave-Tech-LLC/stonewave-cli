@@ -2306,6 +2306,102 @@ fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
 }
 
 #[test]
+fn inbox_asks_for_less_when_too_large_and_passes_over_the_entry_wave_names() {
+    // as the server writes it: its own hint names the newest number
+    let head = r#"{"since_seq":"7","next_seq":"30","new":true,"hint":"when you handled it, call seen_until with seq 30."}"#;
+    let big = r#"{"error":{"code":"result_too_large"}}"#;
+    let named = r#"{"error":{"code":"result_too_large","details":{"seq":8}}}"#;
+    let refused = |t: &str| tool_reply(&[t], true);
+    let asked = |rig: &Rig| -> Vec<(u64, u64)> {
+        rig.wave.seen()[1..]
+            .iter()
+            .map(|r| {
+                let v: Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+                let a = &v["params"]["arguments"];
+                (
+                    a["since_seq"].as_u64().unwrap(),
+                    a["limit"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let exec = Fake::new(&[]);
+
+    // 20, 10, 5, 2, 1: the entry 8 is named; then a full page from there on
+    let rig = talking(vec![
+        tool_reply(&[head], false),
+        refused(big),
+        refused(big),
+        refused(big),
+        refused(big),
+        refused(named),
+        tool_reply(
+            &[r#"{"items":[{"body":"@Sam later"}],"next_seq":25}"#],
+            false,
+        ),
+    ]);
+    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    assert!(!a.refused, "{}", a.text);
+    assert!(
+        a.text.contains("seq 8") && a.text.contains("@Sam later"),
+        "{}",
+        a.text
+    );
+    assert!(
+        a.text.contains("seen_until '{\"seq\":25}'") && !a.text.contains("30"),
+        "only what was shown may be marked: {}",
+        a.text
+    );
+    assert_eq!(
+        asked(&rig),
+        [(7, 20), (7, 10), (7, 5), (7, 2), (7, 1), (8, 20)]
+    );
+
+    // a smaller page fits: it is shown as a part, marked only up to its own end
+    let rig = talking(vec![
+        tool_reply(&[head], false),
+        refused(big),
+        tool_reply(
+            &[r#"{"items":[{"body":"@Sam first"}],"next_seq":14}"#],
+            false,
+        ),
+    ]);
+    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    assert!(a.text.contains("seen_until '{\"seq\":14}'"), "{}", a.text);
+    assert!(a.text.contains("stonewave agent inbox"), "{}", a.text);
+    assert!(!a.text.contains("30"), "{}", a.text);
+
+    // no entry named: nothing is passed over and nothing is offered to be marked
+    let rig = talking(vec![
+        tool_reply(&[head], false),
+        refused(big),
+        refused(big),
+        refused(big),
+        refused(big),
+        refused(big),
+    ]);
+    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    assert!(a.refused);
+    assert!(!a.text.contains("seen_until"), "{}", a.text);
+    assert!(!a.text.contains("30"), "{}", a.text);
+    assert_eq!(asked(&rig).len(), 5);
+
+    // refused for another reason on the first page: the same
+    let rig = talking(vec![
+        tool_reply(&[head], false),
+        refused(r#"{"error":{"code":"forbidden"}}"#),
+    ]);
+    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    assert!(a.refused);
+    assert!(
+        !a.text.contains("seen_until") && !a.text.contains("30"),
+        "{}",
+        a.text
+    );
+    assert_eq!(asked(&rig), [(7, 20)]);
+}
+
+#[test]
 fn the_new_words_parse() {
     let p = |w: &[&str]| {
         cli::parse(

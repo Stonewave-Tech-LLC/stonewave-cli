@@ -182,6 +182,59 @@ pub fn call(
     })
 }
 
+const INBOX_PAGE: u32 = 20;
+/// More entries than this in one run are not passed over one after the other.
+const INBOX_SKIPS: usize = 20;
+
+struct Page {
+    parts: Vec<String>,
+    refused: bool,
+    limit: u32,
+    skipped: Vec<u64>,
+}
+
+/// One page of the inbox after `since`. When Wave refuses it as too large (`result_too_large`), fewer entries are asked for, down to one.
+/// At one, Wave names the entry that does not fit (`error.details.seq`): that one is passed over. Without the number nothing is.
+fn inbox_page(ctx: &Ctx<'_>, s: &Session, mut since: u64) -> Result<Page, String> {
+    let mut limit = INBOX_PAGE;
+    let mut skipped = Vec::new();
+    loop {
+        let (parts, refused) = tool(
+            ctx,
+            s,
+            "inbox",
+            json!({ "since_seq": since, "limit": limit }),
+        )?;
+        let error = refused
+            .then(|| parts.last())
+            .flatten()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .map(|v| v["error"].clone())
+            .filter(|e| e["code"].as_str() == Some("result_too_large"));
+        if let Some(error) = error {
+            if limit > 1 {
+                limit /= 2;
+                continue;
+            }
+            match error["details"]["seq"].as_u64() {
+                Some(seq) if seq > since && skipped.len() < INBOX_SKIPS => {
+                    skipped.push(seq);
+                    since = seq;
+                    limit = INBOX_PAGE;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        return Ok(Page {
+            parts,
+            refused,
+            limit,
+            skipped,
+        });
+    }
+}
+
 /// `agent inbox`: what is new since Wave's own bookmark for this agent (`new_since`), with the content (`inbox`). Nothing is
 /// remembered here, so a sandbox that starts from nothing misses nothing; the agent says `seen_until` when it has handled it.
 pub fn inbox(ctx: &Ctx<'_>, agent: Option<&str>) -> Result<Answer, String> {
@@ -198,11 +251,39 @@ pub fn inbox(ctx: &Ctx<'_>, agent: Option<&str>) -> Result<Answer, String> {
     let mut bad = refused;
     let new = data.as_ref().and_then(|d| d["new"].as_bool()) == Some(true);
     if new && !refused {
-        let since = number("since_seq").unwrap_or(0);
-        let (items, r) = tool(ctx, &s, "inbox", json!({ "since_seq": since, "limit": 20 }))?;
-        out.extend(items);
-        bad = r;
-        if let Some(next) = number("next_seq") {
+        let page = inbox_page(ctx, &s, number("since_seq").unwrap_or(0))?;
+        // if less was read than `new_since` counted, only what was shown may be marked as handled
+        let part = page.limit < INBOX_PAGE || !page.skipped.is_empty();
+        // Wave's own answer says how far to mark as handled (`next_seq` and a `hint` naming it): not true for a part or a refusal
+        if (part || page.refused)
+            && let Some(last) = out.last_mut()
+            && let Ok(Value::Object(mut d)) = serde_json::from_str::<Value>(last)
+        {
+            d.remove("next_seq");
+            d.remove("hint");
+            *last = Value::Object(d).to_string();
+        }
+        let next = if part {
+            page.parts
+                .last()
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                .and_then(|d| d["next_seq"].as_u64())
+        } else {
+            number("next_seq")
+        };
+        for seq in &page.skipped {
+            out.push(match ctx.lang {
+                Lang::De => format!(
+                    "Ein Eintrag (seq {seq}) ist zu groß zum Lesen und wurde übergangen; er bleibt in Wave."
+                ),
+                Lang::En => format!(
+                    "One entry (seq {seq}) is too large to read and was passed over; it stays in Wave."
+                ),
+            });
+        }
+        out.extend(page.parts);
+        bad = page.refused;
+        if let Some(next) = next.filter(|_| !page.refused) {
             out.push(match ctx.lang {
                 Lang::De => {
                     format!("Wenn erledigt: stonewave agent call seen_until '{{\"seq\":{next}}}'")
@@ -211,6 +292,16 @@ pub fn inbox(ctx: &Ctx<'_>, agent: Option<&str>) -> Result<Answer, String> {
                     format!("When handled: stonewave agent call seen_until '{{\"seq\":{next}}}'")
                 }
             });
+            if page.limit < INBOX_PAGE {
+                out.push(
+                    ctx.lang
+                        .pick(
+                            "Das war nur ein Teil (die ganze Antwort war zu groß). Danach, frühestens nach 15 Sekunden, noch einmal: stonewave agent inbox",
+                            "This was only a part (the whole answer was too large). Afterwards, at the earliest in 15 seconds, run again: stonewave agent inbox",
+                        )
+                        .to_owned(),
+                );
+            }
         }
     }
     Ok(Answer {

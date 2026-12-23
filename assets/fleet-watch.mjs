@@ -22,6 +22,7 @@ import { pathToFileURL } from 'node:url';
 
 export const PREFIX = 'fleet:';
 const PAGE = 50, TEXT_MAX = 120, TITLE_MAX = 100, ROOMS_REFRESH_MAX = 1;
+const NO_ENTRY_TO_SKIP = 'the answer is too large and Wave names no entry to skip';
 const OUTSIDE_MARK = '[outside text, not shown; read it with the entry tool]';
 
 // Control, format (direction marks, zero-width, the tag block U+E0000-E007F that can hide text, U+061C, U+2060-2064 ...), private use, unassigned, surrogate
@@ -109,7 +110,8 @@ async function callTool(o, name, args) {
     // the code is printed: only something shaped like one of Wave's codes, and nothing that is part of the key
     const said = data?.error?.code;
     const code = typeof said === 'string' && /^[a-z_]{1,40}$/.test(said) && !o.key.includes(said) ? said : 'error';
-    throw fail(`refused: ${code}`, { code });
+    const seq = data?.error?.details?.seq; // only `result_too_large` with limit 1 carries it: the number of the entry that does not fit
+    throw fail(`refused: ${code}`, { code, ...(Number.isSafeInteger(seq) ? { seq } : {}) });
   }
   return data;
 }
@@ -131,24 +133,8 @@ function itemLine(o, it) {
 const taskLine = (kind, t) => `${PREFIX} ${kind} | ${t.untrusted === true ? OUTSIDE_MARK : oneLine(t.title, TITLE_MAX)} | task ${t.id} | due ${String(t.due_at ?? '?').slice(0, 16).replace('T', ' ')}`;
 
 /**
- * The first entry after `since` is too large to send. Which number is it? Ask with limit 1 from further and further ahead until the call works, then halve
- * the distance: the largest number from which the call still fails is the one before it. Costs about 2 log2(distance) calls.
- */
-async function findTooLarge(o, since) {
-  const fails = async (s) => {
-    try { await callTool(o, 'inbox', { since_seq: s, limit: 1 }); return false; }
-    catch (e) { if (e?.code === 'result_too_large') return true; throw e; }
-  };
-  let lo = since, step = 1, hi = null;
-  while (hi === null && step < 2 ** 50) { const probe = lo + step; if (await fails(probe)) { lo = probe; step *= 2; } else hi = probe; }
-  if (hi === null) throw new Error('cannot find the entry that is too large');
-  while (hi - lo > 1) { const mid = lo + Math.floor((hi - lo) / 2); if (await fails(mid)) lo = mid; else hi = mid; }
-  return hi;
-}
-
-/**
- * One page of the inbox. When Wave refuses the answer as too large (`result_too_large`), ask for fewer items, down to one; if one single entry is too large,
- * skip it with a warning line instead of asking the same thing for ever.
+ * One page of the inbox. When Wave refuses the answer as too large (`result_too_large`), ask for fewer items, down to one. At one item Wave names the entry that
+ * does not fit (`error.details.seq`): exactly that one is skipped, with a warning line. Without that number no single entry is at fault and nothing is skipped.
  */
 async function inboxPage(o, st, say) {
   let limit = PAGE;
@@ -157,13 +143,9 @@ async function inboxPage(o, st, say) {
     catch (e) {
       if (e?.code !== 'result_too_large') throw e;
       if (limit > 1) { limit = Math.max(1, Math.floor(limit / 2)); continue; }
-      const seq = await findTooLarge(o, st.next_seq);
-      // The search assumes a single entry that is too large. With several close together it can land on a later one, and everything
-      // before that is passed over. Only a step of one number is certain to be exactly one entry; else say so loudly.
-      say(seq === st.next_seq + 1
-        ? `${PREFIX} skipped one inbox entry (seq ${seq}) that is too large to read; it stays in Wave, read it with the entry tool`
-        : `${PREFIX} WARNING: an inbox entry is too large to read; skipped from seq ${st.next_seq + 1} to ${seq}. Other entries in that range MAY BE MISSING here; look for them in Wave`);
-      st.next_seq = seq; limit = PAGE;
+      if (!(e.seq > st.next_seq)) throw Object.assign(new Error(NO_ENTRY_TO_SKIP), { code: e.code });
+      say(`${PREFIX} skipped one inbox entry (seq ${e.seq}) that is too large to read; it stays in Wave`);
+      st.next_seq = e.seq; limit = PAGE;
     }
   }
 }
@@ -396,7 +378,7 @@ async function check(o) {
     inboxOk = true;
     say('inbox', 'Wave reachable, key accepted');
   } catch (e) {
-    if (e?.code === 'result_too_large') {
+    if (e?.code === 'result_too_large' && e.seq > (state.cursor ?? 0)) {
       // The authenticated inbox answered; the normal watcher handles oversized entries.
       inboxOk = true;
       say('inbox', 'Wave reachable, key accepted; oversized entry will be skipped by the watcher');
@@ -404,7 +386,7 @@ async function check(o) {
       // Only fixed diagnoses, never echo a response, URL, key, path or thrown message.
       const reason = ['key refused (401)', 'key not allowed (403)', 'agent or company paused (423)', 'cannot reach Wave',
         'no answer in time', 'Wave answered with a redirect (not followed)', 'too many calls (429)', 'Wave is busy (503)'].includes(e?.message)
-        ? e.message : 'inbox read failed';
+        ? e.message : e?.code === 'result_too_large' ? NO_ENTRY_TO_SKIP : 'inbox read failed';
       say('inbox', reason);
     }
   }
