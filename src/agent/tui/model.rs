@@ -210,6 +210,10 @@ pub enum Effect {
     Interactive {
         args: Vec<String>,
     },
+    /// Hands the whole terminal to the program behind the preview switch ([`super::handoff`]).
+    HandOver {
+        args: Vec<String>,
+    },
     FetchRooms {
         agent: String,
         key_env: Option<String>,
@@ -253,6 +257,8 @@ pub enum Event {
     Returned {
         code: i32,
     },
+    /// The program that had the whole terminal has ended.
+    HandedBack(super::handoff::Ended),
     Rooms(Result<Vec<Room>, String>),
     Done(Result<Vec<String>, String>),
     Fleet(Result<FleetView, FleetErr>),
@@ -921,6 +927,10 @@ pub struct App {
     pub account: AccountState,
     /// While the banner plays: where the crest of the wave is.
     pub crest: Option<f32>,
+    /// The preview switch of [`super::handoff`] is on and names a program.
+    pub preview: bool,
+    /// How full the arrow is (0 to 1) while Elara's preview is starting.
+    pub loading: Option<f32>,
     /// Whether an environment variable is set in the menu's own shell (never its value).
     pub env_probe: fn(&str) -> bool,
     /// What the last check of this computer found ("1 Warnung"), for the start page.
@@ -970,6 +980,8 @@ impl App {
             account: AccountState::Loading,
             quit: false,
             crest: None,
+            preview: false,
+            loading: None,
             env_probe: real_env_probe,
             server_note: None,
             lang: Lang::De,
@@ -1046,6 +1058,13 @@ impl App {
     pub fn on_key(&mut self, key: Key) -> Vec<Effect> {
         if key == Key::CtrlC {
             self.quit = true;
+            return vec![];
+        }
+        // the arrow is filling: Esc calls it off, other keys wait
+        if self.loading.is_some() {
+            if key == Key::Esc {
+                self.loading = None;
+            }
             return vec![];
         }
         if self.overlay.is_some() {
@@ -1277,12 +1296,72 @@ impl App {
                 }
                 State::SignedOut | State::Expired(_) => self.sign_in(),
             },
+            HomeArea::Elara if self.preview => {
+                self.enter_preview();
+                vec![]
+            }
             // the overview and the areas that are only announced
             _ => {
                 self.stack.push(Screen::Area { area, cursor: 0 });
                 vec![]
             }
         }
+    }
+
+    /// Enter on Elara while the preview switch is on: where her arrow is on screen it starts to fill, from anywhere
+    /// else (the search) the menu goes there first.
+    fn enter_preview(&mut self) {
+        let row = self
+            .home_areas()
+            .iter()
+            .position(|a| *a == HomeArea::Elara)
+            .unwrap_or(0);
+        let narrow = self.narrow();
+        let shown = match self.stack.last() {
+            Some(Screen::Start { cursor, .. }) => !narrow && *cursor == row,
+            Some(Screen::Detail { area, .. }) => *area == HomeArea::Elara,
+            _ => false,
+        };
+        if shown {
+            self.loading = Some(0.0);
+            return;
+        }
+        self.stack = vec![Screen::Start {
+            cursor: row,
+            act: None,
+        }];
+        if narrow {
+            self.stack.push(Screen::Detail {
+                area: HomeArea::Elara,
+                act: None,
+            });
+        }
+    }
+
+    /// A calm line when the preview did not end well.
+    fn handed_back(&mut self, ended: super::handoff::Ended) {
+        use super::handoff::Ended;
+        let text = match ended {
+            Ended::Fine | Ended::Interrupted => return,
+            Ended::Failed(code) => {
+                let code = code.map(|c| format!(" (Code {c})")).unwrap_or_default();
+                format!(
+                    "{}{code}.",
+                    self.lang.pick(
+                        "Elara ist unerwartet beendet worden",
+                        "Elara ended unexpectedly"
+                    )
+                )
+            }
+            Ended::NotStarted => self
+                .lang
+                .pick(
+                    "Elara ließ sich nicht starten.",
+                    "Elara could not be started.",
+                )
+                .to_owned(),
+        };
+        self.say(Level::Bad, &text);
     }
 
     /// What an area page lists.
@@ -1384,6 +1463,10 @@ impl App {
     pub fn run_action(&mut self, a: &'static Action) -> Vec<Effect> {
         let args = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
         if a.state == ActionState::Coming {
+            if a.area == HomeArea::Elara && self.preview {
+                self.enter_preview();
+                return vec![];
+            }
             self.stack.push(Screen::Area {
                 area: a.area,
                 cursor: 0,
@@ -2911,6 +2994,11 @@ impl App {
     // ---------------------------------------------------------------- results
 
     pub fn on_event(&mut self, ev: Event) -> Vec<Effect> {
+        // nothing waits for this one: the menu is where it was left
+        if let Event::HandedBack(ended) = ev {
+            self.handed_back(ended);
+            return vec![];
+        }
         if let Event::Fleet(r) = ev {
             self.fleet_read(r);
             return vec![];
@@ -3226,7 +3314,11 @@ impl App {
             },
             // read before the awaited result is looked at
             Event::CaptureSlow => self.say(Level::Bad, words::WAVE_SLOW_ASK_AGAIN),
-            Event::Fleet(_) | Event::FleetSlow | Event::Account(_) | Event::AccountSlow => {}
+            Event::Fleet(_)
+            | Event::FleetSlow
+            | Event::Account(_)
+            | Event::AccountSlow
+            | Event::HandedBack(_) => {}
         }
         vec![]
     }

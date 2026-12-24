@@ -9,11 +9,12 @@
 
 use crossterm::style::{Attribute, SetAttribute};
 
+use super::handoff::{self, Place};
 use super::home::{self, Detail, Hit, Tone};
 use super::model::{AddStep, App, Overlay, Screen, Step};
 use crate::actions::Area as HomeArea;
 use crate::lang::Lang;
-use crate::style::{ColorMode, ansi, pal};
+use crate::style::{ColorMode, Rgb, ansi, pal};
 
 use super::view::{clip, wrap};
 
@@ -31,6 +32,8 @@ enum St {
     Amber,
     /// The selected row: accent and bold, or reverse video without colour.
     Sel,
+    /// A piece of a picture: the colour and the one behind it.
+    Picture(Rgb, Option<Rgb>),
 }
 
 fn paint(m: ColorMode, st: St, s: &str) -> String {
@@ -51,6 +54,15 @@ fn paint(m: ColorMode, st: St, s: &str) -> String {
             ansi(SetAttribute(Attribute::NoReverse))
         ),
         St::Sel => m.fg_bold(pal::CYAN, s),
+        // without colour there is no picture: the words and the bar say it all
+        St::Picture(..) if m == ColorMode::None => " ".repeat(s.chars().count()),
+        St::Picture(fg, bg) => {
+            let mut out = String::new();
+            for ch in s.chars() {
+                m.cell(&mut out, ch, fg, bg);
+            }
+            out
+        }
     }
 }
 
@@ -476,6 +488,10 @@ fn draw_home(c: &mut Canvas, app: &App, cursor: usize, act: Option<usize>) {
             row == cursor && act.is_none() || row == cursor,
         );
     }
+    if app.preview && area == HomeArea::Elara {
+        draw_preview(c, app, wide_pane(c.w, c.h));
+        return;
+    }
     let d = home::detail(&app.snap, area, app.server_note.as_deref(), lang);
     let x = sx + 2;
     draw_detail(c, app, &d, x, top + 1, c.w.saturating_sub(x + 2), room, act);
@@ -508,6 +524,10 @@ fn draw_detail_page(c: &mut Canvas, app: &App, area: HomeArea, act: Option<usize
     let top = 2;
     let box_h = c.h.saturating_sub(top + 2).max(4);
     c.frame(0, top, c.w, box_h, area.label(lang));
+    if app.preview && area == HomeArea::Elara {
+        draw_preview(c, app, narrow_pane(c.w, c.h));
+        return;
+    }
     let d = home::detail(&app.snap, area, app.server_note.as_deref(), lang);
     draw_detail(
         c,
@@ -661,6 +681,121 @@ fn draw_detail(
         let mut cx = x;
         for (t, st) in row {
             cx = c.put(cx, y + i, t, *st);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ Elara behind the preview switch
+
+/// Where the right part of an area is: column, row, width, rows.
+type Pane = (usize, usize, usize, usize);
+
+/// As [`draw_home`] lays it out.
+fn wide_pane(w: usize, h: usize) -> Pane {
+    let x = list_width(w) + 3;
+    (
+        x,
+        2,
+        w.saturating_sub(x + 2),
+        h.saturating_sub(3).max(4) - 2,
+    )
+}
+
+/// As [`draw_detail_page`] lays it out.
+fn narrow_pane(w: usize, h: usize) -> Pane {
+    (2, 3, w.saturating_sub(4), h.saturating_sub(4).max(4) - 2)
+}
+
+/// The rows under the arrow: a gap, the name, up to two rows of text, a gap, the hint or the bar.
+const UNDER: usize = 6;
+
+/// The arrow in a pane of a screen, when there is room for one.
+fn arrow_in((x, y, w, rows): Pane) -> Option<Place> {
+    let h = (rows.saturating_sub(UNDER) * 2).min(26).min(w);
+    (h >= 12).then(|| Place {
+        x: x as f64 + w as f64 / 2.0,
+        y: (y * 2 + 1) as f64 + h as f64 / 2.0,
+        h: h as f64,
+    })
+}
+
+/// Where the arrow is on a screen of `w` by `h`: nowhere when the preview's page is not the one shown.
+pub fn arrow_place(app: &App, w: usize, h: usize) -> Option<Place> {
+    let pane = match app.top() {
+        Screen::Start { cursor, .. }
+            if w >= home::NARROW && app.home_areas().get(*cursor) == Some(&HomeArea::Elara) =>
+        {
+            wide_pane(w, h)
+        }
+        Screen::Detail {
+            area: HomeArea::Elara,
+            ..
+        } => narrow_pane(w, h),
+        _ => return None,
+    };
+    (app.preview && !super::view::too_small(w, h)).then(|| arrow_in(pane))?
+}
+
+fn draw_preview(c: &mut Canvas, app: &App, pane: Pane) {
+    let lang = app.lang;
+    let (x, y, w, rows) = pane;
+    if w < 8 || rows == 0 {
+        return;
+    }
+    let mut row = y;
+    if let Some(at) = arrow_in(pane) {
+        for (cx, cy, ch, fg, bg) in handoff::arrow(at, app.loading) {
+            c.put(cx, cy, &ch.to_string(), St::Picture(fg, bg));
+        }
+        row = ((at.y + at.h / 2.0) / 2.0).ceil() as usize + 1;
+    }
+    let end = y + rows;
+    let mut line = |c: &mut Canvas, parts: &[(&str, St)]| {
+        if row < end {
+            let n: usize = parts.iter().map(|(t, _)| t.chars().count()).sum();
+            c.runs(x + w.saturating_sub(n) / 2, row, parts);
+        }
+        row += 1;
+    };
+    line(
+        c,
+        &[(
+            &clip(lang.pick("Elara im Terminal", "Elara in the terminal"), w),
+            St::Bold,
+        )],
+    );
+    let about = lang.pick(
+        "Gib ihr Aufgaben und sprich jederzeit dazwischen.",
+        "Give her tasks and cut in whenever you like.",
+    );
+    for text in wrap(about, w).into_iter().take(2) {
+        line(c, &[(&text, St::Grey)]);
+    }
+    line(c, &[("", St::Plain)]);
+    match app.loading {
+        None => line(
+            c,
+            &[
+                (" Enter ", St::Sel),
+                (lang.pick("  Starten", "  Start"), St::Plain),
+            ],
+        ),
+        Some(p) => {
+            let bar = 26.min(w.saturating_sub(8));
+            let full = ((p * bar as f32).round() as usize).min(bar);
+            let (word, st) = if p < 1.0 {
+                (lang.pick("lädt", "loading"), St::Accent)
+            } else {
+                (lang.pick("bereit", "ready"), St::Green)
+            };
+            line(
+                c,
+                &[
+                    (&format!("{word:<8}"), st),
+                    (&"━".repeat(full), St::Accent),
+                    (&"━".repeat(bar - full), St::Dim),
+                ],
+            );
         }
     }
 }

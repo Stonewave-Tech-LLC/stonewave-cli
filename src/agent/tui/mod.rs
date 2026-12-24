@@ -30,6 +30,7 @@ use super::station_run::{self, KeySource};
 use crate::connect::{Account, Curl};
 use crate::style::ColorMode;
 
+pub mod handoff;
 pub mod home;
 pub mod home_view;
 pub mod intro;
@@ -57,6 +58,11 @@ pub trait World {
     fn capture(&mut self, args: &[String]) -> (i32, Vec<String>);
     /// Runs `stonewave <args>` with the terminal. The caller has left the full screen.
     fn interactive(&mut self, args: &[String]) -> i32;
+    /// Runs the program behind the preview switch with the terminal. The caller has lent it out.
+    fn hand_over(&mut self, args: &[String]) -> handoff::Ended {
+        let _ = args;
+        handoff::Ended::NotStarted
+    }
     /// The read of the rooms (asks Wave). Returned as a job, because it runs beside the menu and may take long.
     fn rooms_job(&mut self, agent: &str, key_env: Option<&str>, wave_url: &str) -> RoomsJob;
     /// Like `capture` for a command that asks Wave; it runs beside the menu and must stop (with its child) once the flag is set.
@@ -85,6 +91,14 @@ pub trait Console {
     /// After the command: waits for Enter, then takes the screen again.
     /// `pause`: wait for Enter first, so what the command printed can be read (not after a sign-in that worked).
     fn resume(&mut self, pause: bool);
+    /// Lends the terminal to another program that takes the whole screen itself.
+    fn lend(&mut self) {
+        self.suspend();
+    }
+    /// Takes it back, however the program left it. `pause`: as in [`Console::resume`].
+    fn take_back(&mut self, pause: bool) {
+        self.resume(pause);
+    }
 }
 
 const FRAME: Duration = Duration::from_millis(50);
@@ -101,6 +115,9 @@ pub struct Timing {
     pub idle: Duration,
     /// How long the banner's wave plays (when the loop is told to play it).
     pub intro: Duration,
+    /// How long the preview's arrow takes to fill, and how long "ready" stays.
+    pub load: Duration,
+    pub ready: Duration,
 }
 
 impl Default for Timing {
@@ -109,6 +126,8 @@ impl Default for Timing {
             read_limit: READ_LIMIT,
             idle: IDLE_REFRESH,
             intro: intro::FULL,
+            load: handoff::LOAD,
+            ready: handoff::READY,
         }
     }
 }
@@ -145,6 +164,13 @@ fn run_effects(
                 Event::Returned { code }
             }
             // Wave is asked beside the menu: the answer comes back through `pump`
+            Effect::HandOver { args } => {
+                con.lend();
+                let ended = world.hand_over(&args);
+                // what a program that failed had to say stays readable until Enter
+                con.take_back(matches!(ended, handoff::Ended::Failed(_)));
+                Event::HandedBack(ended)
+            }
             Effect::FetchRooms {
                 agent,
                 key_env,
@@ -226,6 +252,7 @@ pub fn run_loop_timed(
     let mut last_tick = Instant::now();
     let mut intro = animate.then_some(started);
     let mut first = true;
+    let mut loading_since: Option<Instant> = None;
     while !app.quit {
         let (cols, rows) = con.size();
         // a terminal that became too narrow for the banner has no wave to wait for
@@ -243,7 +270,37 @@ pub fn run_loop_timed(
         }
         pump(app, world, con, mode, started, &mut reads);
         app.set_size(cols, rows);
+        let loaded = match app.loading {
+            None => {
+                loading_since = None;
+                None
+            }
+            Some(_) => {
+                let since = loading_since.get_or_insert_with(Instant::now).elapsed();
+                app.loading =
+                    Some((since.as_secs_f32() / timing.load.as_secs_f32().max(0.001)).min(1.0));
+                Some(since)
+            }
+        };
         draw(app, con, mode, started);
+        if loaded.is_some_and(|since| since >= timing.load + timing.ready) {
+            let (w, h) = con.size();
+            let args = home_view::arrow_place(app, w, h)
+                .filter(|_| mode != ColorMode::None)
+                .map_or_else(Vec::new, |p| p.args());
+            app.loading = None;
+            loading_since = None;
+            run_effects(
+                app,
+                world,
+                con,
+                mode,
+                started,
+                &mut reads,
+                vec![Effect::HandOver { args }],
+            );
+            continue;
+        }
         // right after the first picture: how the fleet is, for the start page
         if first {
             first = false;
@@ -253,11 +310,12 @@ pub fn run_loop_timed(
                 continue;
             }
         }
-        let wait = if intro.is_some() || app.busy.is_some() || reads.pending() {
-            FRAME
-        } else {
-            timing.idle
-        };
+        let wait =
+            if intro.is_some() || app.busy.is_some() || app.loading.is_some() || reads.pending() {
+                FRAME
+            } else {
+                timing.idle
+            };
         match con.next(wait) {
             Some(Some(key)) => {
                 // any key ends the banner's wave at once, and is used up by that: it does not also act in the menu (Ctrl-C and the
@@ -332,6 +390,8 @@ struct Screen {
     last: Vec<String>,
     size: (u16, u16),
     active: bool,
+    /// The modes from before the terminal was lent to another program.
+    lent: Option<handoff::Modes>,
 }
 
 impl Screen {
@@ -349,6 +409,7 @@ impl Screen {
             last: Vec::new(),
             size: terminal::size().unwrap_or((80, 24)),
             active: true,
+            lent: None,
         })
     }
 
@@ -462,6 +523,32 @@ impl Console for Screen {
         self.leave();
     }
 
+    /// The full screen stays, so the other program draws over what is there without a flash of the shell; only raw mode
+    /// is given up. A panic meanwhile still restores everything.
+    fn lend(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let _ = write!(self.out, "{}", handoff::BELOW);
+        let _ = self.out.flush();
+        self.lent = Some(handoff::Modes::save());
+    }
+
+    fn take_back(&mut self, pause: bool) {
+        if let Some(modes) = self.lent.take() {
+            modes.restore();
+        }
+        let _ = write!(self.out, "{}", handoff::RESET);
+        let _ = self.out.flush();
+        SCREEN_ON.store(false, Ordering::SeqCst);
+        self.active = false;
+        self.resume(pause);
+        // what was typed while the other program had the terminal is not meant for the menu
+        while self.active && event::poll(Duration::ZERO).unwrap_or(false) {
+            if event::read().is_err() {
+                break;
+            }
+        }
+    }
+
     fn resume(&mut self, pause: bool) {
         // wait for Enter in the normal screen, so what the command printed can be read
         if pause {
@@ -489,6 +576,8 @@ impl Console for Screen {
 pub struct Real {
     dirs: Dirs,
     exe: PathBuf,
+    /// The program behind the preview switch.
+    preview: Option<PathBuf>,
     /// Which coding agents are installed does not change while the menu is open: asked once.
     engines: Option<Vec<model::EngineRow>>,
 }
@@ -599,6 +688,14 @@ impl World for Real {
                 1
             }
         }
+    }
+
+    fn hand_over(&mut self, args: &[String]) -> handoff::Ended {
+        let Some(program) = &self.preview else {
+            return handoff::Ended::NotStarted;
+        };
+        let _guard = CtrlCForChild::new();
+        handoff::run(program, args)
     }
 
     fn rooms_job(&mut self, agent: &str, key_env: Option<&str>, wave_url: &str) -> RoomsJob {
@@ -914,6 +1011,7 @@ pub fn main(at_agents: bool, lang: crate::lang::Lang) -> ExitCode {
         dirs,
         exe,
         engines: None,
+        preview: handoff::program(&|k| std::env::var_os(k)),
     };
     let snap = world.snapshot();
     let mut app = if at_agents {
@@ -922,6 +1020,7 @@ pub fn main(at_agents: bool, lang: crate::lang::Lang) -> ExitCode {
         App::start(snap)
     }
     .with_lang(lang);
+    app.preview = world.preview.is_some();
     let mode = color_mode();
     let mut screen = match Screen::enter() {
         Ok(s) => s,

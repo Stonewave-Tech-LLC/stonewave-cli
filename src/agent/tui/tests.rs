@@ -71,6 +71,9 @@ struct Fake {
     log: Vec<String>,
     /// The raw argument vector of every interactive call.
     interactive_args: Vec<Vec<String>>,
+    /// The words of every handover to the program behind the preview switch, and how that program is to end (it is really started).
+    handed: Vec<Vec<String>>,
+    hand_ends: Option<&'static str>,
     /// What the connect command leaves behind: an agent with this name.
     sign_in_makes: Option<String>,
     /// The agent is made although the command ends with an error (a late step failed).
@@ -118,6 +121,14 @@ impl World for Fake {
             return (*code, lines.clone());
         }
         (self.capture_code, self.capture_lines.clone())
+    }
+
+    fn hand_over(&mut self, args: &[String]) -> super::handoff::Ended {
+        self.handed.push(args.to_vec());
+        match self.hand_ends {
+            Some(mode) => handoff_tests::really_ends(mode),
+            None => super::handoff::Ended::NotStarted,
+        }
     }
 
     fn interactive(&mut self, args: &[String]) -> i32 {
@@ -3263,6 +3274,8 @@ struct TimedTerm {
     t0: Instant,
     script: VecDeque<(Duration, Key)>,
     frames: Vec<(Duration, String)>,
+    /// For every resume: whether the menu waited for Enter first.
+    pauses: Vec<bool>,
 }
 
 impl TimedTerm {
@@ -3274,6 +3287,7 @@ impl TimedTerm {
                 .map(|(ms, k)| (Duration::from_millis(*ms), *k))
                 .collect(),
             frames: Vec::new(),
+            pauses: Vec::new(),
         }
     }
 
@@ -3313,7 +3327,9 @@ impl Console for TimedTerm {
 
     fn suspend(&mut self) {}
 
-    fn resume(&mut self, _: bool) {}
+    fn resume(&mut self, pause: bool) {
+        self.pauses.push(pause);
+    }
 }
 
 /// The menu's time limit in the tests that wait for it to pass. Assertions about what comes after it have wide windows, so a slow CI
@@ -4647,6 +4663,9 @@ fn a_terminal_too_narrow_for_the_banner_never_waits_for_the_wave() {
 
 #[path = "home_tests.rs"]
 mod home_tests;
+
+#[path = "handoff_tests.rs"]
+mod handoff_tests;
 
 #[path = "account_tests.rs"]
 mod account_tests;
