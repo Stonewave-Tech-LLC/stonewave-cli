@@ -374,7 +374,7 @@ Any other fault Wave reports is exit `1` with `"error": "wave_error"`. A key Wav
 
 A key that `agent connect` stored goes to the address recorded then, and to no other. `--wave URL` or `STONEWAVE_WAVE_URL` may name that address
 again; when one of them names another, one sentence says so and nothing is sent. An agent without a usable record on this computer sends nothing:
-connect it again. `agent run` checks `WAVE_MCP_URL`, which the program it starts inherits, in the same way. A key that was never connected here (a variable filled from a secret store) has no record: `--wave URL`, else `STONEWAVE_WAVE_URL`,
+connect it again. `agent run` checks `WAVE_MCP_URL`, which the program it starts inherits, in the same way. For a command that names no coding agent (a start script), it also starts nothing when another agent on this computer set up a program's `wave` entry for another Wave address. A key that was never connected here (a variable filled from a secret store) has no record: `--wave URL`, else `STONEWAVE_WAVE_URL`,
 says where Wave is.
 
 ## What the CLI will not do

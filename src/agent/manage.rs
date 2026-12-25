@@ -1480,6 +1480,15 @@ pub fn plan_run(
             return Err(why);
         }
     }
+    // a command that names no coding agent (a script, a wrapper) may start any of them
+    if named(cmd).is_empty()
+        && let Some(other) = set_up_for_another_wave(dirs, &name, &st.mcp_url)
+    {
+        return Err(lang.pick(
+            format!("nichts gestartet: {other} hat den Eintrag `wave` eines Programms für eine andere Wave-Adresse eingerichtet, der Schlüssel von {name} könnte dorthin gehen. Wird {other} nicht mehr gebraucht: `stonewave agent disconnect --agent {other}`, dann `stonewave agent connect` noch einmal. `agent call` und `inbox` gehen mit `--agent {name}`."),
+            format!("nothing was started: {other} set up the `wave` entry of a program for another Wave address, so the key of {name} could go there. If {other} is no longer needed: `stonewave agent disconnect --agent {other}`, then `stonewave agent connect` again. `agent call` and `inbox` work with `--agent {name}`."),
+        ));
+    }
     let warning = (key::is_private(&key_path) == Some(false)).then(|| {
         lang.pick(
             format!(
@@ -1503,8 +1512,19 @@ pub fn plan_run(
 /// The coding agents the command starts, as far as its words say; one that names none (a script, a wrapper) may start the one the
 /// agent was connected for.
 fn started(cmd: &[String], st: Option<&State>) -> Vec<Engine> {
-    let named: Vec<Engine> = cmd
-        .iter()
+    let named = named(cmd);
+    if !named.is_empty() {
+        return named;
+    }
+    st.and_then(|s| Engine::parse(&s.engine))
+        .filter(|e| *e != Engine::Other)
+        .into_iter()
+        .collect()
+}
+
+/// The coding agents named by the words of a command.
+fn named(cmd: &[String]) -> Vec<Engine> {
+    cmd.iter()
         .filter_map(|word| {
             let file = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
             let stem = match file.rsplit_once('.') {
@@ -1515,14 +1535,19 @@ fn started(cmd: &[String], st: Option<&State>) -> Vec<Engine> {
                 .into_iter()
                 .find(|e| e.program() == Some(stem))
         })
-        .collect();
-    if !named.is_empty() {
-        return named;
-    }
-    st.and_then(|s| Engine::parse(&s.engine))
-        .filter(|e| *e != Engine::Other)
-        .into_iter()
         .collect()
+}
+
+/// Another connected agent here that set up the `wave` entry of any coding agent for another Wave than the one at `mcp_url`.
+fn set_up_for_another_wave(dirs: &Dirs, agent: &str, mcp_url: &str) -> Option<String> {
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            other.mcp_entry.as_ref()?;
+            (!engine::same_address(&other.mcp_url, mcp_url)).then_some(name)
+        })
 }
 
 /// Why `run` must not start this program: its `wave` entry would take the key to a Wave that is not the key's.
@@ -1656,6 +1681,33 @@ mod tests {
             let e = ask(said, mcp).unwrap_err();
             assert!(e.starts_with("nothing was sent") && e.contains(by), "{e}");
         }
+        // a second agent set up a program's `wave` entry: a command that names no coding agent may start that program
+        let second = |wave: &str| {
+            let mut st = sample("agent-b");
+            st.wave_url = wave.to_owned();
+            st.mcp_url = format!("{wave}/mcp");
+            st.mcp_entry = Some(super::super::state::EntryRec {
+                kind: "codex".to_owned(),
+                name: "wave".to_owned(),
+                file: None,
+            });
+            st.save(&dirs.state_file("agent-b")).unwrap();
+        };
+        let start = |first: &str| {
+            let fake = Fake::new(&[first]);
+            let cmd = vec![first.to_owned()];
+            let said = Default::default();
+            plan_run(&dirs, &fake, Some("agent-a"), &cmd, said, None, Lang::En)
+        };
+        second("https://elsewhere.test");
+        for first in ["/opt/start.sh", "start-agent"] {
+            let e = start(first).unwrap_err();
+            assert!(e.starts_with("nothing was started: agent-b"), "{e}");
+        }
+        // one that names its coding agent is judged by where that agent's entry points
+        assert!(start("claude").is_ok());
+        second(&recorded);
+        assert!(start("/opt/start.sh").is_ok());
         assert!(
             plan_run(&dirs, &fake, None, &[], Default::default(), None, Lang::En)
                 .unwrap_err()
