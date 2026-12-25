@@ -162,6 +162,8 @@ impl Home {
                 "bot",
                 "--workdir",
                 &work,
+                "--rooms",
+                "x",
             ];
             v.extend_from_slice(&["--claude", common::binary_path(), last]);
             v.extend_from_slice(key);
