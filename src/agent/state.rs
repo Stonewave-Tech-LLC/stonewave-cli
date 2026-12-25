@@ -32,7 +32,11 @@ pub struct ServiceRec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
+    /// The name everything of this agent has on this computer (files, service, `--agent`).
     pub agent: String,
+    /// The key the agent has in Wave. Another than `agent` only when another connection had that name here first: keys are unique
+    /// inside one company only.
+    pub wave_agent: String,
     pub agent_name: String,
     pub agent_id: String,
     pub team: String,
@@ -54,7 +58,7 @@ pub struct State {
 
 impl State {
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "version": STATE_VERSION,
             "stonewave": crate::VERSION,
             "agent": self.agent,
@@ -74,7 +78,11 @@ impl State {
                 "script": self.script,
                 "wake_log": self.wake_log,
             }
-        })
+        });
+        if self.wave_agent != self.agent {
+            v["wave_agent"] = json!(self.wave_agent);
+        }
+        v
     }
 
     pub fn from_json(v: &Value) -> Option<State> {
@@ -116,6 +124,8 @@ impl State {
             return None;
         }
         Some(State {
+            // not written when both are the same, as in every state of an older version
+            wave_agent: s(&["wave_agent"]).unwrap_or_else(|| agent.clone()),
             agent,
             agent_name: s(&["agent_name"])?,
             agent_id: s(&["agent_id"])?,
@@ -161,7 +171,7 @@ impl State {
     }
 }
 
-/// The agents that have a state file in `config`, by agent key.
+/// The agents that have a state file in `config`, by their name on this computer.
 pub fn list(config: &Path) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     let Ok(rd) = std::fs::read_dir(config) else {
@@ -208,6 +218,7 @@ pub fn list_keys(config: &Path) -> Vec<String> {
 pub fn sample(agent: &str) -> State {
     State {
         agent: agent.into(),
+        wave_agent: agent.into(),
         agent_name: "Grok (Mac)".into(),
         agent_id: "11111111-2222-4333-8444-555555555555".into(),
         team: "ops".into(),

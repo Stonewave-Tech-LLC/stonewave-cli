@@ -37,6 +37,8 @@ pub enum Report {
     },
     Connected {
         agent: String,
+        /// The agent's name on this computer, when it is not the key it has in Wave.
+        local_name: Option<String>,
         team: String,
         company: String,
     },
@@ -151,18 +153,25 @@ impl<C: Clock> JsonUi<C> {
             ),
             Some(Report::Connected {
                 agent,
+                local_name,
                 team,
                 company,
-            }) => (
-                json!({
+            }) => {
+                let mut v = json!({
                     "state": "connected",
                     "agent": scrub(&agent),
                     "team": scrub(&team),
                     "company": scrub(&company),
                     "next": "Run `stonewave agent call start_here`, then `stonewave agent inbox`.",
-                }),
-                0,
-            ),
+                });
+                if let Some(name) = local_name {
+                    v["next"] = json!(format!(
+                        "On this computer this connection is called `{name}`: add `--agent {name}` to every `stonewave agent` command. Run `stonewave agent call start_here --agent {name}`, then `stonewave agent inbox --agent {name}`."
+                    ));
+                    v["local_name"] = json!(name);
+                }
+                (v, 0)
+            }
             Some(Report::Declined) => (
                 json!({"state": "declined", "next": "Tell your person and stop."}),
                 EXIT_DECLINED,

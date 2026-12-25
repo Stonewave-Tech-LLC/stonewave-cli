@@ -8,15 +8,18 @@
 use std::time::Duration;
 
 use super::Ctx;
-use super::dirs::Os;
+use super::agent_mode::key_agent_id;
+use super::dirs::{Dirs, Os};
 use super::engine::{self, Engine, Registered};
-use super::key::{Acl, check_writable, ensure_private_dir, write_private_file};
+use super::key::{Acl, check_writable, ensure_private_dir, read_key_file, write_private_file};
 use super::pending::{self, Pending};
 use super::report::Report;
 use super::signin::account_sentence;
-use super::state::{EntryRec, State};
+use super::state::{self, EntryRec, State};
 use super::station;
+use super::station_run;
 use super::timefmt;
+use super::tui::profile::Profile;
 use super::ui::Ui;
 use super::wave::{self, MintRequest, WaveError};
 use crate::connect::{
@@ -813,10 +816,11 @@ pub fn connect_step(
             Ok(path) => {
                 ui.blank();
                 ui.heading(lang.pick("Weck-Dienst", "Wake service"));
-                let log = ctx.dirs.wake_log(&grant.agent).display().to_string();
+                // the file's name is only certain once Wave made the key: the folder here, the file below
+                let logs = ctx.dirs.state.display();
                 ui.note(&lang.pick(
-                    format!("Ein kleines Programm läuft im Hintergrund, unter deinem Benutzer (nie als root). Es fragt Wave, was an den Agenten gerichtet wurde, und schreibt für jede neue Sache eine Zeile nach {log}."),
-                    format!("A small background program, under your user (never root), asks Wave what was addressed to the agent and writes one line per new thing to {log}."),
+                    format!("Ein kleines Programm läuft im Hintergrund, unter deinem Benutzer (nie als root). Es fragt Wave, was an den Agenten gerichtet wurde, und schreibt für jede neue Sache eine Zeile in eine Protokolldatei in {logs}."),
+                    format!("A small background program, under your user (never root), asks Wave what was addressed to the agent and writes one line per new thing to a log file in {logs}."),
                 ));
                 ui.note(lang.pick(
                     "Eine Sitzung, die diese Datei verfolgt, kann damit aufwachen.",
@@ -1022,7 +1026,9 @@ pub fn connect_step(
     };
 
     // ---- from here on the key exists: keep it before anything else
-    let agent = minted.agent.key.clone();
+    // the name of everything on this computer; what Wave is asked and told stays its own key and id
+    let agent = local_name(ctx.dirs, &wave_addr, &minted);
+    let renamed = agent != minted.agent.key;
     let key_path = ctx.dirs.key_file(&agent);
     let mut key_warned = false;
     match write_private_file(&key_path, minted.key.expose().as_bytes(), &acl) {
@@ -1065,6 +1071,13 @@ pub fn connect_step(
         ),
     );
 
+    if renamed {
+        let theirs = &minted.agent.key;
+        ui.warn(&lang.pick(
+            format!("Diese Verbindung heißt auf diesem Computer `{agent}`, nicht `{theirs}` wie in Wave (den Namen hatte eine andere Verbindung zuerst): nimm `--agent {agent}`."),
+            format!("On this computer this connection is called `{agent}`, not `{theirs}` as in Wave (another connection had that name first): use `--agent {agent}`."),
+        ));
+    }
     let old = State::load(&ctx.dirs.state_file(&agent)).ok();
     if old.is_some() {
         ui.note(lang.pick(
@@ -1094,6 +1107,7 @@ pub fn connect_step(
     };
     let mut st = State {
         agent: agent.clone(),
+        wave_agent: minted.agent.key.clone(),
         agent_name: minted.agent.name.clone(),
         agent_id: minted.agent.id.clone(),
         team: minted.team.key.clone(),
@@ -1135,16 +1149,21 @@ pub fn connect_step(
     };
     save(&st, ui);
     let mut all_well = true;
+    let mut entry_is_anothers = false;
 
     // ---- the engine
-    match engine::register(
-        engine,
-        ctx.exec,
-        program.as_deref(),
-        &mcp_url,
-        ctx.dirs,
-        lang,
-    ) {
+    let registered = match other_wave_entry(ctx.dirs, engine, &agent, &mcp_url) {
+        Some(other) => Err(engine::RegisterError::OtherWave(other)),
+        None => engine::register(
+            engine,
+            ctx.exec,
+            program.as_deref(),
+            &mcp_url,
+            ctx.dirs,
+            lang,
+        ),
+    };
+    match registered {
         Ok(Registered::NothingToWrite) => {
             ui.ok(lang.pick("Wave-Adresse", "Wave address"), &mcp_url);
             ui.note(&lang.pick(
@@ -1200,6 +1219,23 @@ pub fn connect_step(
             ui.note(lang.pick(
                 "Entferne oder benenne ihn um und starte `stonewave agent connect` noch einmal. Die Schlüsseldatei liegt bereit.",
                 "Remove or rename it, then run `stonewave agent connect` again. The key file is in place.",
+            ));
+        }
+        Err(engine::RegisterError::OtherWave(other)) => {
+            all_well = false;
+            entry_is_anothers = true;
+            let label = engine.label();
+            ui.fail(&lang.pick(
+                format!("{label} wurde nicht geändert"),
+                format!("{label} was not changed"),
+            ));
+            ui.note(&lang.pick(
+                format!("Den Eintrag `wave` nutzt der Agent {other}, der mit einer anderen Wave-Adresse verbunden ist. Es gibt nur einen solchen Eintrag je Programm, darum blieb er, wie er ist."),
+                format!("The entry `wave` is used by agent {other}, which is connected to another Wave address. There is only one such entry per program, so it was left as it is."),
+            ));
+            ui.note(&lang.pick(
+                format!("`stonewave agent call` und `inbox` gehen mit `--agent {agent}`. Starte diesen Agenten nicht mit `agent run` in {label}: `wave` dort würde seinen Schlüssel an das andere Wave schicken. Soll `wave` diesem Agenten gehören: `stonewave agent disconnect --agent {other}`, dann noch einmal `connect`."),
+                format!("`stonewave agent call` and `inbox` work with `--agent {agent}`. Do not start this agent with `agent run` in {label}: `wave` there would send its key to the other Wave. To give `wave` to this agent: `stonewave agent disconnect --agent {other}`, then `connect` again."),
             ));
         }
         Err(engine::RegisterError::Failed(m)) => {
@@ -1302,6 +1338,7 @@ pub fn connect_step(
     if all_well {
         ui.report(Report::Connected {
             agent: minted.agent.name.clone(),
+            local_name: renamed.then(|| agent.clone()),
             team: minted.team.name.clone(),
             company: approved.company_name.clone(),
         });
@@ -1327,27 +1364,41 @@ pub fn connect_step(
             ),
         ),
     );
+    // where the name is not the obvious one, every command line says which agent
+    let which = if renamed || entry_is_anothers {
+        format!(" --agent {agent}")
+    } else {
+        String::new()
+    };
     match engine.program() {
+        // `wave` in that program is another Wave: starting it with this key is not offered
+        _ if entry_is_anothers => {}
         Some(p) => ui.kv(
             lang.pick("Starten", "Start"),
-            &format!("stonewave agent run -- {p}"),
+            &format!("stonewave agent run{which} -- {p}"),
         ),
         None => ui.kv(
             lang.pick("Starten", "Start"),
-            lang.pick(
-                "stonewave agent run -- <Befehl deines Agenten>",
-                "stonewave agent run -- <your agent's command>",
+            &lang.pick(
+                format!("stonewave agent run{which} -- <Befehl deines Agenten>"),
+                format!("stonewave agent run{which} -- <your agent's command>"),
             ),
         ),
     }
-    if two_step {
-        ui.kv("Wave", "stonewave agent call start_here");
-        ui.kv(lang.pick("Neues", "News"), "stonewave agent inbox");
+    if two_step || entry_is_anothers {
+        ui.kv("Wave", &format!("stonewave agent call start_here{which}"));
+        ui.kv(
+            lang.pick("Neues", "News"),
+            &format!("stonewave agent inbox{which}"),
+        );
     }
-    ui.kv(lang.pick("Prüfen", "Check"), "stonewave agent status");
+    ui.kv(
+        lang.pick("Prüfen", "Check"),
+        &format!("stonewave agent status{which}"),
+    );
     ui.kv(
         lang.pick("Entfernen", "Remove"),
-        "stonewave agent disconnect",
+        &format!("stonewave agent disconnect{which}"),
     );
     ui.flush()?;
     Ok(if all_well {
@@ -1355,4 +1406,116 @@ pub fn connect_step(
     } else {
         Outcome::Failed
     })
+}
+
+/// The names a connection may have on this computer, in the order they are tried: the key it has in Wave, then
+/// `<key>-<company>`, then numbered. Both parts are cut where the whole would be longer than a name may be.
+fn names<'a>(key: &'a str, company: &'a str) -> impl Iterator<Item = String> + 'a {
+    let joined = move |n: u32| {
+        let number = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        // 40 is what `is_agent_slug` allows; the company keeps at least 12 of its characters
+        let room = 39 - number.len();
+        let k = key.len().min(room - company.len().min(12));
+        let c = company.len().min(room - k);
+        format!(
+            "{}-{}{number}",
+            key[..k].trim_end_matches('-'),
+            company[..c].trim_end_matches('-')
+        )
+    };
+    std::iter::once(key.to_owned()).chain((1..).map(joined))
+}
+
+/// The name the files of the agent Wave just made a key for have here. A key is only unique inside one company, so the name of
+/// another connection is never taken; a connection (Wave address, company, key) keeps the name it has.
+fn local_name(dirs: &Dirs, wave: &Account, minted: &wave::Minted) -> String {
+    let key = &minted.agent.key;
+    let same_wave = |url: &str| {
+        Account::parse_as("Wave", url).is_ok_and(|a| a.base().eq_ignore_ascii_case(wave.base()))
+    };
+    let mine: Vec<String> = state::list(&dirs.config)
+        .into_iter()
+        .filter(|(_, p)| {
+            State::load(p).is_ok_and(|s| {
+                s.wave_agent == *key && s.company == minted.company && same_wave(&s.wave_url)
+            })
+        })
+        .map(|(name, _)| name)
+        .collect();
+    if let Some(name) = mine.iter().find(|n| *n == key).or_else(|| mine.first()) {
+        return name.clone();
+    }
+    // a key file without a state file is a connect that was cut off: ours only if the key in it is this agent's
+    let cut_off = |name: &String| {
+        !dirs.state_file(name).exists()
+            && read_key_file(&dirs.key_file(name)).is_ok_and(|k| {
+                key_agent_id(&k).is_some_and(|id| id.eq_ignore_ascii_case(&minted.agent.id))
+            })
+    };
+    // nothing of anybody: no key, no state, and no station of an agent whose key comes from the environment
+    let free = |name: &String| {
+        !dirs.key_file(name).is_file()
+            && !dirs.state_file(name).is_file()
+            && !station_run::paths(dirs, name).state.exists()
+            && Profile::load(dirs, name).is_none_or(|p| p.key_env.is_none())
+    };
+    names(key, &minted.company)
+        .take(100)
+        .find(cut_off)
+        .or_else(|| names(key, &minted.company).find(free))
+        .expect("the numbers go on until a name is free")
+}
+
+/// The other connected agent whose `wave` entry in this program has another address. There is one such entry per program, so
+/// writing this one would send that agent to the wrong Wave.
+fn other_wave_entry(dirs: &Dirs, engine: Engine, agent: &str, mcp_url: &str) -> Option<String> {
+    // the entry was removed by hand: there is nothing to replace
+    if engine::entry_present(engine, dirs) == Some(false) {
+        return None;
+    }
+    let file = (engine == Engine::Codex).then(|| super::dirs::text(&dirs.codex_config()));
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            let entry = other.mcp_entry?;
+            (entry.kind == engine.name()
+                && entry.file == file
+                && !other.mcp_url.eq_ignore_ascii_case(mcp_url))
+            .then_some(name)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connect::is_agent_slug;
+
+    #[test]
+    fn the_other_names_are_readable_and_never_longer_than_a_name_may_be() {
+        let first: Vec<String> = names("demo-bot", "example-co").take(3).collect();
+        assert_eq!(
+            first,
+            ["demo-bot", "demo-bot-example-co", "demo-bot-example-co-2"]
+        );
+        let long = "a".repeat(39) + "-";
+        let dashed = "abcdefghijk-".repeat(3) + "lmno";
+        for (key, company) in [
+            (long.as_str(), "example-co"),
+            ("demo-bot", long.as_str()),
+            (long.as_str(), long.as_str()),
+            (dashed.as_str(), dashed.as_str()),
+            ("ab", "cd"),
+        ] {
+            let all: Vec<String> = names(key, company).take(120).collect();
+            assert!(all.iter().all(|n| is_agent_slug(n)), "{all:?}");
+            let distinct: std::collections::BTreeSet<&String> = all.iter().collect();
+            assert_eq!(distinct.len(), all.len(), "{all:?}");
+        }
+    }
 }

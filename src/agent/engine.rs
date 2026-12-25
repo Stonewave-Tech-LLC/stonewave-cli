@@ -172,6 +172,8 @@ pub enum Registered {
 pub enum RegisterError {
     /// A `wave` server that is not ours is in the way (Codex).
     Foreign(PathBuf),
+    /// The `wave` entry belongs to this connected agent, which uses another Wave address.
+    OtherWave(String),
     Failed(String),
 }
 

@@ -3114,3 +3114,382 @@ fn json_goes_with_link_start_and_finish_only() {
     assert!(p(&["connect", "--start", "--json"]).unwrap().json);
     assert!(p(&["connect", "--json"]).is_err());
 }
+
+// ------------------------------------------------------------------ the same agent key in two places
+
+const ID_A: &str = "11111111-2222-4333-8444-555555555555";
+const ID_B: &str = "22222222-2222-4333-8444-555555555555";
+const ID_C: &str = "33333333-2222-4333-8444-555555555555";
+/// The name the second company's `agent-demo` gets here.
+const SECOND: &str = "agent-demo-example-co";
+
+/// One connect as the account and Wave answer it: an agent with the key `agent-demo` in this company.
+struct There {
+    company: &'static str,
+    wave: &'static str,
+    id: &'static str,
+}
+
+const FIRST_CO: There = There {
+    company: "acme",
+    wave: "https://wave.test",
+    id: ID_A,
+};
+const SECOND_CO: There = There {
+    company: "example-co",
+    wave: "https://wave.test",
+    id: ID_B,
+};
+
+fn key_of(id: &str, turn: &str) -> String {
+    format!("wak_{id}_madeUp{turn}madeUp")
+}
+
+fn twice(connects: &[(&There, &str)], after: Vec<Result<Reply, ConnectError>>) -> Rig {
+    let mut account = Vec::new();
+    let mut wave = Vec::new();
+    for (t, turn) in connects {
+        account.extend(account_ok(
+            json!({"company": t.company, "company_name": t.company, "wave_url": t.wave}),
+        ));
+        let mut m: Value = serde_json::from_str(&minted(false)).unwrap();
+        m["key"] = json!(key_of(t.id, turn));
+        m["agent"]["id"] = json!(t.id);
+        m["company"] = json!(t.company);
+        wave.push(reply(201, &m.to_string()));
+    }
+    wave.extend(after);
+    Rig::new(Os::Linux, account, wave)
+}
+
+fn connect_next(rig: &Rig) -> (Outcome, TestUi) {
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect(&exec, &mut ui, &opts(Some(Engine::Grok)));
+    assert!(!ui.text().contains("madeUp"), "{}", ui.text());
+    (out, ui)
+}
+
+/// Every file that belongs to the name, with its content.
+fn files_of(rig: &Rig, name: &str) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let paths = station_run::paths(&rig.dirs, name);
+    [
+        rig.dirs.key_file(name),
+        rig.dirs.state_file(name),
+        rig.dirs.wake_log(name),
+        rig.dirs
+            .systemd_user
+            .join(format!("stonewave-wave-{name}.service")),
+        paths.state,
+        paths.sessions,
+        Profile::path(&rig.dirs, name),
+    ]
+    .into_iter()
+    .map(|p| {
+        let content = std::fs::read(&p).ok();
+        (p, content)
+    })
+    .collect()
+}
+
+/// What a station and a woken session left behind.
+fn leave_station_files(rig: &Rig, name: &str) {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    std::fs::write(
+        station_run::paths(&rig.dirs, name).state,
+        "{\"next_seq\":7}",
+    )
+    .unwrap();
+    std::fs::write(rig.dirs.wake_log(name), format!("fleet: of {name}\n")).unwrap();
+}
+
+#[test]
+fn a_second_company_with_the_same_agent_key_takes_another_name_and_each_keeps_its_own() {
+    let rig = twice(
+        &[
+            (&FIRST_CO, "1"),
+            (&SECOND_CO, "1"),
+            (&SECOND_CO, "2"),
+            (&FIRST_CO, "2"),
+        ],
+        vec![],
+    );
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(!ui.text().contains("--agent"), "{}", ui.text());
+    leave_station_files(&rig, "agent-demo");
+    let first = files_of(&rig, "agent-demo");
+
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    assert!(
+        ui.has(Kind::Warn, "--agent agent-demo-example-co"),
+        "{}",
+        ui.text()
+    );
+    for line in [
+        "stonewave agent run --agent agent-demo-example-co -- grok",
+        "stonewave agent status --agent agent-demo-example-co",
+        "stonewave agent disconnect --agent agent-demo-example-co",
+    ] {
+        assert!(ui.has(Kind::Kv, line), "{line}: {}", ui.text());
+    }
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), key_of(ID_B, "1"));
+    let st = State::load(&rig.dirs.state_file(SECOND)).unwrap();
+    assert_eq!(
+        (st.agent.as_str(), st.wave_agent.as_str()),
+        (SECOND, "agent-demo")
+    );
+    assert_eq!(st.company, "example-co");
+    assert_eq!(
+        st.service.unwrap().name,
+        "stonewave-wave-agent-demo-example-co.service"
+    );
+    assert_eq!(
+        st.wake_log.as_deref(),
+        Some(rig.dirs.wake_log(SECOND).to_str().unwrap())
+    );
+    let unit = read(
+        &rig.dirs
+            .systemd_user
+            .join("stonewave-wave-agent-demo-example-co.service"),
+    );
+    assert!(unit.contains("agent-demo-example-co.key"), "{unit}");
+
+    // again: the second finds its own name, no third one
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(ui.has(Kind::Note, "was connected here before"));
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), key_of(ID_B, "2"));
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+
+    // and the first one replaces only its own
+    let second = files_of(&rig, SECOND);
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(!ui.text().contains("--agent"), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), key_of(ID_A, "2"));
+    assert_eq!(files_of(&rig, SECOND), second);
+    assert_eq!(state::list_keys(&rig.dirs.config), ["agent-demo", SECOND]);
+}
+
+#[test]
+fn disconnect_and_rotate_touch_only_the_files_of_the_name_they_are_given() {
+    let new_key = key_of(ID_B, "rotated");
+    let rig = twice(
+        &[(&FIRST_CO, "1"), (&SECOND_CO, "1")],
+        vec![
+            reply(
+                200,
+                &json!({"key": new_key, "expires_at": "2099-02-20T10:00:00Z"}).to_string(),
+            ),
+            reply(200, r#"{"revoked":1}"#),
+        ],
+    );
+    connect_next(&rig);
+    connect_next(&rig);
+    leave_station_files(&rig, "agent-demo");
+    leave_station_files(&rig, SECOND);
+    let first = files_of(&rig, "agent-demo");
+
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::rotate(ctx, &mut ui, Some(SECOND), None)
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), new_key);
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    assert_eq!(
+        rig.wave.seen().last().unwrap().bearer.as_deref(),
+        Some(key_of(ID_B, "1").as_str())
+    );
+    assert_eq!(
+        no_icacls(&exec),
+        ["systemctl --user restart stonewave-wave-agent-demo-example-co.service"]
+    );
+
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: Some(SECOND),
+                    wave: None,
+                    yes: true,
+                    keep_remote: false,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(
+        rig.wave.seen().last().unwrap().bearer.as_deref(),
+        Some(new_key.as_str())
+    );
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    assert!(rig.dirs.wake_script().exists());
+    assert!(files_of(&rig, SECOND).iter().all(|f| f.1.is_none()));
+}
+
+#[test]
+fn without_the_first_the_second_stays_where_it_is() {
+    let rig = twice(
+        &[(&FIRST_CO, "1"), (&SECOND_CO, "1"), (&SECOND_CO, "2")],
+        vec![],
+    );
+    connect_next(&rig);
+    connect_next(&rig);
+    let second = files_of(&rig, SECOND);
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: Some("agent-demo"),
+                    wave: None,
+                    yes: true,
+                    keep_remote: true,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(files_of(&rig, "agent-demo").iter().all(|f| f.1.is_none()));
+    assert_eq!(files_of(&rig, SECOND), second);
+    // `agent-demo` is free now; the second still finds its own name
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(state::list_keys(&rig.dirs.config), [SECOND]);
+}
+
+#[test]
+fn a_key_file_without_state_is_replaced_only_by_the_agent_whose_key_it_is() {
+    // another agent's cut-off connect: it stays
+    let rig = twice(&[(&SECOND_CO, "1")], vec![]);
+    std::fs::create_dir_all(&rig.dirs.config).unwrap();
+    std::fs::write(rig.dirs.key_file("agent-demo"), key_of(ID_A, "old")).unwrap();
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), key_of(ID_A, "old"));
+    assert!(!rig.dirs.state_file("agent-demo").exists());
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), key_of(ID_B, "1"));
+
+    // the same agent's: the new key takes its place, under either name
+    for name in ["agent-demo", SECOND] {
+        let rig = twice(&[(&SECOND_CO, "2")], vec![]);
+        std::fs::create_dir_all(&rig.dirs.config).unwrap();
+        std::fs::write(rig.dirs.key_file(name), key_of(ID_B, "old")).unwrap();
+        let (out, ui) = connect_next(&rig);
+        assert!(matches!(out, Outcome::Done), "{}", ui.text());
+        assert_eq!(state::list_keys(&rig.dirs.config), [name]);
+        assert_eq!(read(&rig.dirs.key_file(name)), key_of(ID_B, "2"));
+    }
+}
+
+#[test]
+fn a_name_that_holds_anything_of_another_agent_is_passed_over() {
+    let rig = twice(&[(&SECOND_CO, "1")], vec![]);
+    // a key file that is no key, then what a station of an agent with its key in the environment left
+    std::fs::create_dir_all(&rig.dirs.config).unwrap();
+    std::fs::write(rig.dirs.key_file("agent-demo"), "not a key").unwrap();
+    leave_station_files(&rig, SECOND);
+    let station = files_of(&rig, SECOND);
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), "not a key");
+    let third = "agent-demo-example-co-2";
+    assert_eq!(read(&rig.dirs.key_file(third)), key_of(ID_B, "1"));
+    // the wake log is the service's to write; the station's note is the other agent's and stays
+    assert_eq!(files_of(&rig, SECOND)[4], station[4]);
+    assert!(!rig.dirs.key_file(SECOND).exists());
+}
+
+#[test]
+fn the_wave_entry_of_an_agent_of_another_wave_is_left_alone() {
+    const ELSEWHERE: There = There {
+        company: "example-co",
+        wave: "https://wave.other.test",
+        id: ID_C,
+    };
+    let rig = twice(&[(&FIRST_CO, "1"), (&ELSEWHERE, "1")], vec![]);
+    connect_next(&rig);
+    let first = files_of(&rig, "agent-demo");
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect(&exec, &mut ui, &opts(Some(Engine::Grok)));
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(ui.has(Kind::Fail, "was not changed"), "{}", ui.text());
+    assert!(
+        ui.has(Kind::Note, "is used by agent agent-demo"),
+        "{}",
+        ui.text()
+    );
+    assert!(!ui.text().contains("agent run --agent"), "{}", ui.text());
+    assert!(ui.has(
+        Kind::Kv,
+        "stonewave agent inbox --agent agent-demo-example-co"
+    ));
+    assert!(
+        no_icacls(&exec).iter().all(|l| !l.contains(" mcp ")),
+        "{:?}",
+        exec.lines()
+    );
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    let st = State::load(&rig.dirs.state_file(SECOND)).unwrap();
+    assert!(st.mcp_entry.is_none());
+    assert_eq!(st.wave_url, "https://wave.other.test");
+}
+
+#[test]
+fn a_state_of_an_older_version_is_the_same_connection_again() {
+    let rig = twice(&[(&FIRST_CO, "1")], vec![]);
+    let old = connected(&rig, false);
+    assert!(!read(&rig.dirs.state_file("agent-demo")).contains("wave_agent"));
+    assert_eq!(old.wave_agent, "agent-demo");
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(state::list_keys(&rig.dirs.config), ["agent-demo"]);
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), key_of(ID_A, "1"));
+}
+
+#[test]
+fn json_names_the_other_local_name_and_its_commands_parse() {
+    let account = vec![reply(200, &approved(json!({})))];
+    let rig = linked(account, vec![reply(201, &minted(true))]);
+    // `agent-demo` is taken by a connection to another company
+    connected(&rig, false);
+    let mut other = state::sample("agent-demo");
+    other.company = "example-co".into();
+    other.mcp_entry = None;
+    other.save(&rig.dirs.state_file("agent-demo")).unwrap();
+    json_step(&rig, Some(LINK));
+    let (v, code) = json_step(&rig, None);
+    assert_eq!((v["state"].as_str(), code), (Some("connected"), 0), "{v}");
+    assert_eq!(v["local_name"], "agent-demo-acme");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("stonewave agent call start_here --agent agent-demo-acme"),
+        "{v}"
+    );
+    assert!(
+        v["warnings"]
+            .to_string()
+            .contains("--agent agent-demo-acme"),
+        "{v}"
+    );
+    let words = ["call", "start_here", "--agent", "agent-demo-acme"].map(str::to_owned);
+    let args = cli::parse(&words, Lang::En).unwrap();
+    assert_eq!(args.agent.as_deref(), Some("agent-demo-acme"));
+    assert_eq!(args.tool.as_deref(), Some("start_here"));
+}

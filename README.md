@@ -483,7 +483,9 @@ after a long "not ready" it says plainly that Wave is waiting for an admin to ap
 service. Then, step by step and each one checking first:
 
 1. the key goes into `~/.config/wave/<agent>.key` (Windows `%LOCALAPPDATA%\wave\`, never the roaming profile: nothing secret may roam), the folder 0700, the file 0600 (Windows: only
-   your account, via `icacls`), written atomically, never through a link,
+   your account, via `icacls`), written atomically, never through a link. `<agent>` is the agent's short name in Wave; a short name is only unique inside one company,
+   so when another connection on this computer (another company, another Wave) already has it, the new one is called `<short name>-<company>`,
+   then numbered. `connect` says so, and `--agent` takes that name. Connecting the same company again keeps its name,
 2. Wave is added to the agent **without the key in its configuration**: Claude Code and Grok get the header
    `Authorization: Bearer ${WAVE_AGENT_KEY}` (the variable name is written out, not its value), Codex gets
    `bearer_token_env_var = "WAVE_AGENT_KEY"`; `stonewave agent run -- <command>` sets that variable for that one process,
@@ -498,6 +500,8 @@ service. Then, step by step and each one checking first:
 
 Without `--engine` it takes the one program it finds on the PATH (`claude`, `codex`, `grok`) and asks when there are several.
 A missing program stops the run before anything is written. What the person confirms on the page wins over `--engine`.
+Each program has one `wave` entry. When another connected agent uses it with another Wave address, it is left as it is and `connect`
+says so (exit code 1); `agent call` and `agent inbox` with `--agent` work for both.
 
 **From a sandbox (two steps).** An agent that runs in somebody's cloud sees a command's output only when the command has
 ended, and often cannot change its own MCP settings. It connects in two steps and then talks to Wave from the shell:
