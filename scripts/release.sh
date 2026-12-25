@@ -5,6 +5,8 @@
 #   scripts/release.sh 0.1.0
 #
 # Output goes to dist/<version>/. The version must match Cargo.toml.
+# STONEWAVE_PREBUILT=<folder> takes stonewave-x86_64-linux and stonewave-aarch64-linux from that folder instead of
+# building them, so that a server gets the very files the rest of the release has.
 # Signing: set STONEWAVE_MINISIGN_KEY to the path of the secret key. The key is
 # never part of this repository; without it the release is unsigned (fine for
 # tests, not for publishing).
@@ -39,11 +41,29 @@ rm -rf "$out"
 mkdir -p "$out"
 
 for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-    rustup target add "$target" >/dev/null
-    cargo build --release --locked --target "$target"
     arch=${target%%-*}
-    cp "$target_dir/$target/release/stonewave" "$out/stonewave-$arch-linux"
+    if [ -n "${STONEWAVE_PREBUILT:-}" ]; then
+        cp "$STONEWAVE_PREBUILT/stonewave-$arch-linux" "$out/stonewave-$arch-linux"
+    else
+        rustup target add "$target" >/dev/null
+        cargo build --release --locked --target "$target"
+        cp "$target_dir/$target/release/stonewave" "$out/stonewave-$arch-linux"
+    fi
 done
+
+# files built elsewhere must be the version that is released
+if [ -n "${STONEWAVE_PREBUILT:-}" ]; then
+    if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+        chmod 0755 "$out/stonewave-x86_64-linux"
+        said=$("$out/stonewave-x86_64-linux" --version | sed -n '1s/^stonewave \([^ ]*\).*/\1/p')
+        [ "$said" = "$version" ] || {
+            echo "release.sh: the prebuilt program says version $said, not $version" >&2
+            exit 1
+        }
+    else
+        echo "release.sh: not on Linux x86_64, so the version of the prebuilt programs was NOT checked" >&2
+    fi
+fi
 
 # Some sha256sum builds mark binary mode with "*"; keep one format everywhere.
 (cd "$out" && sha256sum stonewave-x86_64-linux stonewave-aarch64-linux | sed 's/ \*/  /' >SHA256SUMS)
@@ -77,7 +97,6 @@ release $version in $out
 
 The command Wave shows (the checksum pins install.sh):
 
-  curl -fsSLO $base/install.sh \\
-    && echo "$install_sha  install.sh" | sha256sum -c - \\
-    && sudo sh install.sh
+  curl --proto '=https' --tlsv1.2 -fsSLO $base/install.sh
+  echo "$install_sha  install.sh" | sha256sum -c - && sudo sh install.sh
 EOF

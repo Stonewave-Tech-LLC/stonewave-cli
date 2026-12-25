@@ -350,10 +350,13 @@ same under **Werkzeug**, "Nach Updates suchen", and asks before it replaces anyt
 When a server release exists, Wave shows a command like this one, with the real checksum:
 
 ```bash
-curl -fsSLO https://stonewavetech.com/install/0.1.0/install.sh \
-  && echo "<sha256 of install.sh>  install.sh" | sha256sum -c - \
-  && sudo sh install.sh
+curl --proto '=https' --tlsv1.2 -fsSLO https://stonewavetech.com/install/<version>/install.sh
+echo "<sha256 of install.sh>  install.sh" | sha256sum -c - && sudo sh install.sh
 ```
+
+The first line only downloads; you can read the script before the second line, which checks it and runs it. Running it again changes nothing, the
+command of a newer release updates the program (and restarts the daemon), and it never goes back to an older version.
+`sudo sh install.sh --remove` takes the program away again, after `sudo stonewave revoke` on a connected server; settings, keys and logs stay.
 
 [`install/install.sh.in`](install/install.sh.in) is short so it can be read first. It picks the binary for the CPU,
 downloads it over HTTPS only, checks its SHA-256 against the value written into the script, installs it as
@@ -366,6 +369,7 @@ nothing.
 cargo build --release                           # this machine
 scripts/release.sh 0.1.0                        # static Linux binaries (x86_64, aarch64) into dist/0.1.0/
 scripts/test-install.sh dist/0.1.0              # on a Linux machine: doctor + install.sh --dry-run checks
+scripts/test-server-install.sh                  # runs the server installer for real in a throwaway namespace (no root)
 ```
 
 `release.sh` builds static musl binaries with Rust's own linker (no cross toolchain needed, see

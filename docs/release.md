@@ -88,6 +88,18 @@ powershell -File out\install.ps1 -DryRun -FromDir out -BinDir $env:TEMP\x       
 A Windows `.exe` that was not signed, or signed with another certificate, and a macOS build without a valid Developer ID signature of the team,
 fail here, which is the point.
 
+## The server installer
+
+A server gets the program from `https://stonewavetech.com/install/<version>/`, with the same Linux files as the rest of the release:
+
+```bash
+STONEWAVE_PREBUILT=<folder with stonewave-x86_64-linux and stonewave-aarch64-linux> scripts/release.sh <version>
+scripts/test-server-install.sh dist/<version>                              # on Linux, without root: also runs the generated install.sh
+```
+
+Upload `install.sh`, both programs and `SHA256SUMS` from `dist/<version>/`. A version folder is never changed once it is public. Read `install.sh`
+back from the public address and compare its SHA-256 before anyone is shown the command (the script prints it).
+
 ## Putting it online
 
 The folder is deployed by operations to the web server, **outside the site's git repository** (binaries do not belong in git), so that
