@@ -845,6 +845,9 @@ mod tests {
             .arg(t.path().join("state.json"))
             .env("WAVE_MCP_URL", format!("http://127.0.0.1:{first_port}/mcp"))
             .env("WAVE_AGENT_KEY", "wak_redirecttestkey0000")
+            // the script reads the folder `agent connect` writes to: here it is the test's own
+            .env("LOCALAPPDATA", t.path())
+            .env("XDG_CONFIG_HOME", t.path())
             .output()
             .unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -984,6 +987,9 @@ mod tests {
             .arg(t.path().join("state.json"))
             .env("WAVE_MCP_URL", format!("http://127.0.0.1:{port}/mcp"))
             .env("WAVE_AGENT_KEY", "wak_doorbelltestkey0000")
+            // the script reads the folder `agent connect` writes to: here it is the test's own
+            .env("LOCALAPPDATA", t.path())
+            .env("XDG_CONFIG_HOME", t.path())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()

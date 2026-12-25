@@ -72,6 +72,9 @@ The menu (`stonewave` on a terminal, see [menu.md](menu.md)) lists what is insta
     --rooms "Team room,Company room"
 ```
 
+For an agent connected on this computer the station uses the recorded address, and `--wave` can only repeat it. It says where Wave is for a key that
+was never connected here.
+
 `--key-env NAME` reads the key from the environment variable `NAME` of the station's own process and never writes it to a disk. The station then hands
 the run only its own copy under the name `WAVE_AGENT_KEY`.
 

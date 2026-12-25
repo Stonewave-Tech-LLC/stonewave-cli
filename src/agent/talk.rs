@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 use super::Ctx;
 use super::key::{Key, is_invisible, read_key_file, scrub};
 use super::manage;
-use super::state::State;
-use super::wave;
+use super::reach::{self, Said};
 use crate::connect::{Account, ConnectError};
 use crate::lang::Lang;
 
@@ -26,15 +25,17 @@ struct Session {
     key: Key,
 }
 
-fn session(ctx: &Ctx<'_>, agent: Option<&str>) -> Result<Session, String> {
+fn session(ctx: &Ctx<'_>, agent: Option<&str>, said: Said<'_>) -> Result<Session, String> {
     let lang = ctx.lang;
     let name = manage::pick_agent(ctx.dirs, agent, false, lang)?;
-    let st = State::load(&ctx.dirs.state_file(&name)).map_err(|e| scrub(&e))?;
-    let wave = Account::parse_as("Wave", &st.wave_url).map_err(|e| scrub(&e.to_string()))?;
-    // the same rule as at connect: the key only ever goes to the host of Wave
-    let url = wave::mcp_address(&wave, Some(&st.mcp_url)).map_err(|e| scrub(&e.text(lang)))?;
     let key = read_key_file(&ctx.dirs.key_file(&name)).map_err(|e| scrub(&e.text(lang)))?;
-    Ok(Session { url, wave, key })
+    let to = reach::reach(Some(ctx.dirs), key, Some(&name), said)
+        .map_err(|why| scrub(&why.text(lang)))?;
+    Ok(Session {
+        url: to.mcp_url,
+        wave: to.wave,
+        key: to.key,
+    })
 }
 
 /// What a person would not see but a reading agent would: also the tag block (it can spell out whole sentences) and the line
@@ -65,8 +66,15 @@ fn rpc(ctx: &Ctx<'_>, s: &Session, method: &str, params: Value) -> Result<Value,
     let lang = ctx.lang;
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
     let http = (ctx.http_for)(&s.wave);
+    let bearer = s.key.for_request(&s.url).ok_or_else(|| {
+        lang.pick(
+            "nichts gesendet: der Schlüssel gehört nicht zu dieser Adresse",
+            "nothing was sent: the key is not for this address",
+        )
+        .to_owned()
+    })?;
     let r = http
-        .send("POST", &s.url, Some(s.key.expose()), Some(&body))
+        .send("POST", &s.url, Some(bearer), Some(&body))
         .map_err(|e| {
             let why = match e {
                 ConnectError::Network(m) => scrub(&m),
@@ -146,6 +154,7 @@ pub fn call(
     agent: Option<&str>,
     name: Option<&str>,
     args: Option<&str>,
+    said: Said<'_>,
 ) -> Result<Answer, String> {
     let lang = ctx.lang;
     let args: Value = match args {
@@ -161,7 +170,7 @@ pub fn call(
                 .to_owned()
             })?,
     };
-    let s = session(ctx, agent)?;
+    let s = session(ctx, agent, said)?;
     let Some(name) = name else {
         let result = rpc(ctx, &s, "tools/list", json!({}))?;
         let lines: Vec<String> = result["tools"]
@@ -184,8 +193,8 @@ pub fn call(
 
 /// `agent inbox`: what is new since Wave's own bookmark for this agent (`new_since`), with the content (`inbox`). Nothing is
 /// remembered here, so a sandbox that starts from nothing misses nothing; the agent says `seen_until` when it has handled it.
-pub fn inbox(ctx: &Ctx<'_>, agent: Option<&str>) -> Result<Answer, String> {
-    let s = session(ctx, agent)?;
+pub fn inbox(ctx: &Ctx<'_>, agent: Option<&str>, said: Said<'_>) -> Result<Answer, String> {
+    let s = session(ctx, agent, said)?;
     let (head, refused) = tool(ctx, &s, "new_since", json!({}))?;
     let data: Option<Value> = head.last().and_then(|t| serde_json::from_str(t).ok());
     let mut out = head;

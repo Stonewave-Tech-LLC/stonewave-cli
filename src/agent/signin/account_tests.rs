@@ -395,6 +395,7 @@ fn the_account_page_works_against_a_real_local_http_server() {
     };
     let opts = Opts {
         account: Account::parse(&base).unwrap(),
+        account_said: false,
         wave: None,
         no_browser: true,
         env: |_| None,

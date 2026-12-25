@@ -1,4 +1,4 @@
-//! A command line is split here, once. The value that comes out is what runs, and in agent mode it is what is checked.
+//! One parser for the command line, shared with agent mode.
 
 use std::process::ExitCode;
 

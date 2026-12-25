@@ -40,7 +40,7 @@ Optionen:
                         bei --finish außerdem 3 noch nicht, 4 abgelehnt, 5 abgelaufen
   --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind
   --account <url>       connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); https, http nur für diesen Computer
-  --wave <url>          Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst sagt es das Konto); https, http nur für diesen Computer
+  --wave <url>          Adresse der Wave-API, wenn das Konto keine nennt (oder STONEWAVE_WAVE_URL); https, http nur für diesen Computer
   --no-anim             nur die Endzustände
   -h, --help            diese Hilfe
 
@@ -86,7 +86,7 @@ Options:
                         with --finish also 3 not yet, 4 declined, 5 ran out
   --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here
   --account <url>       connect: address of the account (or STONEWAVE_ACCOUNT_URL); https, http only for this machine
-  --wave <url>          address of Wave's API (or STONEWAVE_WAVE_URL; else the account tells); https, http only for this machine
+  --wave <url>          address of Wave's API where the account names none (or STONEWAVE_WAVE_URL); https, http only for this machine
   --no-anim             final states only
   -h, --help            this help
 

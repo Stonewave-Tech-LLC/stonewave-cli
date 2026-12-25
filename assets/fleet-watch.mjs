@@ -11,10 +11,10 @@
 // What it remembers (next number, tasks already told) goes into a small file, so a restart prints nothing twice.
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const PREFIX = 'fleet:';
 const PAGE = 50, TEXT_MAX = 120, TITLE_MAX = 100, ROOMS_REFRESH_MAX = 1;
@@ -324,8 +324,69 @@ const HELP = `fleet-watch: prints one line ("fleet: ...") for each new thing add
 The key comes from WAVE_AGENT_KEY, or from the file named by WAVE_AGENT_KEY_FILE, and is never printed.
 http:// is accepted for localhost only.`;
 
+/** The folder `stonewave agent connect` keeps keys and records in, named by the environment as the program names it. */
+function connectFolder(env) {
+  const at = (path) => (path && isAbsolute(path) ? path : '');
+  if (process.platform === 'win32') return at(env.LOCALAPPDATA) && join(env.LOCALAPPDATA, 'wave');
+  const base = at(env.XDG_CONFIG_HOME) || (at(env.HOME) && join(env.HOME, '.config'));
+  return base && join(base, 'wave');
+}
+
+/** A folder as the file system names it, so that another spelling or a link is still the same folder. */
+function realFolder(path) {
+  let real;
+  try { real = realpathSync.native(path); } catch { real = resolve(path); }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
+/** Scheme, host (without a closing dot) and port of an address: where a request to it goes. */
+const targetOf = (u) => `${u.protocol}//${u.hostname.replace(/\.+$/, '')}:${u.port}`;
+
+/**
+ * Why the key must not go to `url`, or '' when it may. A record of `stonewave agent connect` (`<agent>.json`) says the one address of
+ * an agent's key. Where a record lies beside the key file, only that one counts. Else those of the first of `folders` that knows the
+ * key: the program's own folder, then the one of this script. A key that lies in one of these folders without a record goes nowhere.
+ */
+function addressProblem(key, keyFile, url, folders) {
+  const read = (path) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; } };
+  const holdsKey = (path) => { try { return readFileSync(path, 'utf8').trim() === key; } catch { return false; } };
+  const recordOf = (file) => `${file.slice(0, -4)}.json`;
+  const isKeyFile = /\.key$/i.test(keyFile);
+  const id = /^wak_([^_]+)_/.exec(key)?.[1]?.toLowerCase();
+  let records = [];
+  let stored = false;
+  if (isKeyFile && existsSync(recordOf(keyFile))) records = [read(recordOf(keyFile))];
+  else {
+    for (const folder of folders) {
+      let names = [];
+      try { names = readdirSync(folder); } catch { continue; }
+      const found = [];
+      for (const name of names) {
+        const path = join(folder, name);
+        if (/\.json$/i.test(name)) {
+          const r = read(path);
+          if (id && r?.urls && String(r.agent_id ?? '').toLowerCase() === id) found.push(r);
+        } else if (/\.key$/i.test(name) && holdsKey(path)) {
+          stored = true;
+          if (existsSync(recordOf(path))) found.push(read(recordOf(path)));
+        }
+      }
+      if (found.length) { records = found; break; }
+    }
+    stored ||= isKeyFile && folders.some((f) => realFolder(f) === realFolder(dirname(keyFile)));
+  }
+  const none = 'no Wave address is recorded for this agent; nothing is sent. Connect it again with `stonewave agent connect`';
+  if (!records.length) return stored ? none : '';
+  for (const r of records) {
+    let recorded;
+    try { recorded = targetOf(new URL(r.urls.wave)); } catch { return none; }
+    if (recorded !== targetOf(url)) return 'WAVE_MCP_URL is another address than the one this agent was connected with; nothing is sent';
+  }
+  return '';
+}
+
 /** The address and the key from the environment, or a reason why not. The reason never contains the key. */
-export function setupFrom(env) {
+export function setupFrom(env, folder = dirname(fileURLToPath(import.meta.url))) {
   const url = env.WAVE_MCP_URL ?? '';
   let u;
   try { u = new URL(url); } catch { return { error: 'set WAVE_MCP_URL to the /mcp address of Wave' }; }
@@ -337,6 +398,9 @@ export function setupFrom(env) {
     try { key = readFileSync(env.WAVE_AGENT_KEY_FILE, 'utf8').trim(); } catch (e) { return { error: `the key file cannot be read (${e?.code ?? 'error'})` }; }
   }
   if (!key) return { error: 'set WAVE_AGENT_KEY (the key of your agent) or WAVE_AGENT_KEY_FILE (a file that holds it)' };
+  const folders = [connectFolder(env), folder].filter(Boolean);
+  const refused = addressProblem(key, env.WAVE_AGENT_KEY ? '' : env.WAVE_AGENT_KEY_FILE ?? '', u, folders);
+  if (refused) return { error: refused };
   return { url, key };
 }
 

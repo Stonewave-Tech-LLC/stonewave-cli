@@ -13,6 +13,7 @@ use std::time::Duration;
 use super::dirs::Dirs;
 use super::exec::{Exec, System};
 use super::key::scrub;
+use super::reach::{self, Said};
 use super::spawn::{RealSpawn, Spawn};
 use super::station_run::{self, Config, Deps, KeySource, Report, Station};
 use crate::connect::{Account, Curl, Http};
@@ -38,7 +39,7 @@ Befehle:
 
 Optionen für run:
   --agent <Name>          Der Agent (Standard: der einzige, der hier verbunden ist)
-  --wave <url>            Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst die, die `agent connect` gemerkt hat)
+  --wave <url>            Adresse der Wave-API (oder STONEWAVE_WAVE_URL); bei einem verbundenen Agenten nur die gemerkte
   --key-env <NAME>        Den Schlüssel des Agenten aus dieser Umgebungsvariable nehmen (zum Beispiel aus dem Befehl eines Geheimnis-Speichers), nie aus einer Datei
   --workdir <Ordner>      Der eigene Ordner des Agenten, der einzige Ort, an dem er lesen und schreiben darf (Standard ~/wave-agents/<Agent>)
   --rooms \"A,B\"           Die Räume, die bedient werden (nötig; Namen, Kurznamen oder Ids; die Namen werden einmal beim Start zu Ids)
@@ -71,7 +72,7 @@ Commands:
 
 Options for run:
   --agent <name>          The agent (default: the only one connected here)
-  --wave <url>            Address of Wave's API (or STONEWAVE_WAVE_URL; else the one `agent connect` saved)
+  --wave <url>            Address of Wave's API (or STONEWAVE_WAVE_URL); for a connected agent only the recorded one
   --key-env <NAME>        Take the agent's key from this environment variable (for example from a secret-store command), never from a file
   --workdir <folder>      The agent's own folder, the only place it can read and write (default ~/wave-agents/<agent>)
   --rooms \"A,B\"           The rooms to serve (required; names, short names or ids; the names become ids once, at the start)
@@ -715,7 +716,7 @@ fn run(
     env_get: &dyn Fn(&str) -> Option<String>,
     lang: Lang,
 ) -> Result<ExitCode, String> {
-    let cfg = build_config(args, dirs, env_get, lang)?;
+    let mut cfg = build_config(args, dirs, env_get, lang)?;
     if cfg.rooms.is_empty() {
         return Err(lang.pick(
             "nenne die Räume, die bedient werden, mit --rooms \"Raum A,Raum B\" (ein Name, ein Kurzname oder eine Id); eine Station, die in jedem Raum antwortet, den sie lesen kann, ist nicht der Normalfall",
@@ -723,16 +724,30 @@ fn run(
         ).into());
     }
     let paths = station_run::paths(dirs, &cfg.agent);
-    let key = if args.dry_run {
+    let stored = matches!(cfg.key, KeySource::File(_));
+    let recorded = dirs.state_file(&cfg.agent).exists();
+    let (key, whose) = match station_run::load_key(&cfg.key, env_get) {
+        Ok(k) => (k, stored.then_some(cfg.agent.as_str())),
         // a dry run needs to know the key exists, not to use it
-        station_run::load_key(&cfg.key, env_get).unwrap_or_else(|_| {
-            super::key::Key::parse("wak_dry-run-placeholder").expect("a valid shape")
-        })
-    } else {
-        station_run::load_key(&cfg.key, env_get)?
+        Err(_) if args.dry_run => (
+            super::key::Key::parse("wak_dry-run-placeholder").expect("a valid shape"),
+            (stored && recorded).then_some(cfg.agent.as_str()),
+        ),
+        Err(e) => return Err(e),
     };
-    let mcp = Account::parse_as("Wave", cfg.mcp_url.trim_end_matches("/mcp"))
-        .map_err(|e| e.to_string())?;
+    // where this key may go (see `reach.rs`); what `build_config` took from the record stands in where nothing was said
+    let env_wave = env_get("STONEWAVE_WAVE_URL").filter(|v| !v.is_empty());
+    let taken = cfg.mcp_url.trim_end_matches("/mcp").to_owned();
+    let said = Said {
+        flag: args
+            .wave
+            .as_deref()
+            .or_else(|| env_wave.is_none().then_some(taken.as_str())),
+        env: env_wave.as_deref(),
+    };
+    let to = reach::reach(Some(dirs), key, whose, said).map_err(|why| why.text(lang))?;
+    let (mcp, key) = (to.wave, to.key);
+    cfg.mcp_url = to.mcp_url;
     let http = Curl {
         allow_plain_http: !mcp.is_https(),
     };

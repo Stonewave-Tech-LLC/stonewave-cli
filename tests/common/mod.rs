@@ -65,6 +65,12 @@ pub fn stonewave_with(account: &str, wave: &str) -> Command {
     c
 }
 
+/// Says nothing about Wave's address (an empty variable counts as not said), for a test whose made-up computer has a connection
+/// record: that record then says where Wave is, and there is no built-in address a command could fall back to.
+pub fn wave_not_said(c: &mut Command) -> &mut Command {
+    c.env("STONEWAVE_WAVE_URL", "")
+}
+
 /// The path of the program, for a test that copies it (the update tests run copies of it). A copy is started with its own environment, so
 /// such a test must name every address itself; `tests/update.rs` points the update at a local folder.
 pub fn binary_path() -> &'static str {

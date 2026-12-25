@@ -470,7 +470,7 @@ fn no_wave_address_anywhere_stops_before_the_key_is_asked_for() {
 }
 
 #[test]
-fn flag_wins_over_the_address_the_account_sent() {
+fn another_address_than_the_one_the_account_names_gets_nothing() {
     let rig = Rig::new(
         Os::Linux,
         account_ok(json!({"wave_url": "https://other.test"})),
@@ -482,11 +482,30 @@ fn flag_wins_over_the_address_the_account_sent() {
     o.wave = Some("https://wave.test".into());
     assert!(matches!(
         rig.connect(&Fake::new(&["grok"]), &mut ui, &o),
+        Outcome::Failed
+    ));
+    assert!(rig.wave.seen().is_empty(), "{}", ui.text());
+    assert!(ui.text().contains("https://other.test"), "{}", ui.text());
+}
+
+#[test]
+fn the_flag_may_name_the_address_of_the_account_again() {
+    let rig = Rig::new(
+        Os::Linux,
+        account_ok(json!({"wave_url": "https://wave.test"})),
+        vec![reply(201, &minted(false))],
+    );
+    let mut ui = TestUi::new(&[]);
+    let mut o = opts(Some(Engine::Grok));
+    o.no_station = true;
+    o.wave = Some("https://Wave.test/".into());
+    assert!(matches!(
+        rig.connect(&Fake::new(&["grok"]), &mut ui, &o),
         Outcome::Done
     ));
     assert_eq!(
         rig.wave.seen()[0].url,
-        "https://wave.test/v1/agent-connect/mint"
+        "https://Wave.test/v1/agent-connect/mint"
     );
 }
 
@@ -820,7 +839,9 @@ fn status_json_has_a_stable_shape_and_no_secrets() {
     let rig = Rig::new(Os::Linux, vec![], vec![reply(200, &status_body())]);
     connected(&rig, true);
     let exec = Fake::new(&[]);
-    let text = rig.run(&exec, |ctx| manage::status_json(ctx, None, None));
+    let text = rig.run(&exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert!(
         !text.contains("wak_") && !text.contains(SECRET_PART),
         "{text}"
@@ -852,7 +873,9 @@ fn status_json_has_a_stable_shape_and_no_secrets() {
     assert_eq!(rig.wave.seen()[0].bearer.as_deref(), Some(KEY));
     // not connected: still a JSON object
     let empty = Rig::new(Os::Linux, vec![], vec![]);
-    let text = empty.run(&exec, |ctx| manage::status_json(ctx, None, None));
+    let text = empty.run(&exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["connected"], false);
 }
@@ -874,14 +897,18 @@ fn status_without_network_still_reports_the_local_part_and_warns_before_expiry()
     let exec = Fake::new(&[]);
     let mut ui = TestUi::new(&[]);
     let out = rig
-        .run(&exec, |ctx| manage::status(ctx, &mut ui, None, None))
+        .run(&exec, |ctx| {
+            manage::status(ctx, &mut ui, None, Default::default())
+        })
         .unwrap();
     assert!(matches!(out, Outcome::Done));
     assert!(ui.has(Kind::Kv, "not reachable"), "{}", ui.text());
     assert!(ui.has(Kind::Warn, "runs out in 10 days"), "{}", ui.text());
     assert!(ui.has(Kind::Kv, "not installed"));
     assert_no_key(&ui);
-    let text = rig.run(&exec, |ctx| manage::status_json(ctx, None, None));
+    let text = rig.run(&exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["remote"]["reachable"], false);
     assert_eq!(v["key_days_left"], 10);
@@ -913,12 +940,12 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     let exec = Fake::new(&[]);
     let mut de = TestUi::new(&[]);
     rig.run_in(Lang::De, &exec, |ctx| {
-        manage::status(ctx, &mut de, None, None)
+        manage::status(ctx, &mut de, None, Default::default())
     })
     .unwrap();
     let mut en = TestUi::new(&[]);
     rig.run_in(Lang::En, &exec, |ctx| {
-        manage::status(ctx, &mut en, None, None)
+        manage::status(ctx, &mut en, None, Default::default())
     })
     .unwrap();
     for w in [
@@ -955,8 +982,12 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     }
     assert_no_key(&de);
     // the JSON: the same text in both languages
-    let json_de = rig.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
-    let json_en = rig.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    let json_de = rig.run_in(Lang::De, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
+    let json_en = rig.run_in(Lang::En, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert_eq!(json_de, json_en);
     let v: Value = serde_json::from_str(&json_de).unwrap();
     assert!(
@@ -976,12 +1007,16 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     let none = Rig::new(Os::Linux, vec![], vec![]);
     let mut de = TestUi::new(&[]);
     none.run_in(Lang::De, &exec, |ctx| {
-        manage::status(ctx, &mut de, None, None)
+        manage::status(ctx, &mut de, None, Default::default())
     })
     .unwrap();
     assert!(de.has(Kind::Note, "Nicht verbunden"), "{}", de.text());
-    let a = none.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
-    let b = none.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    let a = none.run_in(Lang::De, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
+    let b = none.run_in(Lang::En, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert_eq!(a, b);
 }
 
@@ -993,7 +1028,7 @@ fn rotate_and_disconnect_speak_german_by_default() {
     let exec = Fake::new(&[]);
     let mut ui = TestUi::new(&[]);
     rig.run_in(Lang::De, &exec, |ctx| {
-        manage::rotate(ctx, &mut ui, None, None)
+        manage::rotate(ctx, &mut ui, None, Default::default())
     })
     .unwrap();
     assert!(ui.has(Kind::Ok, "Schlüssel ersetzt"), "{}", ui.text());
@@ -1014,7 +1049,7 @@ fn rotate_and_disconnect_speak_german_by_default() {
                 &mut ui,
                 &DisconnectOpts {
                     agent: None,
-                    wave: None,
+                    said: Default::default(),
                     yes: true,
                     keep_remote: false,
                 },
@@ -1039,7 +1074,9 @@ fn rotate_replaces_the_key_file_restarts_the_service_and_keeps_state_current() {
     let exec = Fake::new(&[]);
     let mut ui = TestUi::new(&[]);
     let out = rig
-        .run(&exec, |ctx| manage::rotate(ctx, &mut ui, None, None))
+        .run(&exec, |ctx| {
+            manage::rotate(ctx, &mut ui, None, Default::default())
+        })
         .unwrap();
     assert!(matches!(out, Outcome::Done), "{}", ui.text());
     assert_eq!(
@@ -1082,7 +1119,7 @@ fn rotate_writes_0600_and_0700_even_when_the_old_ones_were_loosened() {
     let mut ui = TestUi::new(&[]);
     let out = rig
         .run(&Fake::new(&[]), |ctx| {
-            manage::rotate(ctx, &mut ui, None, None)
+            manage::rotate(ctx, &mut ui, None, Default::default())
         })
         .unwrap();
     assert!(matches!(out, Outcome::Done), "{}", ui.text());
@@ -1102,7 +1139,7 @@ fn rotate_with_a_dead_key_changes_nothing() {
     let mut ui = TestUi::new(&[]);
     let out = rig
         .run(&Fake::new(&[]), |ctx| {
-            manage::rotate(ctx, &mut ui, None, None)
+            manage::rotate(ctx, &mut ui, None, Default::default())
         })
         .unwrap();
     assert!(matches!(out, Outcome::Failed));
@@ -1117,7 +1154,7 @@ fn disconnect(rig: &Rig, exec: &Fake, ui: &mut TestUi, yes: bool, keep_remote: b
             ui,
             &DisconnectOpts {
                 agent: None,
-                wave: None,
+                said: Default::default(),
                 yes,
                 keep_remote,
             },
@@ -1192,7 +1229,7 @@ fn disconnect_keeps_the_shared_script_while_another_agent_uses_it() {
                 &mut ui,
                 &DisconnectOpts {
                     agent: Some("agent-demo"),
-                    wave: None,
+                    said: Default::default(),
                     yes: true,
                     keep_remote: false,
                 },
@@ -1328,7 +1365,7 @@ fn a_step_that_cannot_be_undone_keeps_the_state_file_for_another_try() {
                 &mut ui,
                 &DisconnectOpts {
                     agent: None,
-                    wave: None,
+                    said: Default::default(),
                     yes: true,
                     keep_remote: false,
                 },
@@ -1936,8 +1973,12 @@ fn the_json_of_the_agent_commands_is_the_same_in_both_languages_connect_has_none
         rig.connect_in(Lang::De, &exec, &mut ui, &o),
         Outcome::Done
     ));
-    let de = rig.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
-    let en = rig.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    let de = rig.run_in(Lang::De, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
+    let en = rig.run_in(Lang::En, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert_eq!(de, en);
 }
 
@@ -2006,7 +2047,41 @@ fn start_step(rig: &Rig, ui: &mut TestUi) -> Outcome {
 
 fn finish_step(rig: &Rig, ui: &mut TestUi) -> Outcome {
     let exec = Fake::new(&[]);
-    rig.run(&exec, |ctx| finish(ctx, ui, None).unwrap())
+    rig.run(&exec, |ctx| finish(ctx, ui, None, None).unwrap())
+}
+
+#[test]
+fn finish_keeps_the_addresses_of_the_start() {
+    let rig = Rig::new(Os::Linux, vec![reply(200, STARTED)], vec![]);
+    let exec = Fake::new(&[]);
+    let mut ui = TestUi::new(&[]);
+    let mut o = opts(None);
+    o.wave = Some("https://wave.test".into());
+    rig.run(&exec, |ctx| {
+        connect_step(ctx, &mut ui, &o, Step::Start).unwrap()
+    });
+    let path = super::pending::file(&rig.dirs.config);
+    let kept = std::fs::read_to_string(&path).unwrap();
+    let asked = rig.account.seen().len();
+    for (wave, account) in [
+        (Some("https://elsewhere.test"), None),
+        (None, Some("https://elsewhere.test")),
+    ] {
+        let mut ui = TestUi::new(&[]);
+        let out = rig.run(&exec, |ctx| {
+            finish(
+                ctx,
+                &mut ui,
+                wave.map(str::to_owned),
+                account.map(str::to_owned),
+            )
+            .unwrap()
+        });
+        assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+    }
+    assert_eq!(rig.account.seen().len(), asked);
+    assert!(rig.wave.seen().is_empty());
 }
 
 #[test]
@@ -2160,7 +2235,13 @@ fn call_prints_every_part_without_keys_or_hidden_characters() {
     let exec = Fake::new(&[]);
     let a = rig
         .run(&exec, |ctx| {
-            talk::call(ctx, None, Some("post"), Some(r#"{"body":"x"}"#))
+            talk::call(
+                ctx,
+                None,
+                Some("post"),
+                Some(r#"{"body":"x"}"#),
+                Default::default(),
+            )
         })
         .unwrap();
     assert!(!a.refused);
@@ -2189,18 +2270,24 @@ fn call_refuses_arguments_that_are_no_object_and_reports_a_refusal() {
         true,
     )]);
     for bad in ["[1]", "nonsense", "\"x\""] {
-        let r = rig.run(&exec, |ctx| talk::call(ctx, None, Some("post"), Some(bad)));
+        let r = rig.run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), Some(bad), Default::default())
+        });
         assert!(r.is_err(), "{bad}");
     }
     assert!(rig.wave.seen().is_empty());
     let a = rig
-        .run(&exec, |ctx| talk::call(ctx, None, Some("post"), None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), None, Default::default())
+        })
         .unwrap();
     assert!(a.refused && a.text.contains("forbidden"));
 
     let rig = talking(vec![reply(401, "{}")]);
     let e = rig
-        .run(&exec, |ctx| talk::call(ctx, None, Some("post"), None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), None, Default::default())
+        })
         .err()
         .unwrap();
     assert!(e.contains("does not accept"), "{e}");
@@ -2214,7 +2301,9 @@ fn call_without_a_tool_lists_them() {
     )]);
     let exec = Fake::new(&[]);
     let a = rig
-        .run(&exec, |ctx| talk::call(ctx, None, None, None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, None, None, Default::default())
+        })
         .unwrap();
     assert_eq!(a.text, "{\"name\":\"post\"}\n{\"name\":\"inbox\"}");
 }
@@ -2227,7 +2316,9 @@ fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
         tool_reply(&[r#"{"items":[{"body":"@Sam hello"}]}"#], false),
     ]);
     let exec = Fake::new(&[]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(a.text.contains("@Sam hello"), "{}", a.text);
     assert!(a.text.contains("seen_until '{\"seq\":12}'"), "{}", a.text);
     let w = rig.wave.seen();
@@ -2240,7 +2331,9 @@ fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
         &[r#"{"since_seq":"12","next_seq":"12","new":false}"#],
         false,
     )]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(!a.refused);
     assert_eq!(rig.wave.seen().len(), 1);
 }
@@ -2340,7 +2433,9 @@ fn root_is_only_for_the_sandbox_steps_and_hidden_text_is_removed() {
     let rig = talking(vec![tool_reply(&[tags], false)]);
     let exec = Fake::new(&[]);
     let a = rig
-        .run(&exec, |ctx| talk::call(ctx, None, Some("inbox"), None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("inbox"), None, Default::default())
+        })
         .unwrap();
     assert_eq!(a.text, "okend");
 }
@@ -2486,7 +2581,7 @@ fn json_step(rig: &Rig, link: Option<&str>) -> (Value, u8) {
             });
         }
         None => {
-            rig.run(&exec, |ctx| finish(ctx, &mut ui, None).unwrap());
+            rig.run(&exec, |ctx| finish(ctx, &mut ui, None, None).unwrap());
         }
     }
     let (v, code) = ui.answer(link.is_none());

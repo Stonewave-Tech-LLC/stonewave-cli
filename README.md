@@ -357,7 +357,7 @@ With `sudo stonewave connect` that sign-in is the first step of the whole connec
 
 1. make the server's own Ed25519 key (it stays on the server, `/var/lib/stonewave/server.key`),
 2. register its public half with Wave at the relay (`--relay <url>` or `STONEWAVE_RELAY_URL`; https only, http only for this
-   machine), proving with a signature that the key is ours and for this sign-in only,
+   machine; the account of Stonewave goes with the relay of Stonewave only), proving with a signature that the key is ours and for this sign-in only,
 3. run the base setup (below), which starts the daemon,
 4. the daemon holds one **outbound** HTTPS line to Wave, reports health once a minute and hands byte streams to the agent SSH
    on `127.0.0.1:2222`. A new server starts with no rights for the agent. See [docs/relay-protocol.md](docs/relay-protocol.md).
@@ -420,7 +420,8 @@ renewal token when Wave says it ran out, otherwise `stonewave login` again). It 
 Manager, macOS Keychain, the Secret Service on Linux; see [SECURITY.md](SECURITY.md)), never in a file, an environment variable, a log or any output.
 Where there is no keychain nothing is kept: `login` says so, and `whoami` and `company show` sign you in for that one call (on a terminal).
 `STONEWAVE_KEYCHAIN=off` does the same on purpose. What Wave refuses (not signed in any more, not a member) is one German sentence on stderr and exit code 1,
-never a code. `--account <url>` and `--wave <url>` (or `STONEWAVE_ACCOUNT_URL`, `STONEWAVE_WAVE_URL`) point to another account or Wave.
+never a code. `--account <url>` (or `STONEWAVE_ACCOUNT_URL`) points to another account; `--wave <url>` (or `STONEWAVE_WAVE_URL`) says where Wave is
+when the account does not. A kept sign-in is used at its own addresses only: naming another account or Wave is refused.
 
 `fleet` reads two routes of Wave, both with `GET` only: the agents (name, kind `wave`, `own` or `hosted`, the presence Wave computed, the last session, what it works on right now) and the open approvals (how many, their titles and the link into Wave). The CLI shows the presence as Wave delivers it. **Approvals are never decided here**: the link leads into Wave, where the card is. In the menu the page **Flotte** shows the same and reads it again every few seconds; Enter on an approval shows its link and opens it in the browser when it is Wave's own. A Wave server that does not have these routes yet answers with one sentence (`Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.`), never a code. There is no emergency stop in the CLI yet.
 
@@ -489,8 +490,8 @@ run out. The key lives next to it: use a folder that no repository, sync tool or
 defaults to `other` here and no wake service is set up: a sandbox is woken by its own platform, not by this program. Set
 `XDG_CONFIG_HOME` to a folder that survives between runs. A sandbox that only has `root` needs `--allow-root` on each command.
 
-**Addresses.** `--account <url>` / `STONEWAVE_ACCOUNT_URL` for the account; `--wave <url>` / `STONEWAVE_WAVE_URL` for Wave's API,
-else the account tells it. Both need https (http only for this machine). If no Wave address is known, `connect` stops before the key
+**Addresses.** `--account <url>` / `STONEWAVE_ACCOUNT_URL` for the account. Wave's API is the one the account names; `--wave <url>` /
+`STONEWAVE_WAVE_URL` say it where the account does not. The key goes to the address recorded then, and to no other. Both need https (http only for this machine). If no Wave address is known, `connect` stops before the key
 is asked for. While Wave is still setting up a new agent, `connect` waits (every 5 seconds, up to 10 minutes) and honours a
 `Retry-After`.
 
@@ -515,6 +516,9 @@ the last 1000 lines when the service is installed again). A running session foll
 | Linux | `~/.config/systemd/user/stonewave-wave-<agent>.service` (`systemctl --user enable --now`); to keep it running while you are logged out, run `loginctl enable-linger <user>` yourself, it is only suggested |
 | macOS | `~/Library/LaunchAgents/tech.stonewave.wave.<agent>.plist` (`launchctl bootstrap gui/<uid>`) |
 | Windows | a scheduled task `StonewaveWave-<agent>` at logon, made from a task definition (no admin needed), running a small PowerShell wrapper (hidden window) that keeps node running and records its own process id and node's, with start times, in a file with no secrets; `disconnect`, `rotate` and a second `connect` end exactly those two processes by id, after checking that each id still has the same start time and program name (otherwise it says "stale pid, left alone" and does nothing to it) |
+
+A key that `agent connect` stored goes only to the address recorded then: the wake script looks for the record beside the key file, else in
+the folder `agent connect` writes to, and stops with a setup error when `WAVE_MCP_URL` names another address.
 
 If Node.js is missing, `connect` still finishes and says the wake service is missing and why.
 

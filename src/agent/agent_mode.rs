@@ -21,8 +21,8 @@
 //!   anyway, through the same curl as every other call. A tool has exactly the agent's rights. `whoami` is the tool `whoami`; `fleet` is the
 //!   tool `agents` (and `approvals`, when Wave offers it); `company show` is the tool `company` (and `units`). Their answers are narrower than a
 //!   person's and say so (`stonewave.whoami/2`, `stonewave.fleet/2`, `stonewave.company/2`, see `docs/json.md`).
-//! - **People-only actions** are refused before anything happens. The command line is split once (`line.rs`), and what is checked here is the
-//!   value that would then run. The table in [`crate::actions`] says which actions are for people only, and this file reads that table instead
+//! - **People-only actions** are refused before anything happens. One parser reads the command line for the program and for agent mode
+//!   (`line.rs`). The table in [`crate::actions`] says which actions are for people only, and this file reads that table instead
 //!   of keeping a second list. Exit code 4, `{"schema":"stonewave.error/1", "reason":"human_only", ...}` with `--json`.
 //! - **Personal agents** (an agent with an owner) are refused for now: Wave does not yet limit them to their owner's rights.
 //! - **Nothing asks**: agent mode switches `--no-input` on, so no menu opens and no question is put.
@@ -35,8 +35,7 @@ use serde_json::{Value, json};
 
 use super::dirs::Dirs;
 use super::key::{Key, read_key_file, scrub};
-use super::state::{self, State};
-use super::wave;
+use super::reach::{self, Reach, Said};
 use crate::actions::{ACTIONS, Action, Reason, human_only_reason};
 use crate::connect::{Account, Curl, Http, tame};
 use crate::lang::Lang;
@@ -244,7 +243,7 @@ fn action(id: &str) -> &'static Action {
 }
 
 /// Decides what happens to a split command line in agent mode: refused (people only), answered here with the agent's own key, or let
-/// through. `line` is the value that runs when it is let through; `raw` only says whether the answer is wanted as JSON.
+/// through. `line` comes from the parser the program itself uses; `raw` only says whether the answer is wanted as JSON.
 pub(crate) fn enter(
     raw: &[String],
     line: &Result<Line, Wrong>,
@@ -731,14 +730,8 @@ impl Problem {
     }
 }
 
-struct Reach {
-    key: Key,
-    wave: Account,
-    mcp_url: String,
-}
-
 /// The agent id inside a key: `wak_<agent id>_<secret>`.
-fn key_agent_id(key: &Key) -> Option<&str> {
+pub(super) fn key_agent_id(key: &Key) -> Option<&str> {
     let body = key.expose().strip_prefix(super::key::KEY_PREFIX)?;
     body.split_once('_')
         .map(|(id, _)| id)
@@ -754,7 +747,7 @@ fn env_name_ok(v: &str) -> bool {
 
 /// The key, and where Wave is. The key is only ever the agent's own: from its key file, or from the environment.
 fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Reach, Problem> {
-    let (key, state): (Key, Option<State>) = match src {
+    let (key, agent): (Key, Option<String>) = match src {
         Source::Named(name) => {
             if !crate::connect::is_agent_slug(name) {
                 return Err(Problem::new(
@@ -784,7 +777,7 @@ fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Rea
                     ),
                 )
             })?;
-            (key, State::load(&dirs.state_file(name)).ok())
+            (key, Some(name.clone()))
         }
         Source::KeyEnv(var) => {
             if !env_name_ok(var) {
@@ -797,46 +790,14 @@ fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Rea
         }
         Source::Ambient => (from_env(KEY_VAR, m)?, None),
     };
-    // where Wave is: the address `agent connect` recorded for this agent (checked then), else `--wave`, else STONEWAVE_WAVE_URL
-    let state = state.or_else(|| {
-        let dirs = m.dirs?;
-        let id = key_agent_id(&key)?;
-        state::list(&dirs.config)
-            .into_iter()
-            .find_map(|(_, p)| State::load(&p).ok().filter(|s| s.agent_id == id))
-    });
-    let bad_address = |e: &dyn std::fmt::Display| {
-        Problem::new(
-            format!("die Wave-Adresse ist nicht brauchbar: {e}"),
-            format!("the Wave address is not usable: {e}"),
-        )
+    // where Wave is, and with that where this key may go: see `reach.rs`
+    let env = (m.get)("STONEWAVE_WAVE_URL");
+    let said = Said {
+        flag: wave_flag,
+        env: env.as_deref(),
     };
-    let (wave, mcp_url) = match (wave_flag, &state) {
-        (Some(w), _) => {
-            let a = Account::parse_as("Wave", w).map_err(|e| bad_address(&e))?;
-            let u = wave::mcp_address(&a, None).map_err(|e| bad_address(&e))?;
-            (a, u)
-        }
-        (None, Some(st)) => {
-            let a = Account::parse_as("Wave", &st.wave_url).map_err(|e| bad_address(&e))?;
-            let u = wave::mcp_address(&a, Some(&st.mcp_url)).map_err(|e| bad_address(&e))?;
-            (a, u)
-        }
-        (None, None) => {
-            let w = (m.get)("STONEWAVE_WAVE_URL")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    Problem::new(
-                        "Ich finde nicht, wo Wave ist: für diesen Schlüssel gibt es hier keine Verbindungsdatei. Nimm --wave <url> oder STONEWAVE_WAVE_URL.",
-                        "I cannot tell where Wave is: there is no connection record for this key here. Use --wave <url> or STONEWAVE_WAVE_URL.",
-                    )
-                })?;
-            let a = Account::parse_as("Wave", &w).map_err(|e| bad_address(&e))?;
-            let u = wave::mcp_address(&a, None).map_err(|e| bad_address(&e))?;
-            (a, u)
-        }
-    };
-    Ok(Reach { key, wave, mcp_url })
+    reach::reach(m.dirs, key, agent.as_deref(), said)
+        .map_err(|why| Problem::new(why.text(Lang::De), why.text(Lang::En)))
 }
 
 fn no_home() -> Problem {
@@ -937,9 +898,10 @@ impl Mcp<'_> {
             "params": { "name": tool, "arguments": {} },
         })
         .to_string();
+        let bearer = self.key.for_request(self.url).ok_or(McpFail::Network)?;
         let r = self
             .http
-            .send("POST", self.url, Some(self.key.expose()), Some(&body))
+            .send("POST", self.url, Some(bearer), Some(&body))
             .map_err(|_| McpFail::Network)?;
         let parsed: Option<Value> = serde_json::from_str(&r.body).ok();
         match r.status {
