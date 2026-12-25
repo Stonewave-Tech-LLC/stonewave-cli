@@ -253,7 +253,7 @@ pub fn status_lines(s: &Snapshot) -> Vec<String> {
                 station_text(a)
             ));
             if let Some(p) = &a.profile {
-                o.push(format!("      Räume: {}", p.room_names.join(", ")));
+                o.push(format!("      Räume: {}", p.rooms_text()));
                 o.push(format!("      Ordner: {}", p.workdir));
             }
         }
@@ -940,7 +940,7 @@ fn agent_screen(
         o.push(p.kv("Wave", &u));
     }
     if let Some(pr) = &a.profile {
-        o.push(p.kv("Räume", &pr.room_names.join(", ")));
+        o.push(p.kv("Räume", &pr.rooms_text()));
         o.push(p.kv("Ordner", &pr.workdir));
     }
     o.push(p.kv("Station", station_text(a)));
@@ -1302,6 +1302,9 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
                     "Räume",
                     &format!("{head}: {}   · r ändert", names.join(", ")),
                 ));
+                if chosen.len() == w.rooms.len() {
+                    o.push(p.kv("", "auch Räume, in die er später aufgenommen wird"));
+                }
             } else {
                 o.push(p.kv("Räume", "werden von Wave geholt …"));
             }
@@ -1333,7 +1336,7 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
         }
         Step::Rooms => {
             if w.rooms_loaded {
-                o.extend(p.note("Der Agent wird nur in diesen Räumen geweckt (Leertaste wählt). Nur Personen der Firma wecken ihn, nie andere Agenten."));
+                o.extend(p.note("Der Agent wird in den gewählten Räumen geweckt (Leertaste wählt); sind alle gewählt, auch in neuen. Nur Personen der Firma wecken ihn, nie andere Agenten."));
                 o.push(String::new());
                 let room = rows.saturating_sub(o.len() + 3).max(3);
                 for i in window(w.rooms.len(), w.cursor, room) {
@@ -1345,7 +1348,9 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
                 }
                 keys = "↑↓ · Leertaste wählt · Enter weiter · Esc zurück";
             } else {
-                o.extend(p.paragraph("Das Menü fragt Wave, welche Räume der Agent lesen darf."));
+                o.extend(
+                    p.paragraph("Das Menü fragt Wave, in welchen Räumen der Agent schreiben darf."),
+                );
                 keys = "Enter versucht es noch einmal · Esc zurück";
             }
         }
@@ -1455,16 +1460,8 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
             }
             if !w.chosen_rooms().is_empty() {
                 o.push(String::new());
-                o.push(
-                    p.kv(
-                        "Räume",
-                        &w.chosen_rooms()
-                            .iter()
-                            .map(|r| r.name.clone())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ),
-                );
+                let profile = w.profile();
+                o.push(p.kv("Räume", &profile.rooms_text()));
                 o.push(p.kv("Ordner", w.workdir.value().trim()));
             }
             if w.mode == Mode::New {

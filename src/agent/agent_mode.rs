@@ -924,6 +924,11 @@ fn env_name_ok(v: &str) -> bool {
 fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Reach, Problem> {
     let (key, state): (Key, Option<State>) = match src {
         Source::Named(name) => {
+            // the name Wave shows counts too, when only one connected agent has it
+            let name = &m
+                .dirs
+                .and_then(|d| super::manage::pick_agent(d, Some(name), true, Lang::En).ok())
+                .unwrap_or_else(|| name.clone());
             if !crate::connect::is_agent_slug(name) {
                 return Err(Problem::new(
                     format!(

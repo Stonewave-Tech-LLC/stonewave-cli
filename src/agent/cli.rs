@@ -38,7 +38,7 @@ Optionen:
   --json                status; connect --link, --start, --finish: genau ein JSON-Objekt, ohne Geheimnisse (state: pending_approval,
                         pending_setup, connected, declined, expired, error). Exit: 0 erledigt, 1 Fehler, 2 Aufruf abgelehnt;
                         bei --finish außerdem 3 noch nicht, 4 abgelehnt, 5 abgelaufen
-  --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind
+  --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind (Kurzname oder angezeigter Name)
   --account <url>       connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); https, http nur für diesen Computer
   --wave <url>          Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst sagt es das Konto); https, http nur für diesen Computer
   --no-anim             nur die Endzustände
@@ -84,7 +84,7 @@ Options:
   --json                status; connect --link, --start, --finish: exactly one JSON object, no secrets (state: pending_approval,
                         pending_setup, connected, declined, expired, error). Exit: 0 done, 1 error, 2 command line refused;
                         with --finish also 3 not yet, 4 declined, 5 ran out
-  --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here
+  --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here (short or shown name)
   --account <url>       connect: address of the account (or STONEWAVE_ACCOUNT_URL); https, http only for this machine
   --wave <url>          address of Wave's API (or STONEWAVE_WAVE_URL; else the account tells); https, http only for this machine
   --no-anim             final states only
@@ -240,13 +240,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 used.push("--name");
             }
             "--agent" => {
+                // the short name or the name Wave shows; which agent it is, is looked up where the agents are known
                 let v = value("--agent")?;
-                if !crate::connect::is_agent_slug(&v) {
+                if v.chars().count() > 120 || v.chars().any(char::is_control) {
                     return Err(lang
-                        .pick(
-                            "--agent: Ein Agentenname besteht aus Kleinbuchstaben, Ziffern und Bindestrichen",
-                            "--agent: an agent name has lower case letters, digits and dashes",
-                        )
+                        .pick("--agent: ein Agentenname", "--agent: an agent name")
                         .into());
                 }
                 a.agent = Some(v);

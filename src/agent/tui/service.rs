@@ -70,8 +70,10 @@ pub fn station_argv(p: &Profile, exe: &str, claude: Option<&str>) -> Vec<String>
     }
     a.push("--workdir".into());
     a.push(p.workdir.clone());
-    a.push("--rooms".into());
-    a.push(p.rooms.join(","));
+    if !p.rooms.is_empty() {
+        a.push("--rooms".into());
+        a.push(p.rooms.join(","));
+    }
     if let Some(c) = claude {
         a.push("--claude".into());
         a.push(c.to_owned());

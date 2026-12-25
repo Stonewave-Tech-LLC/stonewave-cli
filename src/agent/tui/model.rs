@@ -651,7 +651,7 @@ pub struct Wizard {
     pub more: bool,
     /// The agents that were connected here before the sign-in (name, time), to find the one it made.
     pub before: Vec<(String, String)>,
-    /// Rooms that are chosen when the list arrives (an agent whose station is set up again); none: all (new) or nothing (server way).
+    /// Rooms that are chosen when the list arrives (an agent whose station is set up again); none: all.
     pub preselect: Vec<String>,
     /// The Wave address the rooms in the list were asked for (another address means another list).
     pub rooms_for: String,
@@ -765,9 +765,13 @@ impl Wizard {
         self.rooms.iter().filter(|r| r.on).collect()
     }
 
-    /// The profile this wizard describes, once the rooms are chosen.
+    /// The profile this wizard describes, once the rooms are chosen. All of them chosen is no restriction: the station then also serves
+    /// rooms the agent is added to later.
     pub fn profile(&self) -> Profile {
-        let chosen = self.chosen_rooms();
+        let mut chosen = self.chosen_rooms();
+        if chosen.len() == self.rooms.len() {
+            chosen.clear();
+        }
         Profile {
             agent: self.agent(),
             engine: self.engine.unwrap_or(Engine::ClaudeCode).name().to_owned(),
@@ -2216,7 +2220,7 @@ impl App {
                         .to_owned(),
                     "Strg-C beendet sie und bringt dich zurück ins Menü.".to_owned(),
                     String::new(),
-                    format!("Räume: {}", p.room_names.join(", ")),
+                    format!("Räume: {}", p.rooms_text()),
                 ];
                 if let (
                     Some(n),
@@ -3128,21 +3132,16 @@ impl App {
                 if let Some(w) = self.wizard() {
                     match r {
                         Ok(rooms) if rooms.is_empty() => {
-                            w.message = Some((Level::Warn, "Der Agent darf noch keinen Raum lesen. Gib ihm in Wave Zugriff auf Räume und drücke dann Enter.".into()));
+                            w.message = Some((Level::Warn, "Der Agent darf noch in keinem Raum schreiben. Füge ihn in Wave einem Raum hinzu und drücke dann Enter.".into()));
                         }
                         Ok(rooms) => {
-                            // the simple way starts with every room the agent may read (it is only woken where a person mentions it);
-                            // an agent whose station is set up again keeps its rooms; the server way starts with none
-                            let all = w.mode == Mode::New;
+                            // every room the agent may write in is chosen (it is only woken where a person mentions it); an agent whose
+                            // station was set up with a few rooms keeps those
                             let keep = w.preselect.clone();
                             w.rooms = rooms
                                 .into_iter()
                                 .map(|r| RoomChoice {
-                                    on: if keep.is_empty() {
-                                        all
-                                    } else {
-                                        keep.contains(&r.id)
-                                    },
+                                    on: keep.is_empty() || keep.contains(&r.id),
                                     id: r.id,
                                     name: r.name,
                                 })
