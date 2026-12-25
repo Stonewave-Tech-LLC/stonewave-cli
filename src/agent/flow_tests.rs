@@ -2794,7 +2794,9 @@ fn inbox_asks_for_less_when_too_large_and_passes_over_the_entry_wave_names() {
             false,
         ),
     ]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(!a.refused, "{}", a.text);
     assert!(
         a.text.contains("seq 8") && a.text.contains("@Sam later"),
@@ -2820,7 +2822,9 @@ fn inbox_asks_for_less_when_too_large_and_passes_over_the_entry_wave_names() {
             false,
         ),
     ]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(a.text.contains("seen_until '{\"seq\":14}'"), "{}", a.text);
     assert!(a.text.contains("stonewave agent inbox"), "{}", a.text);
     assert!(!a.text.contains("30"), "{}", a.text);
@@ -2834,7 +2838,9 @@ fn inbox_asks_for_less_when_too_large_and_passes_over_the_entry_wave_names() {
         refused(big),
         refused(big),
     ]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(a.refused);
     assert!(!a.text.contains("seen_until"), "{}", a.text);
     assert!(!a.text.contains("30"), "{}", a.text);
@@ -2845,7 +2851,9 @@ fn inbox_asks_for_less_when_too_large_and_passes_over_the_entry_wave_names() {
         tool_reply(&[head], false),
         refused(r#"{"error":{"code":"forbidden"}}"#),
     ]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(a.refused);
     assert!(
         !a.text.contains("seen_until") && !a.text.contains("30"),
