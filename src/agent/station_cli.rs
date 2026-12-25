@@ -11,11 +11,12 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::agent_mode;
 use super::dirs::Dirs;
 use super::exec::{Exec, System};
 use super::key::scrub;
 use super::spawn::{RealSpawn, Spawn, clean_env};
-use super::station_account::{self, ClaudeAccount, DAY, HOUR};
+use super::station_account::{self, ClaudeAccount, DAY, HOUR, Looked};
 use super::station_run::{self, Caps, Config, Deps, Hold, KeySource, Report, Station};
 use crate::connect::{Account, Curl, Http};
 use crate::lang::Lang;
@@ -38,6 +39,7 @@ Befehle:
   pause      Keine neuen Weckrufe mehr starten (die Station läuft weiter); `resume` beendet die Pause
   resume     Eine Pause beenden
   status     Zeigen: das Claude-Konto, was von den Grenzen übrig ist, die Sitzungen und ob pausiert ist
+             (den Namen des Kontos nur, wenn ein Mensch am Bildschirm zusieht: nicht über eine Pipe und nicht für Agenten)
 
 Optionen für run:
   --agent <Name>          Der Agent: sein Kurzname oder der Name, den Wave zeigt (Standard: der einzige, der hier verbunden ist)
@@ -52,9 +54,10 @@ Optionen für run:
   --max-budget-usd <x>    Kostengrenze eines Weckrufs in Dollar, eine Schätzung von Claude Code; `none` für keine Grenze (Standard 2)
   --per-hour <n>          Höchstens so viele Weckrufe dieses Agenten pro Stunde (Standard 10)
   --per-day <n>           Höchstens so viele Weckrufe dieses Agenten in 24 Stunden (Standard 50)
-  --account-per-hour <n>  Höchstens so viele Weckrufe pro Stunde für alle Agenten desselben Claude-Kontos auf diesem Rechner (Standard 20)
+  --account-per-hour <n>  Höchstens so viele Weckrufe pro Stunde für alle Agenten desselben Claude-Kontos auf diesem Rechner (Standard 20);
+                          auf einem Rechner läuft immer nur ein Weckruf zugleich
   --session-max-wakes <n> Die Sitzung eines Raums nach so vielen Weckrufen mit einer Übergabenotiz beenden (Standard 200)
-  --claude <Pfad>         Das Programm Claude Code (Standard: `claude` auf dem PATH); geht auch bei `status`
+  --claude <Pfad>         Das Programm Claude Code (Standard: `claude` auf dem PATH)
   --model <Name>          Modell für die Weckrufe (Standard: das von Claude Code)
   --dry-run               Den genauen Befehl eines Weckrufs und alles drumherum zeigen; nichts starten, niemanden fragen
   --once                  Den Posteingang einmal ansehen und aufhören
@@ -74,6 +77,7 @@ Commands:
   pause      Stop starting new wakes (the station keeps running); `resume` ends the pause
   resume     End a pause
   status     Show the Claude account, what is left of the limits, the sessions and whether it is paused
+             (the account's name only when a person is looking at the screen: not through a pipe and not to agents)
 
 Options for run:
   --agent <name>          The agent: its short name or the name Wave shows (default: the only one connected here)
@@ -88,9 +92,10 @@ Options for run:
   --max-budget-usd <x>    Cost cap of one wake in dollars, an estimate by Claude Code; `none` for no cap (default 2)
   --per-hour <n>          Wakes of this agent per hour at most (default 10)
   --per-day <n>           Wakes of this agent in 24 hours at most (default 50)
-  --account-per-hour <n>  Wakes per hour at most for all agents of the same Claude account on this computer (default 20)
+  --account-per-hour <n>  Wakes per hour at most for all agents of the same Claude account on this computer (default 20);
+                          one wake at a time runs on a computer
   --session-max-wakes <n> End a room's session after this many wakes, with a handover note (default 200)
-  --claude <path>         Claude Code program (default: `claude` on the PATH); also for `status`
+  --claude <path>         Claude Code program (default: `claude` on the PATH)
   --model <name>          Model for the wakes (default: Claude Code's own)
   --dry-run               Show the exact command of a wake and everything around it; start nothing, ask nobody
   --once                  Look at the inbox once and stop
@@ -296,7 +301,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             || a.key_env.is_some()
             || a.workdir.is_some()
             || !a.rooms.is_empty()
-            || (a.claude.is_some() && a.sub != "status"))
+            || a.claude.is_some())
     {
         return Err(lang.pick(
             format!("diese Optionen gehören zu `run`, nicht zu `{}`", a.sub),
@@ -466,8 +471,8 @@ fn hold_line(h: Hold, lang: Lang) -> String {
         ),
         Hold::AccountBusy => (
             lang.pick(
-                "ein anderer Agent desselben Claude-Kontos läuft gerade auf diesem Rechner; es läuft immer nur einer",
-                "another agent of the same Claude account is running on this computer; one runs at a time",
+                "ein anderer Agent läuft gerade auf diesem Rechner; es läuft immer nur einer",
+                "another agent is running on this computer; one runs at a time",
             )
             .to_owned(),
             None,
@@ -659,10 +664,12 @@ fn command(args: &Args, dirs: &Dirs, lang: Lang) -> Result<ExitCode, String> {
         "status" => {
             let agent = agent_of(args, dirs, lang)?;
             let p = station_run::paths(dirs, &agent);
-            let account = account_now(args.claude.as_deref(), dirs);
+            // only a person looking at the screen is told the account's name, and only then is a program started
+            let current = may_name(agent_mode::on(), std::io::stdout().is_terminal())
+                .then(|| account_now(dirs, &AtomicBool::new(false)));
             print!(
                 "{}",
-                status_text(&agent, &p, account.as_ref(), now_secs(), lang)
+                status_text(&agent, &p, looked(&current), now_secs(), lang)
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -678,29 +685,46 @@ fn env_all() -> Vec<(String, String)> {
 }
 
 /// The account a run would use now, asked of `claude auth status` with the environment of a wake.
-fn account_now(claude: Option<&Path>, dirs: &Dirs) -> Option<ClaudeAccount> {
-    // a relative path would be looked up from the folder the program is started in: make it a full one first
-    let explicit = claude.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-    let program = super::spawn::find_program(explicit.as_deref(), "claude", &|n| System.which(n))?;
+fn account_now(dirs: &Dirs, stop: &AtomicBool) -> Option<ClaudeAccount> {
+    let program = super::spawn::find_program(None, "claude", &|n| System.which(n))?;
     let cwd = if dirs.state.is_dir() {
         dirs.state.clone()
     } else {
         dirs.home.clone()
     };
-    station_account::read(
-        &RealSpawn,
-        program,
-        clean_env(env_all(), &[]),
-        cwd,
-        &AtomicBool::new(false),
-    )
+    station_account::read(&RealSpawn, program, clean_env(env_all(), &[]), cwd, stop)
+}
+
+/// Whether the account's name may be put on the output: never for an agent, never into a pipe or a file.
+fn may_name(agent_mode: bool, terminal: bool) -> bool {
+    !agent_mode && terminal
+}
+
+/// `None`: not asked.
+fn looked(current: &Option<Option<ClaudeAccount>>) -> Looked<'_> {
+    match current {
+        None => Looked::Not,
+        Some(None) => Looked::Unreadable,
+        Some(Some(a)) => Looked::Is(a),
+    }
+}
+
+/// The captured output of `station status` as the menu shows it on the person's screen: with the account's name. The menu asks for the name
+/// itself, in its own process; nothing on a command line can ask for it.
+pub fn name_for_menu(dirs: &Dirs, agent: &str, output: Vec<String>) -> Vec<String> {
+    if agent_mode::on() {
+        return output;
+    }
+    let st = station_run::StationState::load(&station_run::paths(dirs, agent).state);
+    let current = Some(account_now(dirs, &AtomicBool::new(false)));
+    station_account::named(output, st.account.as_deref(), looked(&current))
 }
 
 /// What is left of the limits of the agent and of its account, and when a wake fits again.
 fn limit_lines(
     st: &station_run::StationState,
     state_dir: &Path,
-    account: Option<&ClaudeAccount>,
+    key: Option<&str>,
     now: u64,
     lang: Lang,
 ) -> String {
@@ -713,14 +737,7 @@ fn limit_lines(
             PathBuf::new(),
         ))
     });
-    // the account as it is now; when it cannot be asked, the one the last run counted against
-    let key = account
-        .map(ClaudeAccount::key)
-        .or_else(|| st.account.clone());
-    let theirs = station_account::load_runs(
-        state_dir,
-        key.as_deref().unwrap_or(station_account::UNKNOWN),
-    );
+    let theirs = key.map_or_else(Vec::new, |k| station_account::load_runs(state_dir, k));
     let left = |runs: &[u64], window, cap: u32| {
         cap.saturating_sub(station_account::used(runs, now, window))
     };
@@ -739,16 +756,24 @@ fn limit_lines(
             caps.per_hour, caps.per_day
         ),
     );
-    o.push_str(&lang.pick(
-        format!(
-            "Konto: noch {of_account} von {} in dieser Stunde (alle Agenten dieses Kontos auf diesem Rechner)\n",
-            caps.account_per_hour
-        ),
-        format!(
-            "account: {of_account} of {} left in this hour (all agents of this account on this computer)\n",
-            caps.account_per_hour
-        ),
-    ));
+    o.push_str(&if key.is_none() {
+        lang.pick(
+            "Konto: noch nicht bekannt (die Station lief noch nicht)\n",
+            "account: not known yet (the station has not run)\n",
+        )
+        .to_owned()
+    } else {
+        lang.pick(
+            format!(
+                "Konto: noch {of_account} von {} in dieser Stunde (alle Agenten dieses Kontos auf diesem Rechner)\n",
+                caps.account_per_hour
+            ),
+            format!(
+                "account: {of_account} of {} left in this hour (all agents of this account on this computer)\n",
+                caps.account_per_hour
+            ),
+        )
+    });
     let wait = [
         station_account::free_in(&st.runs, now, HOUR, caps.per_hour),
         station_account::free_in(&st.runs, now, DAY, caps.per_day),
@@ -770,7 +795,7 @@ fn limit_lines(
 pub fn status_text(
     agent: &str,
     p: &station_run::Paths,
-    account: Option<&ClaudeAccount>,
+    looked: Looked,
     now: u64,
     lang: Lang,
 ) -> String {
@@ -786,8 +811,15 @@ pub fn status_text(
             lang.pick("nein", "no")
         }
     ));
-    o.push_str(&station_account::runs_on(account, true, lang));
-    o.push('\n');
+    // the key the station counts under, so the numbers here are the station's; before its first run, that of the login as it is now
+    let key = st.account.clone().or_else(|| match looked {
+        Looked::Is(a) => Some(a.key()),
+        _ => None,
+    });
+    for line in station_account::status_lines(st.account.as_deref(), looked, lang) {
+        o.push_str(&line);
+        o.push('\n');
+    }
     let n = |secs: u64| station_account::used(&st.runs, now, secs);
     o.push_str(&lang.pick(
         format!(
@@ -802,7 +834,7 @@ pub fn status_text(
         ),
     ));
     let state_dir = p.state.parent().unwrap_or(Path::new("."));
-    o.push_str(&limit_lines(&st, state_dir, account, now, lang));
+    o.push_str(&limit_lines(&st, state_dir, key.as_deref(), now, lang));
     // mentions where the agent may only read: the count of the last day, like the wakes
     let unanswered = st
         .unanswered
@@ -1040,10 +1072,11 @@ fn run(
         ),
     ));
     st.read_account();
-    // a service writes this output into a journal or a log file: the name of the account is only for a terminal
+    // a service writes this output into a journal or a log file: the name of the account is only for a person's terminal
+    let terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
     say(&station_account::runs_on(
         st.account.as_ref(),
-        std::io::stderr().is_terminal(),
+        may_name(agent_mode::on(), terminal),
         lang,
     ));
     let mut last_wait: Option<String> = None;
@@ -1212,8 +1245,11 @@ mod tests {
         let a = p(&["run", "--account-per-hour", "5"]).unwrap();
         assert_eq!(a.account_per_hour, Some(5));
         assert!(p(&["run", "--account-per-hour", "0"]).is_err());
-        assert!(p(&["status", "--claude", "/x/claude"]).is_ok());
+        // `status` is open to agents: with this flag it would start any program for them
+        assert!(p(&["status", "--claude", "/x/claude"]).is_err());
         assert!(p(&["pause", "--claude", "/x/claude"]).is_err());
+        assert!(may_name(false, true));
+        assert!(!may_name(true, true) && !may_name(false, false) && !may_name(true, false));
     }
 
     #[test]

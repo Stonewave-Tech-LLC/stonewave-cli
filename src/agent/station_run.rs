@@ -465,9 +465,7 @@ impl Hold {
             Hold::AccountHour { limit, .. } => format!(
                 "limit of {limit} wakes per hour of this Claude account reached (all agents on this computer)"
             ),
-            Hold::AccountBusy => {
-                "another agent of this Claude account is running a wake on this computer".into()
-            }
+            Hold::AccountBusy => "another agent on this computer is running a wake".into(),
             Hold::Ledger => {
                 "the list of runs of this Claude account cannot be written in the state folder"
                     .into()
@@ -1160,7 +1158,7 @@ pub struct Station<'a> {
     rooms_listed: u64,
     /// The account of the runs as last read; none while it could not be read.
     pub account: Option<ClaudeAccount>,
-    /// Held while a run is going: one run at a time per account on this computer.
+    /// Held while a run is going: one run at a time on this computer (the state folder).
     account_lock: Option<fs::File>,
     notes: Vec<String>,
     rpc_id: u64,
@@ -1372,7 +1370,8 @@ impl<'a> Station<'a> {
     }
 
     /// Asks `claude auth status` which account the runs use now, with the environment of a wake without the agent's key. A status that cannot
-    /// be read leaves what was read before.
+    /// be read leaves what was read before. The key the station counts under (the hash, nothing else) is written down for `station status`.
+    /// For the holder of the station's lock only.
     pub fn read_account(&mut self) {
         let Ok(program) = self.program() else { return };
         let cwd = if self.dirs.state.is_dir() {
@@ -1381,16 +1380,20 @@ impl<'a> Station<'a> {
             self.dirs.home.clone()
         };
         let env = clean_env((self.deps.env)(), &[]);
-        let Some(now) = account::read(self.deps.spawn, program, env, cwd, self.deps.stop) else {
-            return;
-        };
-        if self.account.as_ref().is_some_and(|a| a.key() != now.key()) {
-            self.notes.push(
-                "the Claude account of the runs changed; the limit of the account now counts for the new one"
-                    .into(),
-            );
+        if let Some(now) = account::read(self.deps.spawn, program, env, cwd, self.deps.stop) {
+            if self.account.as_ref().is_some_and(|a| a.key() != now.key()) {
+                self.notes.push(
+                    "the Claude account of the runs changed; the limit of the account now counts for the new one"
+                        .into(),
+                );
+            }
+            self.account = Some(now);
         }
-        self.account = Some(now);
+        let key = Some(self.account_key());
+        if self.state.account != key {
+            self.state.account = key;
+            self.save_state();
+        }
     }
 
     pub fn account_key(&self) -> String {
@@ -1426,10 +1429,9 @@ impl<'a> Station<'a> {
         })
     }
 
-    /// Whether `n` runs fit under every limit now. A limit that is smaller than `n` has to be unused.
+    /// Whether `n` runs fit under every limit now. A limit below `n` never fits them.
     fn room_for(&self, now: u64, n: u32) -> bool {
-        let fits =
-            |runs: &[u64], window, cap: u32| account::used(runs, now, window) + n.min(cap) <= cap;
+        let fits = |runs: &[u64], window, cap| account::used(runs, now, window) + n <= cap;
         fits(&self.state.runs, HOUR, self.cfg.per_hour)
             && fits(&self.state.runs, DAY, self.cfg.per_day)
             && fits(
@@ -1439,34 +1441,32 @@ impl<'a> Station<'a> {
             )
     }
 
-    /// Takes the account for one wake: nobody else of this account runs meanwhile, and its limit lets a run start. The account is asked for
-    /// again right before, so the limit follows a change of the login.
+    /// Takes this computer for one wake: no other agent's station runs meanwhile, and the limit of the account lets a run start. The account
+    /// is asked for again right before, so the limit follows a change of the login.
     fn take_account(&mut self) -> Result<(), Hold> {
-        let mut asked = false;
-        if self.account.is_none() {
+        let lock = match open_locked(&account::lock_path(&self.dirs.state), true) {
+            Ok(Some(f)) => f,
+            Ok(None) => return Err(Hold::AccountBusy),
+            Err(_) => return Err(Hold::Ledger),
+        };
+        let asked = self.account.is_none();
+        if asked {
             self.read_account();
-            asked = true;
         }
-        loop {
-            let key = self.account_key();
-            let lock = match open_locked(&account::lock_path(&self.dirs.state, &key), true) {
-                Ok(Some(f)) => f,
-                Ok(None) => return Err(Hold::AccountBusy),
-                Err(_) => return Err(Hold::Ledger),
-            };
-            if let Some(h) = self.account_hold((self.deps.now)()) {
+        if let Some(h) = self.account_hold((self.deps.now)()) {
+            return Err(h);
+        }
+        if !asked {
+            let before = self.account_key();
+            self.read_account();
+            if self.account_key() != before
+                && let Some(h) = self.account_hold((self.deps.now)())
+            {
                 return Err(h);
             }
-            if !asked {
-                asked = true;
-                self.read_account();
-                if self.account_key() != key {
-                    continue;
-                }
-            }
-            self.account_lock = Some(lock);
-            return Ok(());
         }
+        self.account_lock = Some(lock);
+        Ok(())
     }
 
     fn log_run(&self, room: &str, ended: &str, v: Option<&Verdict>, secs: u64) {
@@ -1518,7 +1518,7 @@ impl<'a> Station<'a> {
                 e.kind()
             )
         })?;
-        self.state.runs.retain(|t| now.saturating_sub(*t) < DAY);
+        self.state.runs.retain(|t| account::counts(*t, now, DAY));
         self.state.runs.push(now);
         self.state.account = Some(key);
         self.save_state();
@@ -2100,7 +2100,7 @@ impl<'a> Station<'a> {
             "wakes by     people of the company only (never agents, never text from outside)\n",
         );
         o.push_str(&format!(
-            "limits       {} min per wake, {} turns, {} per wake, {} wakes per hour, {} per day, one at a time; a room's session ends after {} wakes\n             per Claude account, all agents on this computer: {} wakes per hour, one at a time\n",
+            "limits       {} min per wake, {} turns, {} per wake, {} wakes per hour, {} per day, one at a time; a room's session ends after {} wakes\n             per Claude account, all agents on this computer: {} wakes per hour; one wake at a time on this computer\n",
             self.cfg.timeout.as_secs() / 60,
             self.cfg.settings.max_turns,
             self.cfg

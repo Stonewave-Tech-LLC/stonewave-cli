@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::agent::spawn::fake::{Recorder, out, timed_out};
+use crate::agent::station_account::Looked;
 use crate::connect::{ConnectError, Http, Reply};
 
 const KEY: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_s3cretS3cretS3cret";
@@ -990,7 +991,9 @@ fn a_mention_where_the_agent_may_only_read_is_counted_for_status_and_wakes_nobod
     };
     wave.say("rooms", list());
     let mut st = started(&r, c, &wave, &spawn);
-    assert!(!status_text("demo", &st.paths, None, 2_100, Lang::En).contains("may not answer"));
+    assert!(
+        !status_text("demo", &st.paths, Looked::Not, 2_100, Lang::En).contains("may not answer")
+    );
     let person = item("e-1", "r-3", 2, "member", false, "SECRET WORDS");
     let agent = item("e-2", "r-3", 3, "agent", false, "robot");
     // the same entry delivered twice counts once
@@ -1000,13 +1003,13 @@ fn a_mention_where_the_agent_may_only_read_is_counted_for_status_and_wakes_nobod
         let rep = st.cycle();
         assert!(rep.woke.is_empty() && spawn.reqs.borrow().is_empty());
     }
-    let en = status_text("demo", &st.paths, None, 2_100, Lang::En);
+    let en = status_text("demo", &st.paths, Looked::Not, 2_100, Lang::En);
     assert!(en.contains("1 seen, may not answer there"), "{en}");
     assert!(!en.contains("SECRET"), "{en}");
-    let de = status_text("demo", &st.paths, None, 2_100, Lang::De);
+    let de = status_text("demo", &st.paths, Looked::Not, 2_100, Lang::De);
     assert!(de.contains("1 gesehen, darf dort nicht antworten"), "{de}");
     // after a day it leaves the count, like the wakes
-    let later = status_text("demo", &st.paths, None, 2_000 + 86_400, Lang::En);
+    let later = status_text("demo", &st.paths, Looked::Not, 2_000 + 86_400, Lang::En);
     assert!(!later.contains("may not answer"), "{later}");
 }
 
@@ -1568,7 +1571,13 @@ fn the_status_text_says_sessions_and_counts_without_any_text() {
         },
     );
     s.save(&p.sessions).unwrap();
-    let t = crate::agent::station_cli::status_text("demo", &p, None, 1_200, crate::lang::Lang::En);
+    let t = crate::agent::station_cli::status_text(
+        "demo",
+        &p,
+        Looked::Not,
+        1_200,
+        crate::lang::Lang::En,
+    );
     assert!(
         t.contains("2 in the last hour")
             && t.contains("inbox position: 9")
@@ -2087,7 +2096,13 @@ fn the_limit_of_24_hours_holds_and_status_says_what_is_left() {
     st.cycle();
     wave.say("inbox", one("e-1", "r-1", 2));
     st.cycle();
-    let en = status_text("demo", &st.paths, Some(&account), clock.get(), Lang::En);
+    let en = status_text(
+        "demo",
+        &st.paths,
+        Looked::Is(&account),
+        clock.get(),
+        Lang::En,
+    );
     assert!(
         en.contains("runs on: Claude subscription pat@example.com")
             && en.contains("left: 9 of 10 in this hour, 1 of 2 in 24 hours")
@@ -2105,18 +2120,33 @@ fn the_limit_of_24_hours_holds_and_status_says_what_is_left() {
         matches!(rep.hold, Some(Hold::AgentDay { limit: 2, .. })),
         "{rep:?}"
     );
-    let de = status_text("demo", &st.paths, Some(&account), clock.get(), Lang::De);
+    let de = status_text(
+        "demo",
+        &st.paths,
+        Looked::Is(&account),
+        clock.get(),
+        Lang::De,
+    );
     assert!(
         de.contains("übrig: noch 8 von 10 in dieser Stunde, noch 0 von 2 in 24 Stunden")
             && de.contains("Konto: noch 5 von 7 in dieser Stunde (alle Agenten dieses Kontos auf diesem Rechner)")
             && de.contains("nächster Weckruf möglich in etwa 24 h"),
         "{de}"
     );
-    // when the account cannot be asked, the numbers of the account the station last ran on are shown
-    let blind = status_text("demo", &st.paths, None, clock.get(), Lang::En);
+    // nobody looking: no name, and the numbers are still those of the account the station runs on
+    let blind = status_text("demo", &st.paths, Looked::Not, clock.get(), Lang::En);
     assert!(
-        blind.contains("runs on: unknown") && blind.contains("account: 5 of 7"),
+        blind.contains("runs on: Claude subscription\n")
+            && !blind.contains("pat@")
+            && blind.contains("account: 5 of 7"),
         "{blind}"
+    );
+    // logged in as someone else meanwhile: the station's numbers, and that name is not shown as the station's
+    let other = ClaudeAccount::parse(&status_of("kim@example.com").stdout).unwrap();
+    let swapped = status_text("demo", &st.paths, Looked::Is(&other), clock.get(), Lang::En);
+    assert!(
+        swapped.contains("account: 5 of 7") && !swapped.contains("kim@"),
+        "{swapped}"
     );
 }
 
@@ -2222,7 +2252,7 @@ fn a_mention_waits_while_another_run_of_the_account_is_going() {
         .unwrap()
         .key();
     let mut st = started(&r, cfg(&r), &wave, &spawn);
-    let lock = account::lock_path(&r.dirs.state, &key);
+    let lock = account::lock_path(&r.dirs.state);
     let held = open_locked(&lock, true).unwrap().expect("free");
     wave.say("inbox", one("e-1", "r-1", 2));
     let rep = st.cycle();
@@ -2230,9 +2260,21 @@ fn a_mention_waits_while_another_run_of_the_account_is_going() {
     assert!(!rep.backoff && spawn.reqs.borrow().is_empty());
     assert_eq!(st.state.next_seq, Some(1));
     assert!(st.state.runs.is_empty(), "waiting counts for nothing");
+    // a station whose `claude auth status` fails does not run beside the others either
+    let account = spawn.account.borrow_mut().take();
+    st.account = None;
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert_eq!(st.cycle().hold, Some(Hold::AccountBusy));
+    assert!(spawn.reqs.borrow().is_empty());
+    *spawn.account.borrow_mut() = account;
     drop(held);
     wave.say("inbox", one("e-1", "r-1", 2));
     assert_eq!(st.cycle().woke.len(), 1);
+    assert_eq!(
+        StationState::load(&st.paths.state).account,
+        Some(key),
+        "what `station status` counts with"
+    );
     assert!(
         open_locked(&lock, true).unwrap().is_some(),
         "free again after the run"
@@ -2379,4 +2421,70 @@ fn a_limit_in_the_first_start_loses_nothing() {
     wave.say("inbox", page());
     let rep = st.cycle();
     assert_eq!(rep.woke, vec![("r-2".to_owned(), "ok".to_owned())]);
+}
+
+#[test]
+fn a_handover_that_fails_never_takes_the_only_run_of_a_small_limit() {
+    let full = || RoomSession {
+        session: Some(SID1.into()),
+        wakes: 3,
+        ..RoomSession::default()
+    };
+    // one run per hour: no handover at all, or it would be tried first in every hour and the mention would wait for ever
+    let r = rig("onerun");
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let mut c = cfg(&r);
+    c.session_max_wakes = 3;
+    c.per_hour = 1;
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    st.sessions.put("r-1", full());
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert_eq!(st.cycle().woke, vec![("r-1".to_owned(), "ok".to_owned())]);
+    assert!(!spawn.reqs.borrow()[0].args[1].contains("handover"));
+
+    // two runs per hour and a handover that fails: the wake still gets the second one, hour after hour
+    let r = rig("failednote");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![
+        err_run("API Error: overloaded", 1),
+        ok_run(SID1),
+        err_run("API Error: overloaded", 1),
+        ok_run(SID1),
+    ]);
+    let mut c = cfg(&r);
+    c.session_max_wakes = 3;
+    c.per_hour = 2;
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    st.sessions.put("r-1", full());
+    for (entry, seq) in [("e-1", 2), ("e-2", 3)] {
+        wave.say("inbox", one(entry, "r-1", seq));
+        assert_eq!(st.cycle().woke, vec![("r-1".to_owned(), "ok".to_owned())]);
+        clock.set(clock.get() + HOUR);
+    }
+    assert_eq!(spawn.reqs.borrow().len(), 4);
+}
+
+#[test]
+fn times_in_the_future_after_a_clock_correction_hold_nothing_back() {
+    let r = rig("future");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let mut c = cfg(&r);
+    c.per_hour = 1;
+    c.account_per_hour = 1;
+    account::add_run(&r.dirs.state, account::UNKNOWN, 900_000).unwrap();
+    let mut st = started(&r, c, &wave, &spawn);
+    st.state.runs = vec![900_000; 60];
+    wave.say("inbox", one("e-1", "r-1", 2));
+    let rep = st.cycle();
+    assert_eq!(rep.woke.len(), 1, "{rep:?}");
+    assert_eq!(st.state.runs, [2_000]);
+    assert_eq!(account::load_runs(&r.dirs.state, account::UNKNOWN), [2_000]);
 }

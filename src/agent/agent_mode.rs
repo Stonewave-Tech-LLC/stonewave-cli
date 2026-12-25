@@ -29,6 +29,7 @@
 //! What no MCP tool gives an agent today (`company show`: units and members; the list of open approvals) is said, never worked around.
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -194,6 +195,14 @@ impl Entered {
     }
 }
 
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether this run is in agent mode, for commands that go on as they are and have to hold something back from an agent. True as well for a
+/// bare `WAVE_AGENT_KEY` in the environment, before or without [`main_gate`].
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed) || std::env::var_os(KEY_VAR).is_some_and(|v| !v.is_empty())
+}
+
 /// The real thing for `main`: looks at the environment and the machine, answers what is agent mode's to answer. `None`: not in agent mode, or
 /// a command that goes on as it is (agent mode has then switched `--no-input` on).
 pub fn main_gate(raw: &[String], ex: &Explicit, lang: Lang) -> Option<ExitCode> {
@@ -208,6 +217,7 @@ pub fn main_gate(raw: &[String], ex: &Explicit, lang: Lang) -> Option<ExitCode> 
     };
     // an agent is never asked and never gets the menu, whatever the terminal is
     crate::no_input::set(true);
+    ON.store(true, Ordering::Relaxed);
     let dirs = Dirs::system().ok();
     let http_for = |a: &Account| -> Box<dyn Http> {
         Box::new(Curl {

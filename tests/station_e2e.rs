@@ -127,7 +127,7 @@ fn fake_claude(dir: &Path, record: &Path) -> PathBuf {
 fn fake_claude_version(dir: &Path, record: &Path, version: &str) -> PathBuf {
     let p = dir.join("claude");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = \"auth\" ]; then echo '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"pat@example.com\",\"subscriptionType\":\"max\"}}'; exit 0; fi\n{{ echo \"PWD=$(pwd)\"; for a in \"$@\"; do echo \"ARG=$a\"; done; env | sed 's/=.*//' | sed 's/^/ENV=/'; echo \"KEYVALUE=$WAVE_AGENT_KEY\"; echo '---'; }} >> '{}'\n\
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\nif [ \"$1\" = \"auth\" ]; then echo x >> \"$0.asked\"; echo '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"pat@example.com\",\"subscriptionType\":\"max\"}}'; exit 0; fi\n{{ echo \"PWD=$(pwd)\"; for a in \"$@\"; do echo \"ARG=$a\"; done; env | sed 's/=.*//' | sed 's/^/ENV=/'; echo \"KEYVALUE=$WAVE_AGENT_KEY\"; echo '---'; }} >> '{}'\n\
          echo '{{\"type\":\"result\",\"is_error\":false,\"session_id\":\"{SID}\",\"total_cost_usd\":0.01,\"num_turns\":2,\"terminal_reason\":\"completed\",\"result\":\"SECRET ANSWER\"}}'\n",
         record.display()
     );
@@ -203,9 +203,30 @@ fn a_person_mentions_the_agent_twice_and_the_second_wake_continues_the_session()
     assert!(t.contains("woke the session of room room-1 (ok)"), "{t}");
     // which account the runs use is said at the start; the output is not a terminal here, so without the name
     assert!(
-        t.contains("runs on: Claude subscription (name:") && !t.contains("pat@example.com"),
+        t.contains("runs on: Claude subscription") && !t.contains("pat@example.com"),
         "{t}"
     );
+    // `station status` through a pipe, also for an agent: nothing personal, and no program is started
+    let asked = home.0.join("claude.asked");
+    let before = std::fs::read_to_string(&asked).unwrap();
+    for agent_key in [None, Some(KEY)] {
+        let mut c = common::stonewave();
+        c.env_clear()
+            .env("PATH", &home.0)
+            .env("HOME", &home.0)
+            .args([
+                "--lang", "en", "agent", "station", "status", "--agent", "demo",
+            ]);
+        if let Some(k) = agent_key {
+            c.env("WAVE_AGENT_KEY", k);
+        }
+        let s = text(&c.output().unwrap());
+        assert!(
+            s.contains("runs on: Claude subscription\n") && !s.contains("pat@example.com"),
+            "{s}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&asked).unwrap(), before);
     assert!(
         t.contains("a room this station does not serve") && t.contains("written by an agent"),
         "{t}"

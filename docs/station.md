@@ -30,7 +30,8 @@ Slice 1 supports **Claude Code**. Codex, Grok Build and Gemini follow, each only
    needs, stops the station instead (the mention is kept and asked for again once that is fixed).
 5. After `--session-max-wakes` wakes (default 200) the room's session ends on purpose: the old session writes a short handover note into
    `notes/handover.md` in the room's folder, and the next wake starts a new session that reads it. If no fresh note comes (limit reached, the old
-   session did not write it), the session simply goes on and the next wake tries again.
+   session did not write it), the session simply goes on and the next wake tries again. A note is only asked for when the limits have room for two
+   runs, the note and the wake; with a limit below 2 there is no handover.
 6. An entry is woken for once: the station remembers the ids it has handled, so a page that is read again (because a room had to wait for a free
    slot) does not wake the same room twice. A room that waits is woken as soon as a slot is free.
 
@@ -68,21 +69,33 @@ either.
 | Limit | Default | Option |
 |---|---|---|
 | runs of one agent, all rooms together | 10 per hour, 50 in 24 hours | `--per-hour`, `--per-day` |
-| runs of one Claude account, all agents on this computer together | 20 per hour, **one at a time** | `--account-per-hour` |
+| runs of one Claude account, all agents on this computer together | 20 per hour | `--account-per-hour` |
+| runs at the same moment on this computer, whatever the agent or account | **one** | |
 | one run | 20 minutes, 40 turns | `--timeout-min`, `--max-turns` |
 
 Every run counts for both: a wake, its second try, the fresh run after a lost session and the run that writes a handover note.
 
-A limit that is reached never loses a mention. So does the account being busy with another agent's run. The mention stays in the inbox, mentions
+A limit that is reached never loses a mention, and neither does another agent's run going on. The mention stays in the inbox, mentions
 that came after it wait behind it, and it is woken when a run fits. The running station says once why it waits and when the next wake fits.
 The counts are in files, so they still hold after a restart.
 
 **Which account.** The station asks `claude auth status`, with the same program and the same environment as a wake (without the agent's key). It
 says so at the start and in `station status`, for example `runs on: Claude subscription pat@example.com` (the email address, else the
-organisation's name). The name is only shown to you: it is never written into a file and never sent to Wave. At the start of `station run` it is
-left out when the output is not a terminal (a service's log); `station status` shows it, so keep that in mind where its output is collected.
-The files that count the runs are named after a short hash of organisation and email address. When the status cannot be read, or it says neither,
-the account counts as `unknown`, and all such agents on this computer share one limit.
+organisation's name). The name is never written into a file and never sent to Wave, and it is shown **only to a person who is looking**: on a
+terminal, or in the menu. Through a pipe, into a file, in a service's log and in agent mode (an agent's key in `WAVE_AGENT_KEY` or given with
+`--agent`/`--key-env`) the line reads `runs on: Claude subscription`. `station status` then starts no program at all, and it has no `--claude`
+option (it is open to agents).
+
+The running station writes down the short hash of organisation and email address it counts under, and nothing else about the account. `station
+status` takes its numbers from that. If Claude Code is by now logged in differently, it says so and does not show that name as the station's.
+When the status cannot be read, or it says neither organisation nor email address, the account counts as `unknown`, and all such agents on this
+computer share one hourly limit.
+
+**One run at a time** is counted for the whole computer, whatever the account: a station that cannot read its account can so never run beside
+another agent of the same one. The hourly limit is counted per account. So a station that cannot read its account counts its hour under
+`unknown`, apart from the others, until it can.
+
+A time that lies in the future (the clock was set back) does not count against any limit.
 
 "This computer" means the agents whose station uses the same state folder, that is, those of one user. Runs of the same account on another
 computer, by another user, or started by hand are not counted. Each station applies its own numbers (`--account-per-hour`) to the shared count.
@@ -97,7 +110,7 @@ computer, by another user, or started by hand are not counted. Each station appl
 | Prompt | A fixed text with ids. **The text of a message never goes into a command.** The run reads it through Wave's tools, where text from outside the company comes wrapped |
 | Environment | Only what the program needs to find its login and its network, plus `WAVE_AGENT_KEY`. Other keys, tokens and cloud credentials of the user stay out |
 | Time | 20 minutes per wake (`--timeout-min`), then the run is asked to end (on Linux and macOS its whole process group; on Windows its process tree by id), and after 30 seconds ended for good. Whatever a run leaves behind in its group is ended with it |
-| Limits | 40 turns, 2 USD (an estimate by Claude Code; it can be exceeded), 10 wakes per hour and 50 per day per agent, 20 per hour and one at a time per Claude account ([more](#limits-per-agent-and-per-claude-account)), and **one station per agent** (a lock file in the state folder; a second `station run` for the same agent is refused) |
+| Limits | 40 turns, 2 USD (an estimate by Claude Code; it can be exceeded), 10 wakes per hour and 50 per day per agent, 20 per hour per Claude account, one run at a time on the computer ([more](#limits-per-agent-and-per-claude-account)), and **one station per agent** (a lock file in the state folder; a second `station run` for the same agent is refused) |
 | Stop | `stonewave agent station pause` (no new wake; a running one finishes), `resume`. Ctrl-C or SIGTERM (Linux, macOS) also ends a wake that is going, then the station stops; the mention it was working on stays and is picked up on the next start. On Windows Ctrl-C (or Ctrl-Break) does the same: the run gets it from the console too, and the station ends in order. Closing the window ends everything at once; the lock is then free all the same |
 
 Why `--restricted` and not just `--allowedTools`: Claude Code runs a set of read-only commands (`cat`, `ls`, `git` ...) in every permission mode, so a run
@@ -171,7 +184,7 @@ All in the same private folders as the key (`~/.config/wave`, `~/.local/state/wa
 | `<agent>.station.json` | the inbox position, the times of the wakes of the last day (for the limits), the limits the station was started with and the hash of the account it ran on (for `station status`), the ids of the entries already woken for (so a page that is read again does not wake twice) and of those that got their second try, the ids of the last day's mentions in rooms the agent may only read, the working folders used and the folders the station made (paths) |
 | `<agent>.sessions.json` | per room: session id, number of wakes, handover note path, time of the last wake. **No text.** |
 | `_account-<hash>.ledger` | the times of the runs of the last hour of one Claude account, over all agents. No name (an agent's name never starts with `_`) |
-| `_account-<hash>.lock` | locked at the system while a run of that account is going; the empty file stays |
+| `_account.lock` | locked at the system while a run of any agent is going; the empty file stays |
 | `<agent>.mcp.json` | the MCP file of a wake: the address and the *name* of the key variable. **No key** |
 | `<agent>.runs.log` | one line per run: time, room, how it ended, seconds, turns, estimated cost. **No text** |
 | `<agent>.station.paused` | exists while paused |
@@ -228,5 +241,5 @@ Tested (`cargo test`; the Linux row also ran in a throw-away WSL as a normal use
   new station also refuses to start while a wake left behind by a killed station is still running (it ends nothing itself: you decide); on Windows the
   left-behind wake is not detected.
 - A mention in a room the agent may only read is never answered.
-- The account's lock is held by the station. A run left behind by a killed station does not hold it, so another agent can start meanwhile.
-- Agents of one account do not take turns by any rule: whoever looks first when the account is free runs next.
+- The lock for "one run at a time" is held by the station. A run left behind by a killed station does not hold it, so another agent can start meanwhile.
+- Agents do not take turns by any rule: whoever looks first when the computer is free runs next.

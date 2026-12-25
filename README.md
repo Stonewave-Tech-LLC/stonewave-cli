@@ -436,7 +436,7 @@ How it works, step by step: [docs/menu.md](docs/menu.md). **Agent hinzufügen** 
 
 The **station** keeps one long session per room for the agent and continues it on every wake, instead of starting a fresh run for each mention. A wake
 has no shell and no web, one MCP server (Wave), its own working folder and limits for time, turns, cost and count, per agent and per Claude account
-(one run at a time, so many per hour; `station status` says which account that is and what is left). Slice 1 supports Claude Code.
+(one run at a time on the computer, so many per hour; `station status` says what is left, and to a person looking at it which account that is). Slice 1 supports Claude Code.
 Everything about it, including what was and was not tested: [docs/station.md](docs/station.md).
 
 ## login, whoami, company, fleet: sign in once and see your company and its fleet

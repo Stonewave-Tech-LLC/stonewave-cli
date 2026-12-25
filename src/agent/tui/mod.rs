@@ -552,6 +552,18 @@ unsafe extern "system" fn swallow_ctrl_c(kind: u32) -> i32 {
     i32::from(kind == 0)
 }
 
+/// The agent of a `station status` command the menu captures.
+fn station_status_of(args: &[String]) -> Option<&str> {
+    match args {
+        [a, b, c, flag, name]
+            if a == "agent" && b == "station" && c == "status" && flag == "--agent" =>
+        {
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
 fn tidy_lines(text: &str) -> Vec<String> {
     scrub(text)
         .lines()
@@ -578,7 +590,13 @@ impl World for Real {
             Ok(o) => {
                 let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
                 text.push_str(&String::from_utf8_lossy(&o.stderr));
-                (o.status.code().unwrap_or(1), tidy_lines(&text))
+                let code = o.status.code().unwrap_or(1);
+                let mut lines = tidy_lines(&text);
+                // the command wrote into a pipe and so left the account's name out; here a person is looking
+                if let (0, Some(agent)) = (code, station_status_of(args)) {
+                    lines = super::station_cli::name_for_menu(&self.dirs, agent, lines);
+                }
+                (code, lines)
             }
             Err(e) => (
                 1,

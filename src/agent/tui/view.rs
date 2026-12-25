@@ -1316,7 +1316,10 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
                 "Grenzen",
                 "20 Min · 40 Züge · 2 USD je Weckruf, 10 pro Stunde, 50 pro Tag",
             ));
-            o.push(p.kv("", "je Claude-Konto 20 pro Stunde, einer zugleich"));
+            o.push(p.kv(
+                "",
+                "je Claude-Konto 20 pro Stunde; auf diesem Rechner einer zugleich",
+            ));
             o.push(p.kv(
                 "",
                 "geweckt nur von Personen der Firma, ohne Befehls-Werkzeuge",
@@ -1367,7 +1370,7 @@ fn wizard_screen(app: &App, p: &P, w: &Wizard, rows: usize) -> (Vec<String>, &'s
                 "Weckruf dauert höchstens 20 Minuten und 40 Züge",
                 "Kosten je Weckruf: höchstens 2 US-Dollar (Schätzung von Claude Code)",
                 "höchstens 10 Weckrufe pro Stunde und 50 pro Tag, einer nach dem anderen",
-                "je Claude-Konto 20 pro Stunde über alle Agenten dieses Rechners",
+                "je Claude-Konto 20 pro Stunde über alle Agenten dieses Rechners, auf ihm läuft einer zugleich",
                 "eine Sitzung je Raum, nach 200 Weckrufen oder 30 Tagen Ruhe neu",
                 "keine Befehls-Werkzeuge, kein Netz-Zugriff außer Wave",
             ] {
