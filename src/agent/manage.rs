@@ -889,6 +889,37 @@ pub struct RunPlan {
     pub warning: Option<String>,
 }
 
+/// Another connected agent here that set up a program's `wave` entry for another Wave than the one at `mcp_url`. A program has one
+/// such entry, and where it points is not read here: then `run` starts nothing. A command that names a coding agent is checked
+/// against that agent's entry, any other (a script may start one) against all.
+fn entry_for_another_wave(
+    dirs: &Dirs,
+    agent: &str,
+    mcp_url: &str,
+    cmd: &[String],
+) -> Option<String> {
+    let named: Vec<&str> = cmd
+        .iter()
+        .filter_map(|word| {
+            let file = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            let stem = file.split('.').next()?;
+            engine::ALL
+                .into_iter()
+                .find(|e| e.program() == Some(stem))
+                .map(Engine::name)
+        })
+        .collect();
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            let kind = other.mcp_entry?.kind;
+            let used = named.is_empty() || named.contains(&kind.as_str());
+            (used && !crate::connect::same_url(&other.mcp_url, mcp_url)).then_some(name)
+        })
+}
+
 pub fn plan_run(
     dirs: &Dirs,
     exec: &dyn super::exec::Exec,
@@ -932,6 +963,12 @@ pub fn plan_run(
             recorded: bound.wave.base().to_owned(),
         };
         return Err(why.text(lang));
+    }
+    if let Some(other) = entry_for_another_wave(dirs, &name, &bound.mcp_url, cmd) {
+        return Err(lang.pick(
+            format!("nichts gestartet: {other} hat den Eintrag `wave` eines Programms für eine andere Wave-Adresse eingerichtet, der Schlüssel von {name} könnte dorthin gehen. Wird {other} nicht mehr gebraucht: `stonewave agent disconnect --agent {other}`, dann `stonewave agent connect` noch einmal. `agent call` und `inbox` gehen mit `--agent {name}`."),
+            format!("nothing was started: {other} set up the `wave` entry of a program for another Wave address, so the key of {name} could go there. If {other} is no longer needed: `stonewave agent disconnect --agent {other}`, then `stonewave agent connect` again. `agent call` and `inbox` work with `--agent {name}`."),
+        ));
     }
     let key = bound.key;
     let warning = (key::is_private(&key_path) == Some(false)).then(|| {
@@ -1032,6 +1069,39 @@ mod tests {
             let e = ask(said, mcp).unwrap_err();
             assert!(e.starts_with("nothing was sent") && e.contains(by), "{e}");
         }
+        // another agent set up a program's `wave` entry: it matters where its Wave is another one and the command may use it
+        let other = |wave: &str, kind: &str| {
+            let mut st = sample("agent-b");
+            st.wave_url = wave.to_owned();
+            st.mcp_url = format!("{wave}/mcp");
+            st.mcp_entry = Some(super::super::state::EntryRec {
+                kind: kind.to_owned(),
+                name: "wave".to_owned(),
+                file: None,
+            });
+            st.save(&dirs.state_file("agent-b")).unwrap();
+        };
+        let run = |first: &str| {
+            let cmd = vec![first.to_owned()];
+            plan_run(
+                &dirs,
+                &fake,
+                Some("agent-a"),
+                &cmd,
+                env(None),
+                None,
+                Lang::En,
+            )
+        };
+        other("https://elsewhere.test", "claude-code");
+        for first in ["claude", "/opt/bin/claude", "/opt/start.sh"] {
+            let e = run(first).unwrap_err();
+            assert!(e.starts_with("nothing was started: agent-b"), "{e}");
+        }
+        other("https://elsewhere.test", "codex");
+        assert!(run("claude").is_ok());
+        other(&recorded, "claude-code");
+        assert!(run("claude").is_ok() && run("/opt/start.sh").is_ok());
         assert!(
             plan_run(&dirs, &fake, None, &[], Default::default(), None, Lang::En)
                 .unwrap_err()
