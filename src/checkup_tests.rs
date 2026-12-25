@@ -817,6 +817,16 @@ fn what_is_wrong_with_a_connected_agent_is_one_yellow_row() {
     w.wave_says(200, STATUS_OK);
     assert_eq!(row(&w).code, Some("agent_entry_missing"));
 
+    // an entry for another Wave is not the agent's
+    let elsewhere = "[mcp_servers.wave]\nurl = \"https://wave.other.test/mcp\"\n";
+    std::fs::write(w.dirs.grok_config(), elsewhere).unwrap();
+    w.wave_says(200, STATUS_OK);
+    let a = row(&w);
+    assert_eq!(
+        (a.level, a.code),
+        (Level::Warn, Some("agent_entry_elsewhere"))
+    );
+
     // Claude Code whose settings cannot be read: the entry is not known, so the row is not green
     let mut w = world(&["claude"]);
     let mut st = w.agent();
@@ -1036,6 +1046,7 @@ fn every_code_that_can_be_yellow_or_red_has_one_sentence_for_the_problem_and_one
         "agent_key_refused",
         "agent_key_expired",
         "agent_entry_missing",
+        "agent_entry_elsewhere",
         "agent_service_down",
         "agent_wake_program_missing",
         "agent_inbox_failing",

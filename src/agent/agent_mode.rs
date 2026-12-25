@@ -906,7 +906,7 @@ struct Reach {
 }
 
 /// The agent id inside a key: `wak_<agent id>_<secret>`.
-fn key_agent_id(key: &Key) -> Option<&str> {
+pub(super) fn key_agent_id(key: &Key) -> Option<&str> {
     let body = key.expose().strip_prefix(super::key::KEY_PREFIX)?;
     body.split_once('_')
         .map(|(id, _)| id)

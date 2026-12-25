@@ -50,6 +50,8 @@ Dateien (nur du: Ordner 0700, Dateien 0600, unter Windows nur dein Konto):
   ~/.config/wave/<agent>.key      der Schlüssel (Windows: %LOCALAPPDATA%\\wave, nie das Roaming-Profil)
   ~/.config/wave/<agent>.json     was dieses Programm angelegt hat, für `disconnect`; kein Schlüssel darin
   ~/.local/state/wave/<agent>.wake.log   das Protokoll des Weck-Dienstes (Windows: %LOCALAPPDATA%\\wave)
+<agent> ist der Kurzname des Agenten in Wave. Hat ihn hier schon eine andere Verbindung (andere Firma, anderes Wave),
+heißt die neue <Kurzname>-<Firma>, dann nummeriert; `connect` sagt es, und --agent nimmt diesen Namen.
 ";
 
 const HELP_EN: &str = "\
@@ -97,6 +99,8 @@ Files (user only: folders 0700, files 0600, on Windows only your account):
   ~/.config/wave/<agent>.key      the key (Windows: %LOCALAPPDATA%\\wave, never the roaming profile)
   ~/.config/wave/<agent>.json     what this tool made, for `disconnect`; no key inside
   ~/.local/state/wave/<agent>.wake.log   the wake service's log (Windows: %LOCALAPPDATA%\\wave)
+<agent> is the agent's short name in Wave. When another connection here already has it (another company, another Wave), the
+new one is called <short name>-<company>, then numbered; `connect` says so, and --agent takes that name.
 ";
 
 /// The help of `stonewave agent`, in the language of the text for people (German unless `--lang en`).
