@@ -4,6 +4,9 @@
 //! What comes back is written by other people and agents: control and invisible characters are removed before it is printed, and
 //! a key is never printed.
 
+use std::io::Read;
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::Ctx;
@@ -138,6 +141,84 @@ fn tool(
         .map(str::to_owned)
         .collect();
     Ok((parts, result["isError"].as_bool() == Some(true)))
+}
+
+/// The most the arguments of a call may be, wherever they come from.
+const MAX_ARGUMENTS: usize = 1024 * 1024;
+
+/// The JSON of `agent call`: written after the tool, read from standard input (`-`) or from the file named with `--file`. Nothing else is read,
+/// and no error says what was in it. It is UTF-8; a byte order mark in front (PowerShell writes one) is dropped.
+pub fn arguments(
+    inline: Option<&str>,
+    file: Option<&Path>,
+    stdin: &mut dyn Read,
+    lang: Lang,
+) -> Result<Option<String>, String> {
+    let too_large = || {
+        lang.pick(
+            "die Angaben sind größer als 1 MiB",
+            "the arguments are larger than 1 MiB",
+        )
+        .to_owned()
+    };
+    // one byte more than allowed tells that there is too much
+    let capped = |from: &mut dyn Read| -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        from.take(MAX_ARGUMENTS as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = match (inline, file) {
+        (None, None) => return Ok(None),
+        (Some("-"), None) => capped(stdin).map_err(|e| {
+            lang.pick(
+                format!("die Standardeingabe lässt sich nicht lesen: {}", e.kind()),
+                format!("cannot read standard input: {}", e.kind()),
+            )
+        })?,
+        (Some(text), None) => text.as_bytes().to_vec(),
+        (None, Some(path)) => {
+            let cannot = |why: String| {
+                let name = scrub(&path.display().to_string());
+                lang.pick(
+                    format!("{name} lässt sich nicht lesen: {why}"),
+                    format!("cannot read {name}: {why}"),
+                )
+            };
+            // only a file: a folder or a device named by mistake is not read
+            let meta = std::fs::metadata(path).map_err(|e| cannot(e.kind().to_string()))?;
+            if !meta.is_file() {
+                return Err(cannot(
+                    lang.pick("das ist keine Datei", "this is not a file")
+                        .into(),
+                ));
+            }
+            std::fs::File::open(path)
+                .and_then(|mut f| capped(&mut f))
+                .map_err(|e| cannot(e.kind().to_string()))?
+        }
+        (Some(_), Some(_)) => {
+            return Err(lang
+                .pick(
+                    "gib die Angaben eines Aufrufs genau einmal an",
+                    "give the arguments of a call once",
+                )
+                .to_owned());
+        }
+    };
+    if bytes.len() > MAX_ARGUMENTS {
+        return Err(too_large());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        lang.pick(
+            "die Angaben sind kein UTF-8 (in Windows PowerShell: die Datei mit -Encoding utf8 schreiben)",
+            "the arguments are not UTF-8 (in Windows PowerShell: write the file with -Encoding utf8)",
+        )
+        .to_owned()
+    })?;
+    Ok(Some(
+        text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
+    ))
 }
 
 /// `agent call [<tool> [<json>]]`. Without a tool: the list of tools with their arguments.

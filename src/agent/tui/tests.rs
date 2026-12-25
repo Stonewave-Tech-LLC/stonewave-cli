@@ -1207,8 +1207,8 @@ fn the_station_with_the_usual_settings_takes_one_screen_and_one_enter() {
     // the preview ran, was clean, was saved, and the next question is the service (default Nein)
     let calls = r.calls();
     assert!(
-        calls[2].starts_with("capture agent station run --agent ops-bot --wave https://wave.test --workdir /home/person/wave-agents/ops-bot --rooms room-1,room-2,room-3 --claude /usr/bin/claude --dry-run"),
-        "{calls:?}"
+        calls[2].starts_with("capture agent station run --agent ops-bot --wave https://wave.test --workdir /home/person/wave-agents/ops-bot --claude /usr/bin/claude --dry-run"),
+        "all rooms chosen is no restriction: {calls:?}"
     );
     assert_eq!(calls[3], "save ops-bot");
     assert_eq!(r.wizard().step, Step::Service);
@@ -1291,10 +1291,9 @@ fn every_part_of_the_defaults_can_be_changed_and_the_screen_comes_back() {
     let saved = r.world.profiles.last().unwrap();
     assert_eq!(saved.workdir, "/srv/agents/ops");
     assert_eq!(saved.wave_url, "https://wave.other.test");
-    assert_eq!(
-        saved.rooms.len(),
-        3,
-        "the rooms were asked again for the new address: all chosen again"
+    assert!(
+        saved.rooms.is_empty(),
+        "the rooms were asked again for the new address: all chosen again, so no restriction"
     );
 }
 
@@ -1351,7 +1350,7 @@ fn a_failed_room_list_is_said_and_can_be_tried_again() {
     r.world.rooms = Some(Ok(vec![]));
     r.press(E);
     assert!(
-        r.screen().contains("noch keinen Raum lesen"),
+        r.screen().contains("noch in keinem Raum schreiben"),
         "{}",
         r.screen()
     );
@@ -1673,9 +1672,9 @@ fn an_existing_agent_with_a_key_in_a_secret_store_never_types_the_key() {
         "{:?}",
         r.calls()
     );
-    // the server way starts with no room chosen: two of them, then on to the end
-    assert!(r.screen().contains("[ ] Team room"), "{}", r.screen());
-    r.keys(&[Key::Char(' '), Key::Down, Key::Char(' '), E, E, E]);
+    // every room is chosen at first: one off, two left, then on to the end
+    assert!(r.screen().contains("[x] Team room"), "{}", r.screen());
+    r.keys(&[Key::Down, Key::Down, Key::Char(' '), E, E, E]);
     assert_eq!(r.wizard().step, Step::Preview);
     let saved = r.world.profiles.last().unwrap().clone();
     assert_eq!(saved.key_env.as_deref(), Some("DEMO_KEY"));

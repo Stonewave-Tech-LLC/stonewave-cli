@@ -1,7 +1,7 @@
 //! The commands against scripted answers: what they ask, what they write, what they say.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,7 +15,9 @@ use super::key::testdir::TempDir;
 use super::manage::{self, DisconnectOpts};
 use super::report::{Clock, JsonUi};
 use super::state::{self, State};
+use super::station_run;
 use super::testkit::{FakeHttp, FakePace, Shared, TestUi, reply};
+use super::tui::profile::Profile;
 use super::ui::Kind;
 use super::{Ctx, Timing};
 use super::{cli, talk};
@@ -1186,6 +1188,143 @@ fn disconnect(rig: &Rig, exec: &Fake, ui: &mut TestUi, yes: bool, keep_remote: b
     .unwrap()
 }
 
+/// What a station of `agent-demo` leaves behind: its files, a working folder with one room and Claude Code's history of that room.
+struct StationLeftovers {
+    files: Vec<PathBuf>,
+    others: PathBuf,
+    work: PathBuf,
+    history: PathBuf,
+}
+
+fn station_leftovers(rig: &Rig) -> StationLeftovers {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    let p = station_run::paths(&rig.dirs, "agent-demo");
+    let files = vec![
+        p.state,
+        p.sessions,
+        p.mcp,
+        p.runs_log,
+        p.paused,
+        rig.dirs.state.join("agent-demo.station.log"),
+        Profile::path(&rig.dirs, "agent-demo"),
+    ];
+    for f in &files {
+        std::fs::write(f, "{}").unwrap();
+    }
+    let others = station_run::paths(&rig.dirs, "agent-demo2").runs_log;
+    std::fs::write(&others, "another agent's").unwrap();
+    let work = rig.dirs.home.join("wave-agents").join("agent-demo");
+    let room = work.join("rooms").join("r-1");
+    std::fs::create_dir_all(&room).unwrap();
+    std::fs::write(room.join("notes.md"), "written by the agent").unwrap();
+    let name: String = super::dirs::text(&room)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = rig.dirs.claude_home.join("projects").join(name);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("s.jsonl"), "said").unwrap();
+    StationLeftovers {
+        files,
+        others,
+        work,
+        history,
+    }
+}
+
+#[test]
+fn disconnect_removes_the_station_files_and_only_names_the_folders_without_a_yes() {
+    for yes in [true, false] {
+        let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+        connected(&rig, false);
+        let left = station_leftovers(&rig);
+        // with --yes nothing is asked about folders; else the person confirms the disconnect and says nothing more
+        let mut ui = TestUi::new(if yes { &[] } else { &[true] });
+        let out = disconnect(&rig, &Fake::new(&[]), &mut ui, yes, false);
+        assert!(matches!(out, Outcome::Done), "{}", ui.text());
+        for f in &left.files {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        assert!(!station_run::paths(&rig.dirs, "agent-demo").lock.exists());
+        assert!(left.others.exists(), "only this agent's files");
+        assert!(left.work.join("rooms").join("r-1").exists());
+        assert!(left.history.exists());
+        let text = ui.text();
+        assert!(
+            text.contains(&super::dirs::text(&left.work))
+                && text.contains(&super::dirs::text(&left.history)),
+            "{text}"
+        );
+        assert_eq!(ui.asked.len(), if yes { 0 } else { 3 });
+    }
+}
+
+#[test]
+fn disconnect_deletes_the_folders_when_the_person_says_so() {
+    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    let mut ui = TestUi::new(&[true, true, true]);
+    let out = disconnect(&rig, &Fake::new(&[]), &mut ui, false, false);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(!left.work.exists() && !left.history.exists());
+    assert!(rig.dirs.claude_home.join("projects").exists());
+}
+
+#[test]
+fn disconnect_does_not_offer_a_folder_another_agent_works_in() {
+    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    station_run::StationState {
+        workdirs: vec![super::dirs::text(&left.work)],
+        ..Default::default()
+    }
+    .save(&station_run::paths(&rig.dirs, "agent-other").state)
+    .unwrap();
+    state::sample("agent-other")
+        .save(&rig.dirs.state_file("agent-other"))
+        .unwrap();
+    let mut ui = TestUi::new(&[true, true, true]);
+    let out = disconnect_named(&rig, &mut ui);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(left.work.exists() && left.history.exists());
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+fn disconnect_named(rig: &Rig, ui: &mut TestUi) -> Outcome {
+    rig.run(&Fake::new(&[]), |ctx| {
+        manage::disconnect(
+            ctx,
+            ui,
+            &DisconnectOpts {
+                agent: Some("agent-demo"),
+                wave: None,
+                yes: false,
+                keep_remote: false,
+            },
+        )
+    })
+    .unwrap()
+}
+
+#[test]
+fn disconnect_changes_nothing_while_the_station_runs() {
+    let rig = Rig::new(Os::Linux, vec![], vec![]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    let lock = station_run::Lock::acquire(&station_run::paths(&rig.dirs, "agent-demo").lock)
+        .expect("the lock");
+    let mut ui = TestUi::new(&[]);
+    let out = disconnect(&rig, &Fake::new(&[]), &mut ui, true, false);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(ui.text().contains("still running"), "{}", ui.text());
+    assert!(rig.wave.seen().is_empty());
+    assert!(rig.dirs.key_file("agent-demo").exists());
+    assert!(left.files.iter().all(|f| f.exists()));
+    drop(lock);
+}
+
 #[test]
 fn disconnect_revokes_first_then_removes_exactly_what_was_recorded() {
     let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
@@ -2239,6 +2378,71 @@ fn call_prints_every_part_without_keys_or_hidden_characters() {
     assert_eq!(body["method"], "tools/call");
     assert_eq!(body["params"]["name"], "post");
     assert_eq!(body["params"]["arguments"]["body"], "x");
+}
+
+#[test]
+fn call_takes_its_json_from_standard_input_or_a_file_as_utf8() {
+    let sent = r#"{"body":"Grüße aus Köln, \"ohne\" Maskieren"}"#;
+    let marked = format!("\u{feff}{sent}\r\n");
+    let t = TempDir::new("call");
+    let file = t.path().join("Angaben ü.json");
+    std::fs::write(&file, &marked).unwrap();
+    let stdin = |bytes: &[u8]| talk::arguments(Some("-"), None, &mut &bytes[..], Lang::En);
+    let from_file =
+        |path: &Path| talk::arguments(None, Some(path), &mut std::io::empty(), Lang::En);
+    for got in [stdin(marked.as_bytes()), from_file(&file)] {
+        let json = got.unwrap().unwrap();
+        assert!(!json.starts_with('\u{feff}'));
+        let rig = talking(vec![tool_reply(&["ok"], false)]);
+        rig.run(&Fake::new(&[]), |ctx| {
+            talk::call(ctx, None, Some("post"), Some(&json))
+        })
+        .unwrap();
+        let body: Value = serde_json::from_str(rig.wave.seen()[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["params"]["arguments"]["body"],
+            "Grüße aus Köln, \"ohne\" Maskieren"
+        );
+    }
+    // inline JSON is taken as it is, and no arguments stay none
+    let inline = talk::arguments(Some("{}"), None, &mut std::io::empty(), Lang::En);
+    assert_eq!(inline.unwrap().as_deref(), Some("{}"));
+    let none = talk::arguments(None, None, &mut std::io::empty(), Lang::En);
+    assert_eq!(none.unwrap(), None);
+}
+
+#[test]
+fn call_says_what_is_wrong_with_its_source_without_the_content() {
+    let t = TempDir::new("callbad");
+    let from_file =
+        |path: &Path| talk::arguments(None, Some(path), &mut std::io::empty(), Lang::En);
+    let e = from_file(&t.path().join("missing.json")).unwrap_err();
+    assert!(e.contains("missing.json"), "{e}");
+    assert!(
+        from_file(t.path())
+            .unwrap_err()
+            .contains("this is not a file")
+    );
+    // UTF-16, as Windows PowerShell writes it by default
+    let wide = t.path().join("wide.json");
+    std::fs::write(&wide, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
+    assert!(from_file(&wide).unwrap_err().contains("not UTF-8"));
+    let big = vec![b' '; 1024 * 1024 + 1];
+    let e = talk::arguments(Some("-"), None, &mut &big[..], Lang::En).unwrap_err();
+    assert!(e.contains("1 MiB"), "{e}");
+    // what is read is checked like inline JSON, and not said back
+    let bad = t.path().join("bad.json");
+    std::fs::write(&bad, "{\"body\": SECRET").unwrap();
+    let json = from_file(&bad).unwrap();
+    let rig = talking(vec![]);
+    let e = rig
+        .run(&Fake::new(&[]), |ctx| {
+            talk::call(ctx, None, Some("post"), json.as_deref())
+        })
+        .err()
+        .expect("refused");
+    assert!(e.contains("JSON") && !e.contains("SECRET"), "{e}");
+    assert!(rig.wave.seen().is_empty());
 }
 
 #[test]

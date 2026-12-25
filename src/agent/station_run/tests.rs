@@ -875,13 +875,13 @@ fn a_room_name_may_differ_in_capitals_spaces_and_hyphens_when_only_one_room_matc
         key: String::new(),
     };
     let list = vec![
-        info("r-1", "Station Probe"),
+        info("r-1", "Demo Lab"),
         info("r-2", "Team room"),
         info("r-3", "team-room"),
     ];
     let id = |want: &str| find_room(&list, want).map(|r| r.id.clone());
-    assert_eq!(id("Station-Probe").unwrap(), "r-1");
-    assert_eq!(id("stationprobe").unwrap(), "r-1");
+    assert_eq!(id("Demo-Lab").unwrap(), "r-1");
+    assert_eq!(id("demolab").unwrap(), "r-1");
     assert_eq!(id("Team room").unwrap(), "r-2", "the exact name wins");
     assert_eq!(id("team-room").unwrap(), "r-3");
     let e = id("TeamRoom").unwrap_err();
@@ -889,8 +889,8 @@ fn a_room_name_may_differ_in_capitals_spaces_and_hyphens_when_only_one_room_matc
         e.contains("several rooms match") && e.contains("r-2") && e.contains("r-3"),
         "{e}"
     );
-    let e = id("Station Prob").unwrap_err();
-    assert!(e.contains("did you mean: Station Probe"), "{e}");
+    let e = id("Demo La").unwrap_err();
+    assert!(e.contains("did you mean: Demo Lab"), "{e}");
     assert!(id(" - ").is_err());
 }
 

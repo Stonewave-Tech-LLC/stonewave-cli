@@ -1281,6 +1281,39 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_is_also_found_by_the_name_wave_shows() {
+        let t = TempDir::new("pickname");
+        let dirs = Dirs::under(t.path());
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let named = |key: &str, name: &str| {
+            let mut s = sample(key);
+            s.agent_name = name.into();
+            s.save(&dirs.state_file(key)).unwrap();
+        };
+        named("demo-bot", "Demo Bot");
+        let pick = |w: &str| pick_agent(&dirs, Some(w), true, Lang::En);
+        assert_eq!(pick("Demo Bot").unwrap(), "demo-bot");
+        assert_eq!(pick("demo bot").unwrap(), "demo-bot");
+        assert_eq!(pick("demo-bot").unwrap(), "demo-bot");
+        // an agent this computer knows nothing about (its key is only in the environment)
+        assert_eq!(pick("other").unwrap(), "other");
+        let e = pick("Nobody Here").unwrap_err();
+        assert!(e.contains("Demo Bot (demo-bot)"), "{e}");
+        named("demo-two", "Demo Bot");
+        let e = pick("Demo Bot").unwrap_err();
+        assert!(e.contains("demo-bot, demo-two"), "{e}");
+    }
+
+    #[test]
+    fn with_one_connected_agent_the_station_needs_no_flag() {
+        let t = TempDir::new("pickone");
+        let dirs = Dirs::under(t.path());
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        std::fs::write(dirs.key_file("demo-bot"), "made up").unwrap();
+        assert_eq!(pick_agent(&dirs, None, true, Lang::En).unwrap(), "demo-bot");
+    }
+
+    #[test]
     fn run_plan_reads_the_key_and_resolves_the_program() {
         let t = TempDir::new("plan");
         let dirs = Dirs::under(t.path());

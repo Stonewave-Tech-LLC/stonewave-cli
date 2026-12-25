@@ -742,7 +742,7 @@ fn a_connected_agent_with_an_accepted_key_is_fine_and_its_last_wake_up_is_unknow
     assert_eq!(a.level, Level::Ok, "{a:?}");
     assert_eq!(
         a.detail.en,
-        "Grok Build · key accepted by Wave · last wake-up unknown"
+        "Grok Build · key accepted by Wave · does not wake up by itself · last wake-up unknown"
     );
     assert_eq!(a.facts["key"], "accepted");
     assert!(a.facts["last_wake_age_s"].is_null());
@@ -793,7 +793,7 @@ fn what_is_wrong_with_a_connected_agent_is_one_yellow_row() {
         let items = w.report(&pc(Os::Windows));
         get(&items, "wave_agent:ada").clone()
     };
-    let mut w = world(&[]);
+    let mut w = world(&["grok"]);
     w.agent();
     w.wave_says(401, r#"{"error":"unauthorized"}"#);
     let a = row(&w);
@@ -811,14 +811,14 @@ fn what_is_wrong_with_a_connected_agent_is_one_yellow_row() {
     let a = row(&w);
     assert_eq!((a.level, a.code), (Level::Warn, Some("agent_key_missing")));
 
-    let mut w = world(&[]);
+    let mut w = world(&["grok"]);
     w.agent();
     std::fs::write(w.dirs.grok_config(), "").unwrap();
     w.wave_says(200, STATUS_OK);
     assert_eq!(row(&w).code, Some("agent_entry_missing"));
 
     // Claude Code whose settings cannot be read: the entry is not known, so the row is not green
-    let mut w = world(&[]);
+    let mut w = world(&["claude"]);
     let mut st = w.agent();
     st.engine = "claude-code".into();
     st.save(&w.dirs.state_file("ada")).unwrap();
@@ -836,6 +836,147 @@ fn what_is_wrong_with_a_connected_agent_is_one_yellow_row() {
     w.wave_says(200, STATUS_OK);
     let a = row(&w);
     assert_eq!((a.level, a.code), (Level::Warn, Some("agent_service_down")));
+}
+
+// ------------------------------------------------------------------ the programs of a connected agent
+
+/// A wake service of `ada` that is set up and running, whose unit starts a made-up Node.js in `tools` below the made-up home.
+fn wake_service(w: &World) -> PathBuf {
+    let tools = w.home.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let node = tools.join("node");
+    std::fs::write(&node, "made up").unwrap();
+    let node_s = node.to_string_lossy().into_owned();
+    let unit = station::systemd_unit(&station::Unit {
+        agent: "ada",
+        node: &node_s,
+        script: "/cfg/wave/fleet-watch.mjs",
+        mcp_url: "https://wave.test/mcp",
+        key_file: "/cfg/wave/ada.key",
+        log: "/state/wave/ada.wake.log",
+    });
+    let file = w.home.path().join("stonewave-wave-ada.service");
+    std::fs::write(&file, unit).unwrap();
+    let mut st = State::load(&w.dirs.state_file("ada")).unwrap();
+    st.service = state::sample("ada").service;
+    st.service.as_mut().unwrap().files = vec![file.to_string_lossy().into_owned()];
+    st.save(&w.dirs.state_file("ada")).unwrap();
+    tools
+}
+
+fn connected(programs: &[&str]) -> World {
+    let mut w = world(programs);
+    w.agent();
+    w.wave_says(200, STATUS_OK);
+    w
+}
+
+fn connected_with_service(programs: &[&str]) -> (World, PathBuf) {
+    let w = connected(programs);
+    let tools = wake_service(&w);
+    (w, tools)
+}
+
+fn ada(w: &World) -> Item {
+    let items = w.report(&pc(Os::Linux));
+    get(&items, "wave_agent:ada").clone()
+}
+
+fn says(a: &Item, level: Level, code: &str) {
+    assert_eq!((a.level, a.code), (level, Some(code)), "{a:?}");
+}
+
+#[test]
+fn a_program_on_the_path_or_only_where_the_wake_service_looks_is_fine() {
+    let (w, _) = connected_with_service(&["grok"]);
+    let a = ada(&w);
+    says(&a, Level::Ok, "agent_ok");
+    assert!(!a.detail.en.contains("wake up"), "{a:?}");
+
+    // not on the PATH, but next to the program the service starts
+    let (w, tools) = connected_with_service(&[]);
+    std::fs::write(tools.join("grok"), "made up").unwrap();
+    says(&ada(&w), Level::Ok, "agent_ok");
+}
+
+#[test]
+fn a_program_that_is_not_installed_is_yellow_with_or_without_a_wake_service() {
+    let with = connected_with_service(&[]).0;
+    let without = connected(&[]);
+    for w in [with, without] {
+        let a = ada(&w);
+        says(&a, Level::Warn, "agent_program_missing");
+        let advice = a.advice.as_ref().unwrap();
+        assert_eq!(
+            advice.problem.de,
+            "Grok Build ist auf diesem PC nicht installiert. Dieser Agent kann hier nicht arbeiten."
+        );
+        assert_eq!(
+            advice.problem.en,
+            "Grok Build is not installed on this PC. This agent cannot work here."
+        );
+        assert!(
+            advice
+                .help
+                .en
+                .contains("`stonewave agent disconnect --agent ada`"),
+            "{advice:?}"
+        );
+        assert!(a.detail.de.contains("Programm nicht installiert"));
+        assert_eq!(a.facts["program_missing"], "grok");
+    }
+}
+
+#[test]
+fn an_installed_program_without_a_wake_service_is_green_and_says_it_does_not_wake_by_itself() {
+    let w = connected(&["grok"]);
+    let a = ada(&w);
+    says(&a, Level::Ok, "agent_ok");
+    assert!(a.detail.en.contains("does not wake up by itself"), "{a:?}");
+    assert!(a.detail.de.contains("wacht nicht von selbst auf"), "{a:?}");
+    // a station that runs wakes it
+    let mut w = w;
+    w.wave_says(200, STATUS_OK);
+    let lock = station_run::Lock::acquire(&station_run::paths(&w.dirs, "ada").lock).unwrap();
+    assert!(!ada(&w).detail.en.contains("by itself"));
+    drop(lock);
+}
+
+#[test]
+fn an_agent_of_another_kind_is_not_judged() {
+    let w = connected(&[]);
+    let mut st = State::load(&w.dirs.state_file("ada")).unwrap();
+    st.engine = "other".into();
+    st.save(&w.dirs.state_file("ada")).unwrap();
+    let a = ada(&w);
+    says(&a, Level::Ok, "agent_ok");
+    assert!(!a.detail.en.contains("by itself"), "{a:?}");
+}
+
+#[test]
+fn a_wake_service_whose_own_program_is_gone_cannot_wake() {
+    let (w, tools) = connected_with_service(&["grok"]);
+    std::fs::remove_file(tools.join("node")).unwrap();
+    let a = ada(&w);
+    says(&a, Level::Warn, "agent_wake_program_missing");
+    assert!(a.detail.en.contains("cannot wake up, program is missing"));
+    assert!(problem(&a).contains("Node.js"), "{a:?}");
+}
+
+#[test]
+fn when_what_the_wake_service_uses_cannot_be_told_the_row_is_unknown() {
+    for programs in [&[][..], &["grok"][..]] {
+        let (w, _) = connected_with_service(programs);
+        std::fs::write(
+            w.home.path().join("stonewave-wave-ada.service"),
+            "[Service]\n",
+        )
+        .unwrap();
+        let a = ada(&w);
+        says(&a, Level::Info, "agent_program_unknown");
+        assert!(a.unknown);
+        assert!(a.detail.en.contains("unknown whether its program is there"));
+    }
 }
 
 // ------------------------------------------------------------------ this program
@@ -896,6 +1037,7 @@ fn every_code_that_can_be_yellow_or_red_has_one_sentence_for_the_problem_and_one
         "agent_key_expired",
         "agent_entry_missing",
         "agent_service_down",
+        "agent_wake_program_missing",
         "agent_inbox_failing",
         "agent_key_exposed",
         "agent_key_expiring",

@@ -971,6 +971,13 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_may_be_named_as_wave_shows_it() {
+        let a = p(&["status", "--agent", "Demo Bot"]).unwrap();
+        assert_eq!(a.agent.as_deref(), Some("Demo Bot"));
+        assert!(p(&["status", "--agent", "a\u{7}b"]).is_err());
+    }
+
+    #[test]
     fn run_options() {
         let a = p(&[
             "run",

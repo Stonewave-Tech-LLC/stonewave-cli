@@ -77,14 +77,14 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `group` | `machine`, `connection`, `agents` or `cli`; the checks come in that order |
 | `unknown` | `true` when it could not be found out; such a check is never `ok`. Absent otherwise |
 | `code` | a stable name for what was found, for example `disk_low` or `agent_key_refused` (not on every check) |
-| `problem`, `help` | only on `warn` and `fail`: one English sentence each, what is wrong and what helps |
+| `problem`, `help` | only on `warn` and `fail`: one English sentence each, what is wrong and what helps (`agent_program_missing` says what is wrong in two short ones) |
 | `facts` | the values behind `code`, for example `{"free_mb": 22528, "total_mb": 953000, "volume": "C:"}`. Absent when there are none |
 
 Look a check up by its `id`, not by its place in the list; new checks may be added. The ids:
 
 - **machine**: `os`, `arch`, `disk`, `reboot_required`, `clock`; on a PC also `curl`; on a server also `root`, `systemd`, `openssh`, `firewall`. `disk` is `fail` below 5 GB free, `warn` below 10 % of the volume or 50 GB (whichever is smaller).
 - **connection**: `outbound`, `account` (the Stonewave sign-in; no names), `wave`; on a PC also `connected` and `task` (the background task of the PC).
-- **agents**: `agent_claude_code`, `agent_codex`, `agent_grok` (`facts`: `program`, `installed`, `signed_in` as `true`, `false` or `null` for unknown, `connected` with the names of the connected agents), one `wave_agent:<name>` per connected agent (`facts`: `agent`, `engine`, `key` (`accepted`, `refused`, `missing`, `unreadable`, `unknown`), `days_left`, `wake_service`, `last_wake_age_s` or `null`), or one `wave_agents` when there is none or they cannot be looked at.
+- **agents**: `agent_claude_code`, `agent_codex`, `agent_grok` (`facts`: `program`, `installed`, `signed_in` as `true`, `false` or `null` for unknown, `connected` with the names of the connected agents), one `wave_agent:<name>` per connected agent (`facts`: `agent`, `engine`, `key` (`accepted`, `refused`, `missing`, `unreadable`, `unknown`), `days_left`, `wake_service`, `last_wake_age_s` or `null`, `program_missing` (the agent's engine, `node` for the program of its wake service, or `null`), `program_unknown` and `wakes_by_itself` as `true` or `false`), or one `wave_agents` when there is none or they cannot be looked at.
 - **cli**: `cli_version`, `cli_path`; on a server also `existing`.
 
 The object carries no secrets and no path of the user's profile.

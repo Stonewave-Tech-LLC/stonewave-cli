@@ -9,10 +9,17 @@ Slice 1 supports **Claude Code**. Codex, Grok Build and Gemini follow, each only
 
 ## How a wake works
 
-1. The station asks Wave's inbox (MCP tool `inbox`, every 15 seconds) what is addressed to the agent. The first start only notes where the inbox
-   stands; old items wake nobody.
-2. An item **wakes** the agent only if a **person of the company** wrote it (not an agent, not text of outside origin) and its room is one the station
-   was told to serve (`--rooms`, required: the names are turned into room ids once at the start and only the ids count afterwards). Everything else is skipped, and the station says how many and why, never what.
+1. The station asks Wave's inbox (MCP tool `inbox`, every 15 seconds) what is addressed to the agent. On the **very first start** it answers what
+   was written since the agent was connected with `stonewave agent connect` and is not marked as handled: the newest 5 such mentions, with one wake
+   per room. What is older than the connection stays unanswered. An entry whose time Wave does not say is not answered (the station says so). For an
+   agent without a connection record (its key only in the environment) the first start only notes where the inbox stands.
+2. An item **wakes** the agent only if a **person of the company** wrote it (not an agent, not text of outside origin) and its room is one the agent
+   **may write in** (Wave's `rooms` tool with `writable`). That includes rooms it is added to after the start; a room it is removed from no longer
+   wakes it (the list is asked for again whenever a person's mention waits). A mention in a room the agent can only **read** wakes nobody, since no
+   answer could be posted there: `station status` counts such mentions of the last day ("1 seen, may not answer there"; a count, no text).
+   `--rooms` is a voluntary restriction on top: an id, the exact name or short name, or the name without regard to capitals, spaces and hyphens when
+   exactly one room matches that way. The names are turned into ids once at the start and only the ids count afterwards. Everything else is skipped,
+   and the station says how many and why, never what.
 3. For each room it continues that room's session: `claude -p <fixed text with ids> --resume <session>`. The first wake of a room starts a session,
    the next ones continue it. If Claude Code no longer has the session, one fresh run takes its place (fallback).
 4. The run answers in Wave itself (tool `post`). A run that never got going (no turn at all) is tried once more; one that already worked and then hit a
@@ -38,7 +45,7 @@ One session per **room**, not one for everything: a shared session would carry w
 | Environment | Only what the program needs to find its login and its network, plus `WAVE_AGENT_KEY`. Other keys, tokens and cloud credentials of the user stay out |
 | Time | 20 minutes per wake (`--timeout-min`), then the run is asked to end (on Linux and macOS its whole process group; on Windows its process tree by id), and after 30 seconds ended for good. Whatever a run leaves behind in its group is ended with it |
 | Limits | 40 turns, 2 USD (an estimate by Claude Code; it can be exceeded), 10 wakes per hour, 50 per day, one wake at a time, and **one station per agent** (a lock file in the state folder; a second `station run` for the same agent is refused) |
-| Stop | `stonewave agent station pause` (no new wake; a running one finishes), `resume`. Ctrl-C or SIGTERM (Linux, macOS) also ends a wake that is going, then the station stops; the mention it was working on stays and is picked up on the next start. On Windows Ctrl-C ends the console's processes the usual way |
+| Stop | `stonewave agent station pause` (no new wake; a running one finishes), `resume`. Ctrl-C or SIGTERM (Linux, macOS) also ends a wake that is going, then the station stops; the mention it was working on stays and is picked up on the next start. On Windows Ctrl-C (or Ctrl-Break) does the same: the run gets it from the console too, and the station ends in order. Closing the window ends everything at once; the lock is then free all the same |
 
 Why `--restricted` and not just `--allowedTools`: Claude Code runs a set of read-only commands (`cat`, `ls`, `git` ...) in every permission mode, so a run
 could `cat` the key file. And why a strict MCP file: `claude -p` loads a project's `.mcp.json` without asking, and `${WAVE_AGENT_KEY}` is expanded in server
@@ -54,12 +61,13 @@ folder you trust.
 stonewave agent station run --agent <name> --dry-run
 
 stonewave agent station run --agent <name>                        # stays running; Ctrl-C stops it
-stonewave agent station run --agent <name> --rooms "Team room, Company room"
+stonewave agent station run --agent <name> --rooms "Team room, Company room"   # only these rooms
 stonewave agent station status --agent <name>
 stonewave agent station pause --agent <name>                      # and `resume`
 ```
 
-`--agent` can be left out when exactly one agent was connected here with `stonewave agent connect`. The key then comes from that agent's key file.
+`--agent` takes the agent's short name or the name Wave shows (when only one connected agent has it). It can be left out when exactly one agent
+was connected here with `stonewave agent connect`. The key then comes from that agent's key file.
 The menu (`stonewave` on a terminal, see [menu.md](menu.md)) lists what is installed and connected and starts these commands.
 
 ### The key without a file (a server with a secret store)
@@ -68,8 +76,7 @@ The menu (`stonewave` on a terminal, see [menu.md](menu.md)) lists what is insta
 <secret-store command that runs a program with secrets in its environment> -- \
   stonewave agent station run --agent demo \
     --wave https://<wave api> --key-env MY_AGENT_KEY \
-    --workdir /home/<user>/demo-station/work \
-    --rooms "Team room,Company room"
+    --workdir /home/<user>/demo-station/work
 ```
 
 `--key-env NAME` reads the key from the environment variable `NAME` of the station's own process and never writes it to a disk. The station then hands
@@ -89,7 +96,7 @@ Wants=network-online.target
 Type=simple
 Restart=on-failure
 RestartSec=30
-ExecStart=/usr/bin/env <secret-store command> -- /usr/local/bin/stonewave agent station run --agent demo --wave https://<wave api> --key-env MY_AGENT_KEY --workdir %h/demo-station/work --rooms "Team room,Company room"
+ExecStart=/usr/bin/env <secret-store command> -- /usr/local/bin/stonewave agent station run --agent demo --wave https://<wave api> --key-env MY_AGENT_KEY --workdir %h/demo-station/work
 
 [Install]
 WantedBy=default.target
@@ -108,13 +115,17 @@ All in the same private folders as the key (`~/.config/wave`, `~/.local/state/wa
 
 | File | Holds |
 |---|---|
-| `<agent>.station.json` | the inbox position, the times of the wakes of the last day (for the limits) and the ids of the entries already woken for (so a page that is read again does not wake twice) |
+| `<agent>.station.json` | the inbox position, the times of the wakes of the last day (for the limits), the ids of the entries already woken for (so a page that is read again does not wake twice), the ids of the last day's mentions in rooms the agent may only read, and the working folders used (paths) |
 | `<agent>.sessions.json` | per room: session id, number of wakes, handover note path. **No text.** |
 | `<agent>.mcp.json` | the MCP file of a wake: the address and the *name* of the key variable. **No key** |
 | `<agent>.runs.log` | one line per run: time, room, how it ended, seconds, turns, estimated cost. **No text** |
 | `<agent>.station.paused` | exists while paused |
-| `<agent>.station.lock` | exists while a station runs (created in one step that fails if it exists; holds the process id; kept fresh every 15 seconds) |
+| `<agent>.station.lock` | held by the running station (locked at the system, so it is free again however the station ends) and removed when it ends; holds the process id |
 | `<agent>.station.child` | the process id of the wake that is going; a new station refuses to start while that process is still alive |
+
+`stonewave agent disconnect` removes these files of the agent (and its profile), and refuses while its station runs. It then names the working
+folder and Claude Code's session history of that folder and asks before deleting each; the default is No, and with `--yes` or without a terminal
+both are kept. A station service set up by the menu is not removed by `disconnect`.
 
 ## What was tested, and what was not
 
@@ -147,6 +158,8 @@ Tested (`cargo test`; the Linux row also ran in a throw-away WSL as a normal use
   room: the station writes one note into the room and goes on.
 - The folder check is a deny-list of places that hold keys or logins (home, `~/.config`, `~/.ssh`, `~/.aws`, ...), not a list of places that are allowed.
   It is written for Linux; folders such as macOS `Library` and Windows `AppData` are guarded by name, other places are not.
-- The lock is one file made in a single step, with the process id of the station. On Linux and macOS a lock whose process is gone is taken over at once, and a
-  new station also refuses to start while a wake left behind by a killed station is still running (it ends nothing itself: you decide). On Windows the age of the
-  file decides (90 seconds), and the left-behind wake is not detected.
+- The lock is one file that the running station keeps locked at the system. A lock left behind by a station that is gone is taken over at once. A lock
+  written by an earlier version of this program holds only a process id: it counts while that process exists and is this program. On Linux and macOS a
+  new station also refuses to start while a wake left behind by a killed station is still running (it ends nothing itself: you decide); on Windows the
+  left-behind wake is not detected.
+- A mention in a room the agent may only read is never answered.
