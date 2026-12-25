@@ -261,9 +261,7 @@ fn serve<T: Transport>(
         tunnel::Services {
             report: Box::new(move || services_value(look, &settled)),
             refused: Box::new(|| {
-                say!(
-                    "stonewaved: Wave does not take the services report; not sending it again until the daemon restarts"
-                );
+                say!("stonewaved: Wave does not take the services report; trying again once a day");
             }),
         }
     });

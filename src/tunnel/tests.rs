@@ -1071,7 +1071,7 @@ fn a_new_line_does_not_send_an_unchanged_report_again() {
 }
 
 #[test]
-fn after_bad_frame_no_report_is_sent_again_and_the_line_and_health_go_on() {
+fn after_bad_frame_the_report_waits_and_the_line_and_health_go_on() {
     let server = Server::default();
     server.restless.store(true, Ordering::SeqCst);
     let d = daemon(2, quick(), BAD_FRAME, Duration::ZERO, server);
@@ -1085,7 +1085,7 @@ fn after_bad_frame_no_report_is_sent_again_and_the_line_and_health_go_on() {
     assert_eq!(d.opens(), 1, "the line is not rebuilt");
     assert_eq!(d.refused.load(Ordering::SeqCst), 1, "said once");
     d.a_channel_works(0, 1);
-    // not on the next line either: only a new start of the daemon tries again
+    // not on the next line either: the day is not over
     d.say(0, r#"{"t":"bye","reason":"max_age"}"#);
     d.until("the second line", || d.opens() == 2);
     d.go_on();
@@ -1173,6 +1173,22 @@ fn a_slow_look_or_a_slow_request_holds_up_neither_health_nor_bytes() {
         );
         d.end();
     }
+}
+
+#[test]
+fn a_refused_report_is_tried_again_after_the_wait_and_said_once() {
+    let server = Server::default();
+    let settings = Settings {
+        services_refused_retry: Duration::from_millis(150),
+        ..quick()
+    };
+    let d = daemon(1, settings, BAD_FRAME, Duration::ZERO, server);
+    // the content does not change: it is the wait that brings it again
+    d.until("tried again", || d.reports().len() >= 3);
+    assert_eq!(d.refused.load(Ordering::SeqCst), 1, "said once");
+    assert_eq!(d.opens(), 1, "the line is not rebuilt");
+    d.a_channel_works(0, 1);
+    d.end();
 }
 
 /// The largest report the daemon can send goes through the real curl whole, and a real `400 bad_frame` answer ends the reports and

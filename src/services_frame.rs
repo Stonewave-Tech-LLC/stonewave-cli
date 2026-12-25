@@ -1,7 +1,7 @@
 //! The `services` frame of the daemon: the report of `server services` ([`crate::services`]), made to fit what Wave accepts.
 //!
-//! Wave refuses the **whole** report when one value is off (a character, a length, a count, a key), and the daemon then sends no
-//! more until it starts anew. So nothing goes out that has not been made to fit here: what does not fit is shortened or left out,
+//! Wave refuses the **whole** report when one value is off (a character, a length, a count, a key), and the daemon then waits a
+//! day before it tries again. So nothing goes out that has not been made to fit here: what does not fit is shortened or left out,
 //! and what was left out of a list is said under `not_collected`, so that a cut list is never taken for a complete one. Nothing is
 //! read here; the input is what `server services` found. The rules are written down in `docs/relay-protocol.md`.
 

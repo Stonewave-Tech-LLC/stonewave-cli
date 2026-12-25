@@ -83,7 +83,7 @@ Nothing else is ever sent: no file names, no process list, no logs.
 | Answer to that request | What the daemon does |
 |---|---|
 | `200` | waits for a change, or 15 minutes |
-| `400 bad_frame` | sends no services report again until it is restarted (a Wave that does not know the frame answers this), and says so once in its log |
+| `400 bad_frame` | sends no services report for a day, then tries again (a Wave that does not know the frame yet answers this); says so once in its log |
 | no answer, `5xx`, `409 no_stream` | tries again at the next look |
 | any other refusal, `server_revoked` included | waits for a change, or 15 minutes; the stream and `health` decide about the line |
 

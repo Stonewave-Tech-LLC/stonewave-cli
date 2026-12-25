@@ -43,6 +43,8 @@ pub struct Settings {
     pub services_every: Duration,
     /// A services report that has not changed is sent again only after this long.
     pub services_again: Duration,
+    /// After Wave refused the services report as a frame it does not take, it is tried again only after this long.
+    pub services_refused_retry: Duration,
     pub max_channels: usize,
     pub connect_timeout: Duration,
     /// Frames that come close together are sent in one request.
@@ -60,6 +62,7 @@ impl Default for Settings {
             health_every: Duration::from_secs(60),
             services_every: Duration::from_secs(60),
             services_again: Duration::from_secs(15 * 60),
+            services_refused_retry: Duration::from_secs(24 * 60 * 60),
             max_channels: 4,
             connect_timeout: Duration::from_secs(2),
             batch_window: Duration::from_millis(40),
@@ -89,7 +92,7 @@ pub struct Services {
     /// Looks at the server and returns the `v` of the frame (see `services_frame.rs`), or nothing when this look is not to be
     /// passed on. May be slow: it runs commands.
     pub report: Box<dyn Fn() -> Option<Value> + Send>,
-    /// Called once, when Wave refused the frame and no more are sent until the daemon starts anew.
+    /// Called once, the first time Wave refuses the frame (it is then tried only once a day).
     pub refused: Box<dyn Fn() + Send>,
 }
 
@@ -475,6 +478,7 @@ fn services_loop<T: Transport>(
     // the content Wave was last given (without the time of the look), and when
     let mut last: Option<(Value, Instant)> = None;
     let mut next = Instant::now();
+    let mut told = false;
     while !over.load(Ordering::Relaxed) {
         thread::sleep(s.services_every.min(Duration::from_millis(100)));
         if Instant::now() < next || current_line(line).is_none() {
@@ -503,10 +507,14 @@ fn services_loop<T: Transport>(
         let body = json!({ "t": "services", "v": report }).to_string() + "\n";
         match t.post(&session, &body) {
             Ok(()) => last = Some((content, Instant::now())),
-            // A Wave that does not take this frame (an older one does not know it): not again until the daemon starts anew.
+            // A Wave that does not take this frame (an older one does not know it): quiet for a day, then once more, so that a
+            // Wave that learned it in the meantime gets the report without a restart of the server.
             Err(TunnelError::Refused(c)) if c == "bad_frame" => {
-                (services.refused)();
-                return;
+                if !told {
+                    (services.refused)();
+                    told = true;
+                }
+                next = Instant::now() + s.services_refused_retry;
             }
             // Did not arrive, or the line changed under it: the next look tries again.
             Err(TunnelError::Network(_)) => {}
