@@ -25,9 +25,11 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use super::dirs::Dirs;
 use super::exec::{Exec, System};
 use super::key::scrub;
+use super::reach::{self, Refused, Said};
 use super::state;
 use super::station_run::{self, KeySource};
-use crate::connect::{Account, Curl};
+use crate::connect::Curl;
+use crate::lang::Lang;
 use crate::style::ColorMode;
 
 pub mod home;
@@ -682,13 +684,26 @@ fn read_rooms(
     }
     let key = station_run::load_key(&src, &|n| std::env::var(n).ok())
         .map_err(|e| format!("Der Schlüssel ist nicht lesbar: {}", scrub(&e)))?;
-    let acct = Account::parse_as("Wave", wave_url)
-        .map_err(|e| format!("Diese Wave-Adresse geht nicht: {e}"))?;
-    let mcp = super::wave::mcp_address(&acct, None).map_err(|e| e.to_string())?;
-    let http = Curl {
-        allow_plain_http: !acct.is_https(),
+    let env = std::env::var("STONEWAVE_WAVE_URL").ok();
+    let said = Said {
+        flag: Some(wave_url),
+        env: env.as_deref(),
     };
-    station_run::list_rooms(&http, &mcp, &key)
+    let whose = key_env.is_none().then_some(agent);
+    let to = reach::reach(Some(dirs), key, whose, said).map_err(|why| match why {
+        Refused::Differs {
+            by: "--wave",
+            recorded,
+            ..
+        } => format!(
+            "Nichts gesendet: Dieser Agent wurde mit {recorded} verbunden. Nimm diese Adresse."
+        ),
+        other => other.text(Lang::De),
+    })?;
+    let http = Curl {
+        allow_plain_http: !to.wave.is_https(),
+    };
+    station_run::list_rooms(&http, &to.mcp_url, &to.key)
         .map(|v| v.into_iter().map(|(id, name)| Room { id, name }).collect())
         .map_err(|e| match e {
             station_run::WaveErr::Key(_) => "Wave nimmt den Schlüssel nicht an.".to_owned(),

@@ -124,7 +124,7 @@ impl Rig {
             http_for: &http_for,
             lang,
         };
-        enter(&w(raw), src, &m)
+        enter(&w(raw), &crate::line::split(w(raw), lang), src, &m)
     }
 }
 
@@ -198,15 +198,19 @@ fn the_key_comes_from_the_flag_the_variable_or_the_environment_and_never_from_tw
 
 // ------------------------------------------------------------------ the table is the one source
 
+/// What a split line names, whether or not it runs.
+fn names(argv: &[&str]) -> crate::line::Runs {
+    match crate::line::split(w(argv), Lang::En) {
+        Ok(l) => l.runs(),
+        Err(wrong) => wrong.names,
+    }
+}
+
 #[test]
-fn every_command_in_the_table_is_found_again_by_the_classifier() {
+fn every_command_in_the_table_is_split_into_its_own_action() {
     for a in ACTIONS.iter().filter(|a| !a.argv.is_empty()) {
-        let argv: Vec<String> = a.argv.iter().map(|s| (*s).to_owned()).collect();
-        match classify(&argv) {
-            Verdict::Bare => assert_eq!(a.id, "overview.start", "{}", a.id),
-            Verdict::Actions(ids) => assert!(ids.contains(&a.id), "{} -> {ids:?}", a.id),
-            other => panic!("{}: {other:?}", a.id),
-        }
+        let ids = names(a.argv).unwrap_or_else(|| panic!("{}", a.id));
+        assert!(ids.contains(&a.id), "{} -> {ids:?}", a.id);
     }
 }
 
@@ -346,6 +350,31 @@ fn the_free_actions_go_on_as_they_are() {
         &["update", "--check", "--json"],
         &["actions", "--area", "agents"],
         &["doctor", "--health", "--json"],
+        // the documented options, before the command, behind it, and as `--name=value`
+        &["--json", "doctor"],
+        &["status", "--json"],
+        &["server", "updates", "--json"],
+        &["server", "services", "--json"],
+        &["server", "logs", "--json"],
+        &["server", "logs", "stonewaved", "--since", "1h", "--errors"],
+        &["server", "logs", "--since=1h", "stonewaved"],
+        &[
+            "module",
+            "check",
+            "web",
+            "--param",
+            "domain=example.com",
+            "--json",
+        ],
+        &["module", "plan", "web", "--param=domain=example.com"],
+        &["actions", "--area=agents", "--json"],
+        &["agent", "status", "--agent=bot", "--json"],
+        &["agent", "station", "status"],
+        &["agent", "station", "status", "--agent", "bot"],
+        &["agents", "--plain"],
+        // a value may be any word
+        &["server", "logs", "--since", "connect"],
+        &["doctor", "--host", "setup"],
     ] {
         let rig = Rig::new(vec![]);
         assert_eq!(
@@ -361,7 +390,6 @@ fn a_people_only_command_cannot_hide_behind_help_options_or_another_word() {
     for argv in [
         &["--help", "connect"][..],
         &["help", "connect"],
-        &["connect", "--help"],
         &["--since", "status", "connect"],
         &["--yes"],
         &["--sign-in-only"],
@@ -372,8 +400,8 @@ fn a_people_only_command_cannot_hide_behind_help_options_or_another_word() {
         &["status", "banner"],
         &["frobnicate"],
         &["company"],
-        &["agent", "station"],
-        &["agent", "--help", "connect"],
+        &["agent", "inbox"],
+        &["agent", "call", "status"],
     ] {
         let rig = Rig::new(vec![]);
         let (code, _, err) = done(rig.run(argv, &Source::Ambient, Lang::En));
@@ -384,6 +412,157 @@ fn a_people_only_command_cannot_hide_behind_help_options_or_another_word() {
         );
         assert!(rig.http.seen().is_empty());
     }
+}
+
+#[test]
+fn a_line_that_only_prints_help_runs_nothing_else() {
+    for argv in [
+        &["connect", "--help"][..],
+        &["logout", "-h"],
+        &["agent", "--help", "connect"],
+        &["agent", "station"],
+        &["agent", "station", "run", "--help"],
+        &["agent", "station", "run", "--claude", "x", "--help"],
+        &["server", "setup", "--help"],
+        &["admin", "init", "--help"],
+        &["update", "--help"],
+    ] {
+        assert_eq!(names(argv), Some(&[][..]), "{argv:?}");
+        let rig = Rig::new(vec![]);
+        assert_eq!(
+            rig.run(argv, &Source::Ambient, Lang::En),
+            Entered::Continue,
+            "{argv:?}"
+        );
+    }
+}
+
+/// Every order of the words.
+fn orders<'a>(words: &[&'a str]) -> Vec<Vec<&'a str>> {
+    if words.len() <= 1 {
+        return vec![words.to_vec()];
+    }
+    (0..words.len())
+        .flat_map(|i| {
+            let mut rest = words.to_vec();
+            let first = rest.remove(i);
+            orders(&rest).into_iter().map(move |mut o| {
+                o.insert(0, first);
+                o
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn people_only_commands_stay_refused_however_the_line_is_put_together() {
+    // every option of every command that takes a value, and one nobody knows
+    const WITH_VALUE: &[&str] = &[
+        "--account",
+        "--agent",
+        "--area",
+        "--claude",
+        "--company",
+        "--device",
+        "--engine",
+        "--file",
+        "--host",
+        "--identity",
+        "--key",
+        "--key-env",
+        "--link",
+        "--max-budget-usd",
+        "--max-turns",
+        "--model",
+        "--name",
+        "--os",
+        "--out",
+        "--param",
+        "--per-day",
+        "--per-hour",
+        "--plan-hash",
+        "--poll-secs",
+        "--principal",
+        "--record",
+        "--relay",
+        "--rooms",
+        "--seed",
+        "--session-max-wakes",
+        "--since",
+        "--timeout-min",
+        "--trust-file",
+        "--user",
+        "--valid",
+        "--wave",
+        "--width",
+        "--workdir",
+        "--other",
+    ];
+    const SWITCHES: &[&str] = &[
+        "--json",
+        "--plain",
+        "--no-anim",
+        "--health",
+        "--check",
+        "--demo",
+        "--yes",
+        "--dry-run",
+        "--once",
+        "--errors",
+    ];
+    let mut options: Vec<Vec<String>> = vec![vec![]];
+    options.extend(SWITCHES.iter().map(|s| w(&[s])));
+    // a value is a value, whatever it reads like: each option gets five words of the table, and over all options every word of it
+    let mut vocabulary: Vec<&str> = ACTIONS
+        .iter()
+        .flat_map(|a| a.argv.iter().copied())
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    vocabulary.sort_unstable();
+    vocabulary.dedup();
+    for (i, flag) in WITH_VALUE.iter().enumerate() {
+        for value in vocabulary.iter().cycle().skip(i * 5).take(5) {
+            options.push(w(&[flag, value]));
+            options.push(vec![format!("{flag}={value}")]);
+        }
+    }
+    let rig = Rig::new(vec![]);
+    let mut tried = 0_u32;
+    for a in ACTIONS
+        .iter()
+        .filter(|a| a.human_only && !a.argv.is_empty() && !OWN_KEY_READS.contains(&a.id))
+    {
+        let words: Vec<&str> = a
+            .argv
+            .iter()
+            .copied()
+            .take_while(|w| !w.starts_with('-'))
+            .collect();
+        for order in orders(&words) {
+            for option in &options {
+                // `update --check` is another command: it only looks
+                if a.id == "this_computer.update_install" && option == &["--check"] {
+                    continue;
+                }
+                for at in 0..=order.len() {
+                    let mut line = w(&order);
+                    line.splice(at..at, option.iter().cloned());
+                    // as `main` does it; a line it cannot take apart ends there
+                    let Ok((rest, _)) = take(line.clone(), Lang::En) else {
+                        continue;
+                    };
+                    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+                    match rig.run(&rest, &Source::Ambient, Lang::En) {
+                        Entered::Done { code: 4, .. } => tried += 1,
+                        other => panic!("{line:?}: {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+    assert!(tried > 50_000, "{tried}");
+    assert!(rig.http.seen().is_empty());
+    assert!(!rig.dirs.config.exists());
 }
 
 #[test]
@@ -973,17 +1152,15 @@ fn without_a_connection_record_wave_comes_from_the_flag_or_the_environment_only(
     let (code, _, _) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
     assert_eq!(code, 0);
     assert_eq!(rig.http.seen()[0].url, "http://127.0.0.1:9/mcp");
-    // but the address the agent was connected with wins over the environment: the key is not sent anywhere else
-    let rig = Rig::new(vec![reply(
-        200,
-        &tool_answer(&me_payload(Some(Value::Null))),
-    )])
-    .with_state("bot")
-    .with_env(KEY_VAR, KEY)
-    .with_env("STONEWAVE_WAVE_URL", "https://elsewhere.test");
-    let (code, _, _) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
-    assert_eq!(code, 0);
-    assert_eq!(rig.http.seen()[0].url, MCP);
+    // with a record, the environment cannot name another address: nothing is sent, and the sentence says why
+    let rig = Rig::new(vec![])
+        .with_state("bot")
+        .with_env(KEY_VAR, KEY)
+        .with_env("STONEWAVE_WAVE_URL", "https://elsewhere.test");
+    let (code, out, err) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(rig.http.seen().is_empty());
     // an address that is not https and not this machine is refused
     let rig = Rig::new(vec![]).with_env(KEY_VAR, KEY);
     let (code, _, err) = done(rig.run(

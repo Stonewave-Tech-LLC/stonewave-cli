@@ -53,6 +53,24 @@ impl Home {
         )
         .unwrap();
     }
+
+    /// What `agent connect` leaves behind: the key file and the record of where the agent was connected.
+    fn connect(&self, agent: &str, wave: &str) {
+        self.put_key(agent);
+        let id = KEY.split('_').nth(1).unwrap();
+        let record = serde_json::json!({
+            "version": 1, "agent": agent, "agent_name": "Example Agent", "agent_id": id,
+            "team": "ops", "team_name": "Ops", "company": "acme", "engine": "other",
+            "urls": {"wave": wave, "mcp": format!("{wave}/mcp"), "account": "http://127.0.0.1:9"},
+            "created": "2026-01-01T00:00:00Z", "key_expires_at": "2099-01-01T00:00:00Z",
+            "made": {"key_file": "unused"},
+        });
+        std::fs::write(
+            self.config().join(format!("{agent}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
 }
 
 impl Drop for Home {
@@ -132,7 +150,7 @@ fn status_json_with_nothing_connected_is_one_object_and_exit_0() {
 #[test]
 fn run_puts_the_key_into_the_child_only_and_passes_the_exit_code_on() {
     let h = Home::new();
-    h.put_key("agent-demo");
+    h.connect("agent-demo", "https://wave.test");
     let (shell, flag) = if cfg!(windows) {
         ("cmd", "/c")
     } else {
@@ -143,8 +161,7 @@ fn run_puts_the_key_into_the_child_only_and_passes_the_exit_code_on() {
     } else {
         "printf '%s' \"$WAVE_AGENT_KEY\""
     };
-    let out = h
-        .command()
+    let out = common::wave_not_said(&mut h.command())
         .args(["agent", "run", "--", shell, flag, echo])
         .output()
         .unwrap();
@@ -154,8 +171,7 @@ fn run_puts_the_key_into_the_child_only_and_passes_the_exit_code_on() {
         "the child sees the key"
     );
     // the exit code of the child is the exit code of the command
-    let code = h
-        .command()
+    let code = common::wave_not_said(&mut h.command())
         .args([
             "agent",
             "run",
@@ -171,8 +187,7 @@ fn run_puts_the_key_into_the_child_only_and_passes_the_exit_code_on() {
     assert_eq!(code.status.code(), Some(7), "{}", text(&code));
     // the key is not in the environment of anything else: a second agent file makes --agent necessary
     h.put_key("agent-other");
-    let out = h
-        .command()
+    let out = common::wave_not_said(&mut h.command())
         .args(["agent", "run", "--", shell, flag, echo])
         .output()
         .unwrap();

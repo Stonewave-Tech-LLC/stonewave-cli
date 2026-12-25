@@ -1512,17 +1512,13 @@ fn read_file_limited(path: &str) -> Result<String, String> {
 }
 
 /// `stonewave admin ...`: `raw` are the words after `admin`.
-pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    let parsed = match parse(raw, lang) {
-        Ok(Line::Help(sub)) => {
+pub fn run(line: Line, lang: Lang) -> ExitCode {
+    let parsed = match line {
+        Line::Help(sub) => {
             print!("{}", help_text(sub, lang));
             return ExitCode::SUCCESS;
         }
-        Ok(Line::Run(p)) => p,
-        Err(e) => {
-            eprintln!("stonewave: {e}\n{}", crate::try_help(lang));
-            return ExitCode::from(E_USAGE);
-        }
+        Line::Run(p) => p,
     };
     match parsed.cmd {
         Cmd::Init => run_init(&parsed, lang),
