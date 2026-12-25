@@ -230,6 +230,13 @@ check "a program that does not start is not put in place" said "does not start"
 check "and the old one stays" is "$work/old"
 check "no leftovers after that" clean
 
+# piped into a shell: nothing runs, also not a file named like the shell in the current folder
+mkdir "$work/cwd"
+printf ': >"%s"\n' "$work/planted" >"$work/cwd/sh"
+(cd "$work/cwd" && sh <"$work/install.sh" >"$work/out" 2>&1)
+check "a piped script is refused" said "download the script to a file first"
+check "and a file named like the shell is not run" test ! -e "$work/planted"
+
 # ---- pre-releases
 prog "$work/rc1" 1.2.0-rc.1
 prog "$work/rc2" 1.2.0-rc.2
@@ -354,6 +361,9 @@ cp "$(readlink -f /bin/sh)" "$target"
 runner=$!
 run --remove
 check "remove is refused while the program runs" said "still running"
+rm -f "$target"
+run --remove
+check "and while a program that an update replaced still runs" said "still running"
 kill "$runner"
 wait "$runner" 2>/dev/null
 start "$work/new"

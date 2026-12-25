@@ -121,8 +121,10 @@ remove() {
         fi
     done
     for exe in /proc/[0-9]*/exe; do
-        [ "$(readlink "$exe" 2>/dev/null)" != "$TARGET" ] ||
-            fail "a program started from $TARGET is still running: stop it first. Nothing was removed."
+        case $(readlink "$exe" 2>/dev/null) in
+        # "(deleted)": started before an update replaced the file
+        "$TARGET" | "$TARGET (deleted)") fail "a program started from $TARGET is still running: stop it first. Nothing was removed." ;;
+        esac
     done
     if [ -e "$TARGET" ]; then
         say "removing $TARGET"
@@ -216,7 +218,11 @@ main() {
     if [ "${1:-}" = --env-cleared ]; then
         shift
     else
-        [ -f "$0" ] || fail "download the script to a file first, then run it: sudo sh install.sh"
+        # piped into a shell, $0 is the name of that shell, and a file of that name in this folder must not be run
+        case $0 in
+        *.sh) [ -f "$0" ] ;;
+        *) false ;;
+        esac || fail "download the script to a file first, then run it: sudo sh install.sh"
         exec /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME=/root TERM=dumb /bin/sh "$0" --env-cleared "$@"
     fi
     dry_run=no
