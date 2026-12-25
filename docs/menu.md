@@ -262,7 +262,7 @@ The first entry, "Neuen Agenten anmelden", is the default. A first connect is a 
 3. **Station?**: "Später" is the default, and ends the wizard: the agent is connected (**Fertig**). After a sign-in that worked the menu comes straight back (no "press Enter" pause; after a failure the pause stays so the message can be read), and "Später" ends with one status line on the agents page instead of a screen of its own. "Ja, jetzt mit den üblichen Einstellungen" goes on:
    - **Defaults** (one screen): Wave's address (the one the sign-in made), the rooms (**all** the agent may write in, also ones it is added to
      later; it is only woken where a person mentions it; `r` changes the choice), the folder (`~/wave-agents/<name>`, `o`), the limits (20 minutes and 40 turns, 2 USD estimate, 10 per hour,
-     50 per day, one session per room, only people of the company, no command tools; shown, not changed here), `w` changes the address. Enter sets it
+     50 per day, 20 per hour per Claude account, one session per room, only people of the company, no command tools; shown, not changed here), `w` changes the address. Enter sets it
      up: the preview (`station run ... --dry-run`, nothing started, nothing created) must be **clean before anything is remembered**; then the profile is
      saved.
    - **Service** (Linux, macOS): the whole file is shown, *Nein* is the default, Enter installs nothing. Details below.

@@ -1,6 +1,6 @@
 //! The station against a scripted Wave and a recorder instead of Claude Code.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::agent::spawn::fake::{Recorder, out, timed_out};
+use crate::agent::station_account::Looked;
 use crate::connect::{ConnectError, Http, Reply};
 
 const KEY: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_s3cretS3cretS3cret";
@@ -396,6 +397,7 @@ fn a_session_that_comes_back_under_a_new_id_still_counts_its_wakes() {
             wakes: 5,
             started: 1,
             note: None,
+            used: None,
         },
     );
     wave.say(
@@ -551,6 +553,7 @@ fn a_lost_session_falls_back_to_a_fresh_run_once() {
             wakes: 7,
             started: 5,
             note: None,
+            used: None,
         },
     );
     wave.say(
@@ -993,7 +996,9 @@ fn a_mention_where_the_agent_may_only_read_is_counted_for_status_and_wakes_nobod
     };
     wave.say("rooms", list());
     let mut st = started(&r, c, &wave, &spawn);
-    assert!(!status_text("demo", &st.paths, 2_100, Lang::En).contains("may not answer"));
+    assert!(
+        !status_text("demo", &st.paths, Looked::Not, 2_100, Lang::En).contains("may not answer")
+    );
     let person = item("e-1", "r-3", 2, "member", false, "SECRET WORDS");
     let agent = item("e-2", "r-3", 3, "agent", false, "robot");
     // the same entry delivered twice counts once
@@ -1003,13 +1008,13 @@ fn a_mention_where_the_agent_may_only_read_is_counted_for_status_and_wakes_nobod
         let rep = st.cycle();
         assert!(rep.woke.is_empty() && spawn.reqs.borrow().is_empty());
     }
-    let en = status_text("demo", &st.paths, 2_100, Lang::En);
+    let en = status_text("demo", &st.paths, Looked::Not, 2_100, Lang::En);
     assert!(en.contains("1 seen, may not answer there"), "{en}");
     assert!(!en.contains("SECRET"), "{en}");
-    let de = status_text("demo", &st.paths, 2_100, Lang::De);
+    let de = status_text("demo", &st.paths, Looked::Not, 2_100, Lang::De);
     assert!(de.contains("1 gesehen, darf dort nicht antworten"), "{de}");
     // after a day it leaves the count, like the wakes
-    let later = status_text("demo", &st.paths, 2_000 + 86_400, Lang::En);
+    let later = status_text("demo", &st.paths, Looked::Not, 2_000 + 86_400, Lang::En);
     assert!(!later.contains("may not answer"), "{later}");
 }
 
@@ -1266,6 +1271,7 @@ fn after_so_many_wakes_the_session_ends_with_a_handover_note() {
             wakes: 3,
             started: 1,
             note: None,
+            used: None,
         },
     );
     // an OLD note from an earlier rotation must not count: the station removes it, and the old session has to write a fresh one
@@ -1313,6 +1319,7 @@ fn if_the_old_session_cannot_write_its_note_it_just_goes_on() {
             wakes: 3,
             started: 1,
             note: None,
+            used: None,
         },
     );
     wave.say(
@@ -1553,6 +1560,7 @@ fn the_status_text_says_sessions_and_counts_without_any_text() {
         workdirs: vec![],
         made: vec![],
         unanswered: vec![],
+        ..StationState::default()
     }
     .save(&p.state)
     .unwrap();
@@ -1564,10 +1572,17 @@ fn the_status_text_says_sessions_and_counts_without_any_text() {
             wakes: 4,
             started: 1,
             note: Some("notes/x.md".into()),
+            used: None,
         },
     );
     s.save(&p.sessions).unwrap();
-    let t = crate::agent::station_cli::status_text("demo", &p, 1_200, crate::lang::Lang::En);
+    let t = crate::agent::station_cli::status_text(
+        "demo",
+        &p,
+        Looked::Not,
+        1_200,
+        crate::lang::Lang::En,
+    );
     assert!(
         t.contains("2 in the last hour")
             && t.contains("inbox position: 9")
@@ -1811,4 +1826,670 @@ fn only_the_folders_the_station_makes_itself_are_noted_as_made() {
     let mut st = make(&r, cfg(&r), &wave, &spawn, &no_program);
     prepare(&mut st).unwrap();
     assert!(st.state.made.is_empty());
+}
+
+// ------------------------------------------------------------------ channels, limits, accounts
+
+/// A station with a clock the test moves.
+fn timed<'a>(
+    r: &Rig,
+    c: Config,
+    wave: &'a Wave,
+    spawn: &'a Recorder,
+    now: &'a dyn Fn() -> u64,
+) -> Station<'a> {
+    let deps = Deps {
+        http: wave,
+        spawn,
+        now,
+        env: &env_all,
+        which: &no_program,
+        stop: &NO_STOP,
+    };
+    let name = c.agent.clone();
+    let st = Station::new(
+        c,
+        deps,
+        r.dirs.clone(),
+        paths(&r.dirs, &name),
+        key_of_the_station(),
+    );
+    st.write_mcp_file().unwrap();
+    st
+}
+
+fn status_of(account: &str) -> crate::agent::spawn::RunOut {
+    out(
+        0,
+        &json!({ "loggedIn": true, "authMethod": "claude.ai", "email": account, "orgId": "org-1", "orgName": "Example Co", "subscriptionType": "max" }).to_string(),
+    )
+}
+
+fn one(entry: &str, room: &str, seq: u64) -> Result<Reply, ConnectError> {
+    // `next_seq` is the number of the last entry: `since_seq` asks for what comes after it
+    inbox(vec![item(entry, room, seq, "member", false, "x")], seq)
+}
+
+#[test]
+fn what_is_said_in_one_channel_never_reaches_the_run_of_another() {
+    let r = rig("channels");
+    let wave = Wave::new();
+    let c = cfg(&r);
+    let work = c.workdir.clone();
+    // the stand-in does what a session does with something it was told: it notes it down in its folder
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID2), ok_run(SID1)]).with_hook(|req| {
+        if req.args[1].contains("e-1") {
+            fs::write(req.cwd.join("memo.txt"), "PINEAPPLE").unwrap();
+        }
+    });
+    let mut st = started(&r, c, &wave, &spawn);
+    wave.say(
+        "inbox",
+        inbox(vec![item("e-1", "r-1", 2, "member", false, "PINEAPPLE")], 3),
+    );
+    st.cycle();
+    wave.say("inbox", one("e-2", "r-2", 3));
+    st.cycle();
+    // an entry of a thread carries the room of its channel: it belongs to that channel's session
+    let mut reply = item("e-3", "r-1", 4, "member", false, "in a thread");
+    reply["thread_id"] = json!("e-1");
+    reply["parent_id"] = json!("e-1");
+    wave.say("inbox", inbox(vec![reply], 5));
+    st.cycle();
+    let reqs = spawn.reqs.borrow();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        arg_after(&reqs[1], "--resume").is_none(),
+        "the second channel does not resume the first one's session"
+    );
+    assert_ne!(reqs[1].cwd, reqs[0].cwd);
+    assert_eq!(reqs[1].cwd, work.join("rooms").join("r-2"));
+    assert!(
+        !reqs[1].cwd.join("memo.txt").exists(),
+        "and does not see its files"
+    );
+    let second = format!("{} {:?}", reqs[1].args.join(" "), reqs[1].env);
+    assert!(
+        !second.contains("PINEAPPLE") && !second.contains("r-1") && !second.contains("e-1"),
+        "{second}"
+    );
+    assert_eq!(arg_after(&reqs[2], "--resume").as_deref(), Some(SID1));
+    assert_eq!(reqs[2].cwd, work.join("rooms").join("r-1"));
+}
+
+#[test]
+fn a_room_the_agent_loses_is_never_resumed_even_when_it_comes_back() {
+    let r = rig("lostroom");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID2), ok_run(SID2)]);
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.rooms.clear();
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say("inbox", one("e-1", "r-1", 2));
+    st.cycle();
+    wave.say("inbox", one("e-2", "r-2", 3));
+    st.cycle();
+    assert_eq!(st.sessions.rooms.len(), 2);
+    let folder = st.room_dir("r-1");
+    // an answer that is no list is not "no rooms": nothing is dropped
+    clock.set(clock.get() + ROOMS_AGAIN);
+    wave.say("rooms", mcp_ok(json!({ "ok": true })));
+    st.cycle();
+    wave.say("rooms", status(503));
+    st.cycle();
+    assert_eq!(st.sessions.rooms.len(), 2);
+    // nobody mentions the agent: the rooms are asked for all the same, and the lost one is forgotten
+    wave.say("rooms", rooms(vec![room("r-2", "Other room")]));
+    let rep = st.cycle();
+    assert!(
+        rep.notes
+            .iter()
+            .any(|n| n.contains("dropped the session of room r-1")),
+        "{rep:?}"
+    );
+    assert_eq!(
+        Sessions::load(&st.paths.sessions)
+            .rooms
+            .keys()
+            .collect::<Vec<_>>(),
+        ["r-2"]
+    );
+    assert!(folder.exists(), "no folder is deleted");
+    // access comes back: a new session
+    wave.say("inbox", one("e-3", "r-1", 4));
+    st.cycle();
+    assert!(arg_after(&spawn.reqs.borrow()[2], "--resume").is_none());
+}
+
+#[test]
+fn rooms_left_out_with_rooms_keep_their_sessions() {
+    let r = rig("restricted");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![]);
+    let mut c = cfg(&r);
+    c.rooms = vec!["r-1".into()];
+    let mut before = Sessions::default();
+    before.put(
+        "r-2",
+        RoomSession {
+            session: Some(SID2.into()),
+            wakes: 3,
+            ..RoomSession::default()
+        },
+    );
+    before.put("r-9", RoomSession::default());
+    before.save(&paths(&r.dirs, "demo").sessions).unwrap();
+    let st = started(&r, c, &wave, &spawn);
+    let kept = Sessions::load(&st.paths.sessions);
+    assert_eq!(
+        kept.get("r-2").session.as_deref(),
+        Some(SID2),
+        "only the restriction, not the access"
+    );
+    assert_eq!(
+        kept.get("r-2").used,
+        Some(2_000),
+        "an entry of an earlier version gets a time"
+    );
+    assert!(
+        !kept.rooms.contains_key("r-9"),
+        "that one it may not write in"
+    );
+}
+
+#[test]
+fn a_session_not_woken_for_thirty_days_starts_fresh_without_a_handover() {
+    let r = rig("unused");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID1), ok_run(SID2)]);
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.session_max_wakes = 2;
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say("inbox", one("e-1", "r-1", 2));
+    st.cycle();
+    clock.set(clock.get() + crate::agent::sessions::UNUSED_AFTER - 1);
+    wave.say("inbox", one("e-2", "r-1", 3));
+    st.cycle();
+    assert_eq!(st.sessions.get("r-1").wakes, 2);
+    let keep = st.room_dir("r-1").join("work.txt");
+    fs::write(&keep, "x").unwrap();
+    // 30 days later: it would be time for a handover, but the session is simply gone
+    clock.set(clock.get() + crate::agent::sessions::UNUSED_AFTER);
+    wave.say("inbox", one("e-3", "r-1", 4));
+    let rep = st.cycle();
+    assert!(rep.notes.iter().any(|n| n.contains("30 days")), "{rep:?}");
+    let reqs = spawn.reqs.borrow();
+    assert_eq!(reqs.len(), 3, "one run, no extra one for a note");
+    assert!(arg_after(&reqs[2], "--resume").is_none());
+    assert!(!reqs[2].args[1].contains("handover"));
+    assert!(keep.exists(), "no file is deleted");
+}
+
+#[test]
+fn a_limit_keeps_the_mention_and_it_is_woken_when_time_has_passed_also_by_a_new_station() {
+    let r = rig("caplater");
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID1)]);
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.per_hour = 1;
+    let wave = Wave::new();
+    let mut st = timed(&r, c.clone(), &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say("inbox", one("e-1", "r-1", 2));
+    st.cycle();
+    wave.say("inbox", one("e-2", "r-2", 3));
+    let rep = st.cycle();
+    assert_eq!(
+        rep.hold,
+        Some(Hold::AgentHour {
+            limit: 1,
+            secs: HOUR
+        })
+    );
+    assert_eq!(st.state.next_seq, Some(2), "in front of the mention");
+    drop(st);
+    // a station that starts anew reads the same files: the limit still counts
+    clock.set(clock.get() + 100);
+    let wave = Wave::new();
+    let mut st = timed(&r, c.clone(), &wave, &spawn, &now);
+    wave.say("inbox", one("e-2", "r-2", 3));
+    let rep = st.cycle();
+    assert_eq!(
+        rep.hold,
+        Some(Hold::AgentHour {
+            limit: 1,
+            secs: HOUR - 100
+        })
+    );
+    assert_eq!(wave.last("inbox").unwrap()["since_seq"], 2);
+    assert_eq!(spawn.reqs.borrow().len(), 1);
+    clock.set(clock.get() + HOUR);
+    wave.say("inbox", one("e-2", "r-2", 3));
+    let rep = st.cycle();
+    assert_eq!(rep.woke, vec![("r-2".to_owned(), "ok".to_owned())]);
+    assert_eq!(rep.hold, None);
+    assert_eq!(st.state.next_seq, Some(3));
+}
+
+#[test]
+fn the_limit_of_24_hours_holds_and_status_says_what_is_left() {
+    use crate::agent::station_cli::status_text;
+    use crate::lang::Lang;
+    let r = rig("capday");
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID1)]);
+    let account = status_of("pat@example.com");
+    *spawn.account.borrow_mut() = Some(account.clone());
+    let account = ClaudeAccount::parse(&account.stdout).unwrap();
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.per_day = 2;
+    c.account_per_hour = 7;
+    let wave = Wave::new();
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say("inbox", one("e-1", "r-1", 2));
+    st.cycle();
+    let en = status_text(
+        "demo",
+        &st.paths,
+        Looked::Is(&account),
+        clock.get(),
+        Lang::En,
+    );
+    assert!(
+        en.contains("runs on: Claude subscription pat@example.com")
+            && en.contains("left: 9 of 10 in this hour, 1 of 2 in 24 hours")
+            && en.contains(
+                "account: 6 of 7 left in this hour (all agents of this account on this computer)"
+            )
+            && !en.contains("used up"),
+        "{en}"
+    );
+    wave.say("inbox", one("e-2", "r-1", 3));
+    st.cycle();
+    wave.say("inbox", one("e-3", "r-1", 4));
+    let rep = st.cycle();
+    assert!(
+        matches!(rep.hold, Some(Hold::AgentDay { limit: 2, .. })),
+        "{rep:?}"
+    );
+    let de = status_text(
+        "demo",
+        &st.paths,
+        Looked::Is(&account),
+        clock.get(),
+        Lang::De,
+    );
+    assert!(
+        de.contains("übrig: noch 8 von 10 in dieser Stunde, noch 0 von 2 in 24 Stunden")
+            && de.contains("Konto: noch 5 von 7 in dieser Stunde (alle Agenten dieses Kontos auf diesem Rechner)")
+            && de.contains("nächster Weckruf möglich in etwa 24 h"),
+        "{de}"
+    );
+    // nobody looking: no name, and the numbers are still those of the account the station runs on
+    let blind = status_text("demo", &st.paths, Looked::Not, clock.get(), Lang::En);
+    assert!(
+        blind.contains("runs on: Claude subscription\n")
+            && !blind.contains("pat@")
+            && blind.contains("account: 5 of 7"),
+        "{blind}"
+    );
+    // logged in as someone else meanwhile: the station's numbers, and that name is not shown as the station's
+    let other = ClaudeAccount::parse(&status_of("kim@example.com").stdout).unwrap();
+    let swapped = status_text("demo", &st.paths, Looked::Is(&other), clock.get(), Lang::En);
+    assert!(
+        swapped.contains("account: 5 of 7") && !swapped.contains("kim@"),
+        "{swapped}"
+    );
+}
+
+#[test]
+fn the_account_limit_counts_over_all_agents_and_writes_no_name_down() {
+    let r = rig("capaccount");
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID2), ok_run(SID1)]);
+    *spawn.account.borrow_mut() = Some(status_of("pat@example.com"));
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.account_per_hour = 2;
+    let mut other = c.clone();
+    other.agent = "second".into();
+    other.workdir = r.root.join("home").join("wave-agents").join("second");
+    let (w1, w2) = (Wave::new(), Wave::new());
+    let mut a = timed(&r, c, &w1, &spawn, &now);
+    let mut b = timed(&r, other, &w2, &spawn, &now);
+    w1.say("inbox", inbox(vec![], 1));
+    a.cycle();
+    w2.say("inbox", inbox(vec![], 1));
+    b.cycle();
+    w1.say("inbox", one("e-1", "r-1", 2));
+    a.cycle();
+    w2.say("inbox", one("e-1", "r-1", 2));
+    b.cycle();
+    w2.say("inbox", one("e-2", "r-1", 3));
+    let rep = b.cycle();
+    assert_eq!(
+        rep.hold,
+        Some(Hold::AccountHour {
+            limit: 2,
+            secs: HOUR
+        })
+    );
+    assert_eq!(b.state.next_seq, Some(2));
+    clock.set(clock.get() + HOUR);
+    w2.say("inbox", one("e-2", "r-1", 3));
+    assert_eq!(b.cycle().woke.len(), 1, "an hour later it is woken");
+    // `claude auth status` is asked the way a wake is started, without the agent's key
+    let asked = spawn.asked.borrow()[0].clone();
+    assert_eq!(asked.program, spawn.reqs.borrow()[0].program);
+    let names: Vec<&str> = asked.env.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(names, ["PATH", "HOME"]);
+    // neither the address nor the organisation is written anywhere
+    for dir in [&r.dirs.state, &r.dirs.config] {
+        for e in fs::read_dir(dir).unwrap().flatten() {
+            let text = fs::read_to_string(e.path()).unwrap_or_default();
+            let name = e.file_name().to_string_lossy().into_owned();
+            for secret in ["pat@example.com", "Example Co", "org-1"] {
+                assert!(!text.contains(secret) && !name.contains(secret), "{name}");
+            }
+        }
+    }
+    for w in [&w1, &w2] {
+        assert!(
+            w.calls
+                .borrow()
+                .iter()
+                .all(|c| !c.1.to_string().contains("pat@example.com"))
+        );
+    }
+    // the account's files are no agent's
+    assert!(crate::agent::state::list_keys(&r.dirs.state).is_empty());
+    assert!(crate::agent::state::list(&r.dirs.state).is_empty());
+}
+
+#[test]
+fn two_accounts_have_their_own_limits_and_a_new_login_is_followed() {
+    let r = rig("twoaccounts");
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID1)]);
+    *spawn.account.borrow_mut() = Some(status_of("pat@example.com"));
+    let mut c = cfg(&r);
+    c.account_per_hour = 1;
+    let wave = Wave::new();
+    let mut st = timed(&r, c, &wave, &spawn, &at_2000);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say("inbox", one("e-1", "r-1", 2));
+    st.cycle();
+    let first = st.account_key();
+    // another login: the next look at a free account asks again and counts there
+    *spawn.account.borrow_mut() = Some(status_of("kim@example.com"));
+    st.account = None;
+    wave.say("inbox", one("e-2", "r-1", 3));
+    let rep = st.cycle();
+    assert_eq!(rep.woke.len(), 1, "{rep:?}");
+    assert_ne!(st.account_key(), first);
+    assert_eq!(account::load_runs(&r.dirs.state, &first).len(), 1);
+    // a status that cannot be read leaves what was read before
+    *spawn.account.borrow_mut() = None;
+    st.read_account();
+    assert_ne!(st.account_key(), account::UNKNOWN);
+}
+
+#[test]
+fn a_mention_waits_while_another_run_of_the_account_is_going() {
+    let r = rig("busy");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    *spawn.account.borrow_mut() = Some(status_of("pat@example.com"));
+    let key = ClaudeAccount::parse(&status_of("pat@example.com").stdout)
+        .unwrap()
+        .key();
+    let mut st = started(&r, cfg(&r), &wave, &spawn);
+    let lock = account::lock_path(&r.dirs.state);
+    let held = open_locked(&lock, true).unwrap().expect("free");
+    wave.say("inbox", one("e-1", "r-1", 2));
+    let rep = st.cycle();
+    assert_eq!(rep.hold, Some(Hold::AccountBusy), "{rep:?}");
+    assert!(!rep.backoff && spawn.reqs.borrow().is_empty());
+    assert_eq!(st.state.next_seq, Some(1));
+    assert!(st.state.runs.is_empty(), "waiting counts for nothing");
+    // a station whose `claude auth status` fails does not run beside the others either
+    let account = spawn.account.borrow_mut().take();
+    st.account = None;
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert_eq!(st.cycle().hold, Some(Hold::AccountBusy));
+    assert!(spawn.reqs.borrow().is_empty());
+    *spawn.account.borrow_mut() = account;
+    drop(held);
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert_eq!(st.cycle().woke.len(), 1);
+    assert_eq!(
+        StationState::load(&st.paths.state).account,
+        Some(key),
+        "what `station status` counts with"
+    );
+    assert!(
+        open_locked(&lock, true).unwrap().is_some(),
+        "free again after the run"
+    );
+}
+
+#[test]
+fn an_account_that_cannot_be_told_shares_one_limit() {
+    let r = rig("unknownaccount");
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let mut c = cfg(&r);
+    c.account_per_hour = 1;
+    let mut other = c.clone();
+    other.agent = "second".into();
+    other.workdir = r.root.join("home").join("wave-agents").join("second");
+    let (w1, w2) = (Wave::new(), Wave::new());
+    let mut a = timed(&r, c, &w1, &spawn, &at_2000);
+    let mut b = timed(&r, other, &w2, &spawn, &at_2000);
+    w1.say("inbox", inbox(vec![], 1));
+    a.cycle();
+    w2.say("inbox", inbox(vec![], 1));
+    b.cycle();
+    w1.say("inbox", one("e-1", "r-1", 2));
+    a.cycle();
+    assert_eq!(a.account_key(), account::UNKNOWN);
+    w2.say("inbox", one("e-1", "r-1", 2));
+    let rep = b.cycle();
+    assert!(
+        matches!(rep.hold, Some(Hold::AccountHour { limit: 1, .. })),
+        "{rep:?}"
+    );
+}
+
+#[test]
+fn the_second_try_and_the_fresh_run_wait_for_the_limit_too() {
+    // a run that never got going has used the only run of this hour: the second try waits, and it stays the second one
+    let r = rig("retrycap");
+    let spawn = Recorder::new(vec![
+        err_run("API Error: overloaded", 0),
+        err_run("API Error: overloaded", 0),
+    ]);
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.per_hour = 1;
+    let wave = Wave::new();
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say("inbox", one("e-1", "r-1", 2));
+    let rep = st.cycle();
+    assert!(rep.woke.is_empty() && rep.hold.is_some(), "{rep:?}");
+    assert!(wave.last("post").is_none());
+    assert_eq!(st.state.next_seq, Some(1));
+    clock.set(clock.get() + HOUR);
+    wave.say("inbox", one("e-1", "r-1", 2));
+    let rep = st.cycle();
+    assert_eq!(rep.woke, vec![("r-1".to_owned(), "failed".to_owned())]);
+    assert_eq!(spawn.reqs.borrow().len(), 2);
+
+    // a lost session: the fresh run waits, and the lost session is not asked for again
+    let r = rig("fallbackcap");
+    let spawn = Recorder::new(vec![
+        err_run("No conversation found with session ID: x", 0),
+        ok_run(SID2),
+    ]);
+    let mut c = cfg(&r);
+    c.per_hour = 1;
+    let wave = Wave::new();
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    st.sessions.put(
+        "r-1",
+        RoomSession {
+            session: Some(SID1.into()),
+            wakes: 4,
+            ..RoomSession::default()
+        },
+    );
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert!(st.cycle().hold.is_some());
+    clock.set(clock.get() + HOUR);
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert_eq!(st.cycle().woke.len(), 1);
+    assert!(arg_after(&spawn.reqs.borrow()[1], "--resume").is_none());
+}
+
+#[test]
+fn a_handover_needs_room_for_its_run_and_the_wake_after_it() {
+    let r = rig("rotatecap");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let mut c = cfg(&r);
+    c.session_max_wakes = 3;
+    c.per_hour = 2;
+    let mut st = started(&r, c, &wave, &spawn);
+    // one of the two runs of this hour is used up
+    st.state.runs.push(2_000);
+    st.sessions.put(
+        "r-1",
+        RoomSession {
+            session: Some(SID1.into()),
+            wakes: 3,
+            ..RoomSession::default()
+        },
+    );
+    wave.say("inbox", one("e-1", "r-1", 2));
+    let rep = st.cycle();
+    assert_eq!(rep.woke, vec![("r-1".to_owned(), "ok".to_owned())]);
+    assert_eq!(
+        arg_after(&spawn.reqs.borrow()[0], "--resume").as_deref(),
+        Some(SID1),
+        "the last run of this hour is the wake, not a note"
+    );
+}
+
+#[test]
+fn a_limit_in_the_first_start_loses_nothing() {
+    let r = rig("catchuphold");
+    connected_at(&r, "2026-12-01T10:00:00Z");
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID2)]);
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let mut c = cfg(&r);
+    c.per_hour = 1;
+    let wave = Wave::new();
+    let page = || {
+        inbox(
+            vec![
+                said("e-1", "r-1", 42, "2026-12-02T08:00:00Z"),
+                said("e-2", "r-2", 43, "2026-12-02T08:00:00Z"),
+            ],
+            43,
+        )
+    };
+    wave.say("inbox", page());
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    let rep = st.cycle();
+    assert_eq!(rep.woke.len(), 1);
+    assert!(rep.hold.is_some());
+    assert_eq!(st.state.next_seq, Some(42));
+    clock.set(clock.get() + HOUR);
+    wave.say("inbox", page());
+    let rep = st.cycle();
+    assert_eq!(rep.woke, vec![("r-2".to_owned(), "ok".to_owned())]);
+}
+
+#[test]
+fn a_handover_that_fails_never_takes_the_only_run_of_a_small_limit() {
+    let full = || RoomSession {
+        session: Some(SID1.into()),
+        wakes: 3,
+        ..RoomSession::default()
+    };
+    // one run per hour: no handover at all, or it would be tried first in every hour and the mention would wait for ever
+    let r = rig("onerun");
+    let clock = Cell::new(10_000u64);
+    let now = || clock.get();
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let mut c = cfg(&r);
+    c.session_max_wakes = 3;
+    c.per_hour = 1;
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    st.sessions.put("r-1", full());
+    wave.say("inbox", one("e-1", "r-1", 2));
+    assert_eq!(st.cycle().woke, vec![("r-1".to_owned(), "ok".to_owned())]);
+    assert!(!spawn.reqs.borrow()[0].args[1].contains("handover"));
+
+    // two runs per hour and a handover that fails: the wake still gets the second one, hour after hour
+    let r = rig("failednote");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![
+        err_run("API Error: overloaded", 1),
+        ok_run(SID1),
+        err_run("API Error: overloaded", 1),
+        ok_run(SID1),
+    ]);
+    let mut c = cfg(&r);
+    c.session_max_wakes = 3;
+    c.per_hour = 2;
+    let mut st = timed(&r, c, &wave, &spawn, &now);
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    st.sessions.put("r-1", full());
+    for (entry, seq) in [("e-1", 2), ("e-2", 3)] {
+        wave.say("inbox", one(entry, "r-1", seq));
+        assert_eq!(st.cycle().woke, vec![("r-1".to_owned(), "ok".to_owned())]);
+        clock.set(clock.get() + HOUR);
+    }
+    assert_eq!(spawn.reqs.borrow().len(), 4);
+}
+
+#[test]
+fn times_in_the_future_after_a_clock_correction_hold_nothing_back() {
+    let r = rig("future");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let mut c = cfg(&r);
+    c.per_hour = 1;
+    c.account_per_hour = 1;
+    account::add_run(&r.dirs.state, account::UNKNOWN, 900_000).unwrap();
+    let mut st = started(&r, c, &wave, &spawn);
+    st.state.runs = vec![900_000; 60];
+    wave.say("inbox", one("e-1", "r-1", 2));
+    let rep = st.cycle();
+    assert_eq!(rep.woke.len(), 1, "{rep:?}");
+    assert_eq!(st.state.runs, [2_000]);
+    assert_eq!(account::load_runs(&r.dirs.state, account::UNKNOWN), [2_000]);
 }

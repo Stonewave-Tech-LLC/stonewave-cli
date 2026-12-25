@@ -35,6 +35,7 @@ pub mod signin;
 pub mod spawn;
 pub mod state;
 pub mod station;
+pub mod station_account;
 pub mod station_cli;
 pub mod station_run;
 pub mod talk;

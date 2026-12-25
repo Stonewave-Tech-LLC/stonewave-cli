@@ -4697,3 +4697,17 @@ mod home_tests;
 
 #[path = "account_tests.rs"]
 mod account_tests;
+
+#[test]
+fn only_the_station_status_the_menu_shows_gets_the_account_name() {
+    let words = |a: &[&str]| -> Vec<String> { a.iter().map(|s| (*s).to_owned()).collect() };
+    let status = words(&["agent", "station", "status", "--agent", "claude"]);
+    assert_eq!(super::station_status_of(&status), Some("claude"));
+    for other in [
+        &["agent", "status", "--agent", "claude"][..],
+        &["agent", "station", "pause", "--agent", "claude"],
+        &["logout"],
+    ] {
+        assert_eq!(super::station_status_of(&words(other)), None, "{other:?}");
+    }
+}

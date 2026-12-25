@@ -435,7 +435,8 @@ Esc goes back to the start page in one step. Every change is a question with *Ne
 How it works, step by step: [docs/menu.md](docs/menu.md). **Agent hinzufügen** asks one question with three ways: bring an agent you already have (the program, a name, sign in: works today), one that Wave runs for the company, or a new one made in Wave (both say "Kommt bald"). Bringing one cannot create the agent in Wave yet: create it in the Wave app and press "Gerät verbinden" there first.
 
 The **station** keeps one long session per room for the agent and continues it on every wake, instead of starting a fresh run for each mention. A wake
-has no shell and no web, one MCP server (Wave), its own working folder and limits for time, turns, cost and count. Slice 1 supports Claude Code.
+has no shell and no web, one MCP server (Wave), its own working folder and limits for time, turns, cost and count, per agent and per Claude account
+(one run at a time on the computer, so many per hour; `station status` says what is left, and to a person looking at it which account that is). Slice 1 supports Claude Code.
 Everything about it, including what was and was not tested: [docs/station.md](docs/station.md).
 
 ## login, whoami, company, fleet: sign in once and see your company and its fleet
@@ -740,7 +741,7 @@ by `scripts/cast2gif.py` with Pillow.
 | `src/connect.rs` | the real device code sign-in: account address, curl transport, protocol, wait loop |
 | `src/agent/` | `stonewave agent ...`: Wave API calls, the key and its files, engine entries, Codex block, wake service, commands |
 | `src/agent/signin.rs`, `src/agent/vault.rs` | `login`, `logout`, `whoami`, `company show`, `fleet`, `account`: the sign-in, Wave's read routes, the account's two read routes, and the keychain the token lives in |
-| `src/agent/station_run.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
+| `src/agent/station_run.rs`, `station_account.rs`, `claude.rs`, `spawn.rs`, `sessions.rs`, `menu.rs` | the station (wakes by continuing a session), the Claude account and its limits, the Claude Code command, starting a run with limits, the sessions per room, the plain menu |
 | `src/agent/tui/` | the full-screen menu: `model.rs` (screens and wizard as a state machine), `view.rs` (how they look), `start.rs` (the start page's areas and summaries), `report.rs` (server results in the demo style), `profile.rs`, `service.rs` (the user service), `intro.rs` (the banner's wave when the menu starts), `mod.rs` (terminal and loop) |
 | `assets/fleet-watch.mjs` | the wake script that the wake service runs (embedded into the binary) |
 | `tests/js/` | tests of the wake script (`node --test tests/js/*.test.mjs`; `cargo test` runs them where Node is installed) |

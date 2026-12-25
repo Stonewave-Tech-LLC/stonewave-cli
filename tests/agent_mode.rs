@@ -407,6 +407,39 @@ fn people_only_commands_are_refused_before_anything_happens() {
     );
 }
 
+/// `station status` is open to agents and asks `claude` about the account: a program named on the line would be started for them.
+#[test]
+fn station_status_does_not_take_a_program_to_start() {
+    let home = Home::new();
+    home.connect("demo", common::UNREACHABLE);
+    for key in [Some(KEY), None] {
+        let run = |extra: &[&str]| {
+            let mut c = home.command();
+            if let Some(k) = key {
+                c.env("WAVE_AGENT_KEY", k);
+            }
+            c.args(["--lang", "en", "agent", "station", "status"])
+                .args(extra);
+            c.output().unwrap()
+        };
+        let plain = run(&[]);
+        assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+        for extra in [
+            &["--claude", "some-program"][..],
+            &["--claude=some-program"],
+        ] {
+            let out = run(extra);
+            assert_eq!(out.status.code(), Some(2), "{extra:?}: {}", stderr(&out));
+            assert!(
+                stderr(&out).contains("these options belong to `run`, not to `status`"),
+                "{extra:?}: {}",
+                stderr(&out)
+            );
+            assert!(stdout(&out).is_empty(), "{extra:?}: {}", stdout(&out));
+        }
+    }
+}
+
 #[test]
 fn what_an_agent_may_do_alone_still_works_in_agent_mode() {
     let home = Home::new();
