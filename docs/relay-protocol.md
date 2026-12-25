@@ -91,7 +91,7 @@ Nothing else is ever sent: no file names, no process list, no logs.
 
 | Value | Rule | What does not fit |
 |---|---|---|
-| `items` | at most 64, `id` unique | the server's own services stay first, then Kamal apps, then single containers; the rest is left out |
+| `items` | at most 64, `id` unique | the server's own services stay first, then Kamal apps, then single containers; the rest is left out. A single container (`container:<name>`) with a name the daemon has not sent since its start is sent only once it was made at least ten minutes ago, so that throwaway containers do not become services; one that was sent before is sent again at once, also when it was made anew |
 | `id` | 1 to 100 of `A-Za-z0-9._:@-`, starting with a letter or digit | the item is left out (an id is never shortened) |
 | `name` | 1 to 80 of letters, digits, spaces, `._:@+()/-`, starting with a letter or digit | other characters are removed, then cut; if nothing is left, the `kind` |
 | `version` | `null`, or 1 to 40 of `0-9A-Za-z.+~:_-`, starting with a letter or digit | `null` |

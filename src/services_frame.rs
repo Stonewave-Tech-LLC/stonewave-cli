@@ -104,7 +104,11 @@ fn choose(all: &[Item]) -> Vec<&Item> {
         _ => 2,
     };
     // an id is never shortened: it is what a service is known by
-    let mut out: Vec<&Item> = all.iter().filter(|i| fits(&i.id, 100, ID_MARKS)).collect();
+    // a container made a moment ago may be one that is gone in a moment: Wave would keep it as a service of its own
+    let mut out: Vec<&Item> = all
+        .iter()
+        .filter(|i| !i.brief && fits(&i.id, 100, ID_MARKS))
+        .collect();
     out.sort_by(|a, b| (rank(a), &a.id).cmp(&(rank(b), &b.id)));
     out.dedup_by(|a, b| a.id == b.id);
     out.truncate(MAX_ITEMS);
@@ -216,7 +220,8 @@ pub fn value(ts: u64, r: &Report) -> Value {
 
     // what was cut here comes first: it is the last thing to fall off a list that is too long
     let mut gaps = Vec::new();
-    let items_out = r.items.len() - chosen.len();
+    // one that waits to be older is not missing from the list: it is not yet a service
+    let items_out = r.items.iter().filter(|i| !i.brief).count() - chosen.len();
     if items_out > 0 {
         gaps.push(entry(
             "services",
@@ -265,9 +270,27 @@ pub struct Settled {
     held: u32,
     /// What the last report passed on could not look at. `None`: none was passed on yet.
     not_seen: Option<BTreeSet<&'static str>>,
+    /// The ids Wave was told about since the daemon started.
+    told: BTreeSet<String>,
 }
 
 impl Settled {
+    /// The frame of a look, nothing for a look that is held back. A container that is young (see [`Item::brief`]) is in it when
+    /// Wave was told that name before: it is a service Wave knows, made anew, and it must not seem to be gone.
+    pub fn frame(&mut self, ts: u64, mut r: Report) -> Option<Value> {
+        if !self.passes(&r) {
+            return None;
+        }
+        for i in &mut r.items {
+            i.brief &= !self.told.contains(&i.id);
+        }
+        let v = value(ts, &r);
+        let ids = v["items"].as_array().into_iter().flatten();
+        self.told
+            .extend(ids.filter_map(|i| i["id"].as_str().map(str::to_owned)));
+        Some(v)
+    }
+
     pub fn passes(&mut self, r: &Report) -> bool {
         let not_seen: BTreeSet<&'static str> = r.gaps.iter().map(|g| g.what).collect();
         let sees_less = !r.systemd_read

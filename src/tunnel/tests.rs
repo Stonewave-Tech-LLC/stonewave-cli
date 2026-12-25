@@ -1205,6 +1205,7 @@ fn the_real_curl_transport_carries_the_largest_report_and_reads_bad_frame() {
             state: State::Running,
             units: (0..8).map(|u| format!("{u}{}", "u".repeat(99))).collect(),
             ports: (65000..65016).map(|p| (p, Scope::Public)).collect(),
+            brief: false,
         })
         .collect();
     let report = crate::services_frame::value(
