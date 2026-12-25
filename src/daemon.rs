@@ -1,8 +1,8 @@
 //! The two long-running or forced commands on a connected server: `stonewave daemon` (the service) and
 //! `stonewave agent-shell` (the forced command of the agent sshd).
 //!
-//! Neither can run an arbitrary command. The daemon keeps the line to Wave (see `tunnel.rs`) and reports
-//! health; `agent-shell` (see `agent_shell.rs`) knows a fixed list of named operations (`health`, `logs`) and refuses
+//! Neither can run an arbitrary command. The daemon keeps the line to Wave (see `tunnel.rs`), reports
+//! health and, on a Linux server, which services run there (see `services_frame.rs`); `agent-shell` (see `agent_shell.rs`) knows a fixed list of named operations (`health`, `logs`) and refuses
 //! everything else.
 //!
 //! On a Windows PC the daemon runs in "PC mode" (`pc_service.rs`): the same line to Wave, but it only reports (the PC health report of
@@ -102,6 +102,8 @@ struct Mode {
     pc: Option<Layout>,
     /// How long the loop that waits for a key sleeps between two looks.
     key_wait: Duration,
+    /// What looks at the services of this machine for the report to Wave. `None` on a PC: `server services` is for Linux servers.
+    services: Option<fn() -> serde_json::Value>,
 }
 
 impl Mode {
@@ -113,6 +115,7 @@ impl Mode {
             settings: Settings::default(),
             pc: None,
             key_wait: Duration::from_secs(60),
+            services: Some(services_value),
         }
     }
 
@@ -124,8 +127,14 @@ impl Mode {
             settings: Settings::pc(),
             pc: Some(layout),
             key_wait: Duration::from_secs(60),
+            services: None,
         }
     }
+}
+
+/// The `v` of a services frame: what `server services` finds with the rights the daemon has, made to fit what Wave accepts.
+fn services_value() -> serde_json::Value {
+    crate::services_frame::value(now_secs(), &crate::services::collect(&doctor::SYSTEM))
 }
 
 /// The text of the health report of this machine.
@@ -234,7 +243,15 @@ fn serve<T: Transport>(
         }
         say!("stonewaved: {state} {detail}");
     };
-    match tunnel::run_forever(transport, &m.settings, report, &status, stop) {
+    let services = m.services.map(|look| tunnel::Services {
+        report: Box::new(look),
+        refused: Box::new(|| {
+            say!(
+                "stonewaved: Wave does not take the services report; not sending it again until the daemon restarts"
+            );
+        }),
+    });
+    match tunnel::run_forever(transport, &m.settings, report, services, &status, stop) {
         End::Revoked => {
             if let Some(layout) = &m.pc {
                 // stay off after a restart of the program or of the PC, until `connect` is run anew
@@ -475,11 +492,13 @@ mod tests {
         assert_eq!(pc.health_file, layout.server.join("health.json"));
         assert_eq!(pc.settings.agent_addr, None);
         assert_eq!(pc.settings.max_channels, 0);
+        assert!(pc.services.is_none(), "a PC sends no services report");
         // Linux: the fixed files and the agent sshd, as before
         let server = Mode::server();
         assert_eq!(server.tunnel_file, Path::new(TUNNEL_FILE));
         assert_eq!(server.health_file, Path::new(HEALTH_FILE));
         assert!(server.settings.agent_addr.is_some());
+        assert!(server.services.is_some());
         assert!(server.pc.is_none());
     }
 }

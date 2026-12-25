@@ -32,6 +32,7 @@ mod realsys;
 mod redact;
 mod relay;
 mod services;
+mod services_frame;
 mod setup;
 mod setup_flow;
 mod ssh_cert;

@@ -39,7 +39,8 @@ Until Wave signs the short-lived agent certificates itself, an admin can sign th
 - `setup` (as root; `--dry-run` shows the plan first) creates the agent user, a second SSH that listens on 127.0.0.1 only
   and accepts certificates only, the daemon service and an audit log. It does not change the firewall and opens no port.
 - The daemon connects outbound only. Its requests are signed with this server's key, and it reports a short health summary
-  (the `doctor` checks and a few numbers) once a minute.
+  (the `doctor` checks and a few numbers) once a minute. On a Linux server it also reports which services run there (the list of
+  `stonewave server services`, read only and with the daemon's own rights; see [docs/relay-protocol.md](docs/relay-protocol.md)).
 - `server updates` reads the same things as `doctor --health` (`apt list --upgradable`, the age of the package lists, the reboot-required file). It installs
   nothing and runs no update; the commands an administrator would type are text.
 - `server logs` runs `journalctl`, no shell, no sudo, in one fixed argument shape (the service name and the time are checked before they are written into it, other
