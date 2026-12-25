@@ -122,7 +122,7 @@ fn local_app_data(p: &dyn Probe) -> Option<String> {
 }
 
 /// `C:` of `C:\Users\…`.
-fn drive_of(path: &str) -> Option<&str> {
+pub(crate) fn drive_of(path: &str) -> Option<&str> {
     let b = path.as_bytes();
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| &path[..2])
 }
@@ -710,7 +710,7 @@ pub(crate) mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doctor::{self, Check, Kind};
+    use crate::doctor::{self, Check};
     use crate::lang::Lang;
     use std::collections::HashMap;
     use std::time::Duration;
@@ -961,6 +961,30 @@ mod tests {
     }
 
     #[test]
+    fn every_yellow_or_red_sentence_of_this_file_has_its_problem_and_help() {
+        let mut old = good_pc();
+        old.version = None;
+        let mut no_curl = good_pc();
+        no_curl.curl = Some(false);
+        let mut unknown_curl = good_pc();
+        unknown_curl.curl = None;
+        let mut offline = good_pc();
+        offline.reachable = false;
+        let mut seen = 0;
+        for p in [old, no_curl, unknown_curl, offline] {
+            for c in run(&p) {
+                if matches!(c.level, Level::Warn | Level::Fail) {
+                    let (id, detail) = (c.id, c.detail.clone());
+                    let item = crate::checkup::from_check(crate::checkup::Group::Machine, c);
+                    assert!(item.advice.is_some(), "{id}: {detail}");
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen >= 3, "{seen}");
+    }
+
+    #[test]
     fn disk_needs_500_mb() {
         let mut p = good_pc();
         p.free = Some(MIN_FREE_MB);
@@ -992,86 +1016,6 @@ mod tests {
         // without a profile folder it is "not connected yet", not an error
         p.env.clear();
         assert_eq!(get(&run(&p), "connected").detail, "not connected yet");
-    }
-
-    #[test]
-    fn the_json_has_the_fields_of_linux_plus_os() {
-        let checks = run(&good_pc());
-        let j = Kind::Pc.json("pc-1", &checks);
-        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
-        assert_eq!(v["host"], "pc-1");
-        assert_eq!(v["passed"], true);
-        assert_eq!(v["applicable"], true);
-        assert_eq!(v["os"], "windows");
-        let items = v["checks"].as_array().unwrap();
-        assert_eq!(items.len(), 7);
-        for c in items {
-            let keys: Vec<_> = c.as_object().unwrap().keys().cloned().collect();
-            assert_eq!(keys.len(), 3, "{c}");
-            for k in ["id", "level", "detail"] {
-                assert!(c.get(k).is_some(), "{k}");
-            }
-        }
-        assert!(!j.contains('\u{1b}') && !j.contains('\n'));
-        assert!(j.ends_with(r#""applicable":true,"os":"windows"}"#), "{j}");
-        // the same keys as the Linux object, in the same order, up to the extra field
-        let linux = doctor::to_json("pc-1", &checks);
-        assert_eq!(j.replace(r#","os":"windows""#, ""), linux);
-        // English in the JSON, in every language
-        assert!(j.contains("Windows 11 · build 26200"), "{j}");
-    }
-
-    #[test]
-    fn a_json_never_carries_the_german_text() {
-        let j = Kind::Pc.json("pc-1", &run(&good_pc()));
-        assert!(
-            !j.contains("frei") && !j.contains("noch nicht verbunden"),
-            "{j}"
-        );
-    }
-
-    #[test]
-    fn the_screen_in_both_languages() {
-        let checks = run(&good_pc());
-        let de = doctor::plain_screen_kind("pc-1", &checks, Lang::De, Kind::Pc);
-        let en = doctor::plain_screen_kind("pc-1", &checks, Lang::En, Kind::Pc);
-        assert!(de.contains("Dieser Rechner · Windows-PC"), "{de}");
-        assert!(de.contains("Verbindung zu Stonewave"), "{de}");
-        assert!(de.contains("noch nicht verbunden"), "{de}");
-        assert!(de.contains("Alles in Ordnung"), "{de}");
-        assert!(en.contains("This computer · Windows PC"), "{en}");
-        assert!(
-            en.contains("not connected yet") && en.contains("All good"),
-            "{en}"
-        );
-        assert!(
-            !en.contains("Verbindung") && !de.contains("Outbound"),
-            "{de}\n{en}"
-        );
-        for t in [&de, &en] {
-            assert!(!t.contains("Bereit zum Verbinden") && !t.contains("Ready to connect"));
-        }
-    }
-
-    #[test]
-    fn a_failed_check_makes_the_screen_say_not_ready() {
-        let mut p = good_pc();
-        p.curl = Some(false);
-        let de = doctor::plain_screen_kind("pc-1", &run(&p), Lang::De, Kind::Pc);
-        assert!(
-            de.contains("Nicht bereit · 1 Prüfung fehlgeschlagen"),
-            "{de}"
-        );
-        assert!(de.contains("✗"), "{de}");
-    }
-
-    #[test]
-    fn kind_follows_the_system() {
-        use crate::platform::Os;
-        assert_eq!(Kind::of(&Os::Windows), Kind::Pc);
-        assert_eq!(Kind::of(&Os::Linux), Kind::Server);
-        assert_eq!(Kind::of(&Os::Mac), Kind::Server);
-        assert_eq!(Kind::of(&Os::from_name("freebsd")), Kind::Server);
     }
 
     #[test]

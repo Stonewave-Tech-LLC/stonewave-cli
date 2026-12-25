@@ -92,7 +92,7 @@ fn env_url(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-fn real_http(a: &Account) -> Box<dyn Http> {
+pub(crate) fn real_http(a: &Account) -> Box<dyn Http> {
     Box::new(Curl {
         allow_plain_http: !a.is_https(),
     })

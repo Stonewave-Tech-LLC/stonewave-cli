@@ -234,7 +234,7 @@ fn curl_config(
 
 /// The curl to run. On Windows the one in the system folder (`curl.exe` ships with Windows 10 from version 1803), found the way the updater
 /// and the doctor find it, never one that merely stands first on the PATH. Elsewhere the name `curl`.
-fn curl_program() -> std::ffi::OsString {
+pub(crate) fn curl_program() -> std::ffi::OsString {
     #[cfg(windows)]
     if let Some(dir) = crate::update::system_directory() {
         return dir.join("curl.exe").into_os_string();

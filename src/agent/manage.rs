@@ -146,6 +146,8 @@ pub struct Report {
     pub json: Value,
     pub lines: Vec<(String, String)>,
     pub warnings: Vec<String>,
+    /// Wave answered and does not take this key (revoked or expired).
+    pub refused: bool,
 }
 
 /// Collects everything `status` shows. Never fails: what cannot be found is reported as missing or unknown. The lines and `warnings` are in
@@ -237,6 +239,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
 
     // Wave itself
     let mut remote_json = json!({"reachable": false, "error": null, "status": null});
+    let mut refused = false;
     let remote_line: String;
     let mut expires = st.key_expires_at.clone();
     match (&key, wave_of(st, wave_override)) {
@@ -271,7 +274,8 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
                     });
                 }
                 Err(e) => {
-                    remote_line = if e.is_unauthorized() {
+                    refused = e.is_unauthorized();
+                    remote_line = if refused {
                         warnings.push((
                             "Wave nimmt diesen Schlüssel nicht mehr an (widerrufen oder abgelaufen); `stonewave agent connect` macht einen neuen".to_owned(),
                             "Wave no longer accepts this key (revoked or expired); `stonewave agent connect` makes a new one".to_owned(),
@@ -401,11 +405,12 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         json,
         lines,
         warnings: shown_warnings,
+        refused,
     }
 }
 
 /// "1 Tag", "5 Tagen" (after "in").
-pub(super) fn days_de(d: i64) -> String {
+pub(crate) fn days_de(d: i64) -> String {
     if d == 1 {
         "1 Tag".to_owned()
     } else {

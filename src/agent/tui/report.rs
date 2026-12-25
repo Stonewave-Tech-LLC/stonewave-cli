@@ -19,6 +19,8 @@ pub enum Mark {
     Bad,
     /// ○ not checked
     Open,
+    /// no mark: what helps with the row above
+    Help,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +76,15 @@ fn doctor_label(id: &str) -> &str {
         "disk" => "Speicherplatz",
         "firewall" => "Firewall",
         "existing" => "Stonewave",
+        "reboot_required" => "Neustart",
+        "account" => "Konto",
+        "wave" => "Wave",
+        "agent_claude_code" => "Claude Code",
+        "agent_codex" => "Codex",
+        "agent_grok" => "Grok Build",
+        "wave_agents" => "Wave-Agenten",
+        "cli_version" => "Version",
+        "cli_path" => "PATH",
         // the checks of a Windows PC that Linux does not have (`pc_doctor.rs`)
         "curl" => "curl",
         "connected" => "Verbunden",
@@ -82,30 +93,67 @@ fn doctor_label(id: &str) -> &str {
     }
 }
 
+/// One check of `doctor --json` in German: its row and, for a yellow or red one, the row that says what helps.
+fn doctor_rows(c: &Value, pc: bool) -> Vec<Row> {
+    let id = c["id"].as_str().unwrap_or("?");
+    let code = c["code"].as_str().unwrap_or("");
+    let mark = match c["level"].as_str() {
+        Some("ok") => Mark::Ok,
+        Some("warn") => Mark::Warn,
+        Some("fail") => Mark::Bad,
+        _ if c["unknown"].as_bool() == Some(true) => Mark::Open,
+        _ => Mark::Info,
+    };
+    let label = match id.strip_prefix("wave_agent:") {
+        Some(name) => format!("Agent {}", text(&Value::from(name))),
+        None => doctor_label(id).to_owned(),
+    };
+    // the JSON says the English sentence in both languages; the menu is German: from `code` and `facts`, else from the tables
+    let german = crate::checkup::detail_for(code, &c["facts"])
+        .map(|t| t.de)
+        .or_else(|| {
+            let en = c["detail"].as_str()?;
+            if pc {
+                crate::pc_doctor::detail_de(id, en)
+            } else {
+                crate::doctor::detail_de(id, en)
+            }
+        });
+    let detail = german.map_or_else(|| text(&c["detail"]), |de| text(&Value::from(de)));
+    let advice = matches!(mark, Mark::Warn | Mark::Bad)
+        .then(|| crate::checkup::advice_for(code, &c["facts"]))
+        .flatten();
+    let Some(a) = advice else {
+        return vec![Row {
+            mark,
+            label,
+            detail,
+        }];
+    };
+    vec![
+        Row {
+            mark,
+            label,
+            detail: a.problem.de,
+        },
+        Row {
+            mark: Mark::Help,
+            label: String::new(),
+            detail: format!("→ {}", a.help.de),
+        },
+    ]
+}
+
 /// `stonewave doctor --json`.
 pub fn doctor(lines: &[String]) -> Option<Report> {
     let v = object(lines)?;
     let checks = v["checks"].as_array()?;
     // a Windows PC (`"os": "windows"`): its own checks, said in German by the table of `pc_doctor`
     let pc = v["os"].as_str() == Some("windows");
-    let rows: Vec<Row> = checks
-        .iter()
-        .map(|c| Row {
-            mark: match c["level"].as_str() {
-                Some("ok") => Mark::Ok,
-                Some("warn") => Mark::Warn,
-                Some("fail") => Mark::Bad,
-                _ => Mark::Info,
-            },
-            label: doctor_label(c["id"].as_str().unwrap_or("?")).to_owned(),
-            // the JSON says the English sentence in both languages; the menu is German
-            detail: match c["detail"].as_str() {
-                Some(en) if pc => crate::pc_doctor::detail_de(c["id"].as_str().unwrap_or("?"), en)
-                    .map_or_else(|| text(&c["detail"]), |de| text(&Value::from(de))),
-                _ => text(&c["detail"]),
-            },
-        })
-        .collect();
+    let mut rows: Vec<Row> = Vec::new();
+    for c in checks {
+        rows.extend(doctor_rows(c, pc));
+    }
     if pc {
         let verdict = if v["passed"].as_bool() == Some(true) {
             if rows.iter().any(|r| r.mark == Mark::Warn) {

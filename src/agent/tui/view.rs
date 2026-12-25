@@ -603,6 +603,7 @@ impl P {
             Mark::Warn => self.m.fg_bold(pal::AMBER, "◆"),
             Mark::Bad => self.m.fg_bold(pal::RED, "✗"),
             Mark::Open => self.m.fg(pal::DIM, "○"),
+            Mark::Help => " ".to_owned(),
         }
     }
 }
@@ -880,24 +881,33 @@ fn report_screen(p: &P, r: &Report, rows: usize) -> (Vec<String>, &'static str) 
         .max()
         .unwrap_or(0)
         .min(26);
-    let mut lines: Vec<String> = r
-        .rows
-        .iter()
-        .map(|x| {
-            let pad = " ".repeat(label_w.saturating_sub(x.label.chars().count()) + 2);
-            let detail = clip(&x.detail, p.w.saturating_sub(label_w + 4));
-            let detail = match x.mark {
-                Mark::Bad => p.m.fg(pal::RED, &detail),
-                Mark::Warn => p.m.fg(pal::AMBER, &detail),
-                _ => p.m.fg(pal::GREY, &detail),
-            };
-            format!(
-                "{} {}{pad}{detail}",
-                p.mark(x.mark),
-                clip(&x.label, label_w)
-            )
-        })
-        .collect();
+    let room_w = p.w.saturating_sub(label_w + 4);
+    let mut lines: Vec<String> = Vec::new();
+    for x in &r.rows {
+        let pad = " ".repeat(label_w.saturating_sub(x.label.chars().count()) + 2);
+        let color = |detail: &str| match x.mark {
+            Mark::Bad => p.m.fg(pal::RED, detail),
+            Mark::Warn => p.m.fg(pal::AMBER, detail),
+            _ => p.m.fg(pal::GREY, detail),
+        };
+        // what is wrong and what helps are said in full, on more lines when they must; anything else is cut to one line
+        let parts = match x.mark {
+            Mark::Bad | Mark::Warn | Mark::Help => wrap(&x.detail, room_w),
+            _ => vec![clip(&x.detail, room_w)],
+        };
+        for (n, part) in parts.iter().enumerate() {
+            lines.push(if n == 0 {
+                format!(
+                    "{} {}{pad}{}",
+                    p.mark(x.mark),
+                    clip(&x.label, label_w),
+                    color(part)
+                )
+            } else {
+                format!("{}{}", " ".repeat(label_w + 4), color(part))
+            });
+        }
+    }
     lines.push(String::new());
     lines.extend(p.paragraph(&r.verdict));
     let room = rows.saturating_sub(2).max(1);

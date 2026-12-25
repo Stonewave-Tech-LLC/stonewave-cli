@@ -402,7 +402,7 @@ stonewave agent status --json --no-input
 ```
 
 Each prints the schema named in `actions --json`. Where they run is in `platforms` of the table. `actions`, `update --check` and `agent status` run
-everywhere. `status`, `doctor`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
+everywhere. `doctor` runs on Linux, Windows and a Mac. `status`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
 `doctor --health` and `server services` are Linux only: they exit `4` on Windows and on a Mac. `server services` says what runs on a server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; schema `stonewave.services/1`, see [json.md](json.md)); what it cannot read without root or without access to Docker is listed under `not_collected`, never left out silently. Through the agent SSH the same report is the operation `services` of `agent-shell` (the exact word, no extra role, one audit line per call). The other named operations of `agent-shell` are described in "Named server operations" below. On Windows the other commands run with their own checks and exit `0` or `1`.
 See [json.md](json.md) for their fields and for the exit codes of each.
 
