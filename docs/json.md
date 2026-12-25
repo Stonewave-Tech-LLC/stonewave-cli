@@ -383,7 +383,7 @@ agent mode, with exit code `4` and one sentence ("Das darf nur ein Mensch." / "O
 {"schema": "stonewave.error/1", "error": "not_allowed", "reason": "human_only", "applicable": false, "action": "account.logout", "group": "sign_in_security", "as": "agent", "message": "Only a person may do this."}
 ```
 
-`action` is the id in the list (`null` for a command that is not in the list at all: an unknown or unlisted command is never released by accident), `group`
+`action` is the id in the list (`null` for a command that is not in the list at all, and for a command line the program cannot read: an unknown or unlisted command is never released by accident), `group`
 the group of `human_only_groups` (or `not_released`). The `message` is English in both languages (rule 9). The three commands that read with a
 person's sign-in in the list (`whoami`, `company show`, `fleet`) are the exception: in agent mode they read with the agent's own key as above.
 
@@ -392,8 +392,9 @@ answer with exit code `4`, one sentence ("Persönliche Agenten können die CLI n
 can use the CLI once Wave limits them to their owner's rights.") and, with `--json`, `{"schema": "stonewave.error/1", "error": "not_allowed", "reason":
 "personal_agent" | "owner_unknown", "applicable": false, "as": "agent", "message": ...}`. Nothing else is asked of Wave after that.
 
-Where Wave is: `--wave <url>` when given (it wins over everything), else the address `agent connect` recorded for this agent, else `STONEWAVE_WAVE_URL`.
-The recorded address wins over the environment, so a variable cannot send the key somewhere else.
+Where Wave is: the address `agent connect` recorded for this agent. `--wave <url>` or `STONEWAVE_WAVE_URL` may name it again; when one of them names
+another, nothing is sent (exit `1`, one sentence). Only for a key that was never connected on this computer do `--wave <url>`, else
+`STONEWAVE_WAVE_URL`, say where Wave is.
 
 `stonewave actions --json` still lists the person's schemas for `whoami` and `fleet` (`/1`); with an agent key the same commands answer `/2`. A reader
 that must handle both branches on `schema`.

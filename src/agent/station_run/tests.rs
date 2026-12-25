@@ -14,6 +14,11 @@ use crate::agent::station_account::Looked;
 use crate::connect::{ConnectError, Http, Reply};
 
 const KEY: &str = "wak_0a1b2c3d-0000-4000-8000-000000000001_s3cretS3cretS3cret";
+
+/// The key as the command hands it to the station: bound to the address the station was set up with.
+fn key_of_the_station() -> Key {
+    Key::parse(KEY).unwrap().bound_to("https://wave.test")
+}
 const SID1: &str = "d273d283-28f0-4a0b-8a50-40a463e7db5f";
 const SID2: &str = "0a1b2c3d-0000-4000-8000-000000000002";
 
@@ -216,7 +221,7 @@ fn make_with<'a>(
         deps,
         r.dirs.clone(),
         paths(&r.dirs, "demo"),
-        Key::parse(KEY).unwrap(),
+        key_of_the_station(),
     );
     st.write_mcp_file().unwrap();
     st
@@ -1847,7 +1852,7 @@ fn timed<'a>(
         deps,
         r.dirs.clone(),
         paths(&r.dirs, &name),
-        Key::parse(KEY).unwrap(),
+        key_of_the_station(),
     );
     st.write_mcp_file().unwrap();
     st

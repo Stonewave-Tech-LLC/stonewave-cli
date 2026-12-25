@@ -1,10 +1,11 @@
-//! The tunnel: `stonewaved` holds one outbound connection to the relay and does exactly four things
+//! The tunnel: `stonewaved` holds one outbound connection to the relay and does exactly five things
 //! with it (the design of the server daemon):
 //!
 //! 1. keep the line (reconnect with a growing pause),
 //! 2. hand byte streams to the agent sshd on `127.0.0.1:2222`,
 //! 3. report health once a minute,
-//! 4. obey "bye" (a revoked server stops for good).
+//! 4. obey "bye" (a revoked server stops for good),
+//! 5. say which services run on a Linux server, when that changes (see [`Services`]).
 //!
 //! It cannot run a command. The only thing it connects to is the agent sshd address in [`Settings`],
 //! and a frame from Wave cannot name another one: `open` carries a channel number and nothing else.
@@ -24,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::connect::cfg_quote as quote;
 use crate::relay::{Down, MAX_DATA, ServerKey, Up, now_ms, parse_down, signed_headers};
@@ -38,6 +39,12 @@ pub struct Settings {
     /// Where an `open` frame is connected to. `None` on a Windows PC: nothing is connected, ever (see [`Settings::pc`]).
     pub agent_addr: Option<SocketAddr>,
     pub health_every: Duration,
+    /// How often the services of the server are looked at (only with [`Services`]).
+    pub services_every: Duration,
+    /// A services report that has not changed is sent again only after this long.
+    pub services_again: Duration,
+    /// After Wave refused the services report as a frame it does not take, it is tried again only after this long.
+    pub services_refused_retry: Duration,
     pub max_channels: usize,
     pub connect_timeout: Duration,
     /// Frames that come close together are sent in one request.
@@ -53,6 +60,9 @@ impl Default for Settings {
         Settings {
             agent_addr: Some(SocketAddr::from(AGENT_ADDR)),
             health_every: Duration::from_secs(60),
+            services_every: Duration::from_secs(60),
+            services_again: Duration::from_secs(15 * 60),
+            services_refused_retry: Duration::from_secs(24 * 60 * 60),
             max_channels: 4,
             connect_timeout: Duration::from_secs(2),
             batch_window: Duration::from_millis(40),
@@ -74,6 +84,16 @@ impl Settings {
             ..Settings::default()
         }
     }
+}
+
+/// The services of the server, as the daemon tells Wave about them: a `services` frame, always in a POST of its own and beside the
+/// line. Nothing about it ends the line, holds up a byte or a health report.
+pub struct Services {
+    /// Looks at the server and returns the `v` of the frame (see `services_frame.rs`), or nothing when this look is not to be
+    /// passed on. May be slow: it runs commands.
+    pub report: Box<dyn Fn() -> Option<Value> + Send>,
+    /// Called once, the first time Wave refuses the frame (it is then tried only once a day).
+    pub refused: Box<dyn Fn() + Send>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,12 +152,12 @@ pub fn error_code(text: &str) -> Option<String> {
     Some(crate::connect::error_code(&v))
 }
 
-/// One life of the line: connect, hello, serve frames until it ends.
+/// One life of the line: connect, hello, serve frames until it ends. `on_connected` gets the session of the line.
 pub fn run_session<T: Transport>(
     t: &Arc<T>,
     s: &Settings,
     health: &Arc<dyn Fn() -> String + Send + Sync>,
-    on_connected: &dyn Fn(),
+    on_connected: &dyn Fn(&str),
 ) -> End {
     let mut reader = match t.open_stream() {
         Ok(r) => r,
@@ -161,7 +181,7 @@ pub fn run_session<T: Transport>(
             };
         }
     };
-    on_connected();
+    on_connected(&session);
 
     let done = Arc::new(AtomicBool::new(false));
     let abort: Arc<Mutex<Option<End>>> = Arc::new(Mutex::new(None));
@@ -429,6 +449,90 @@ fn upload_loop<T: Transport>(
     }
 }
 
+/// The session of the line that is up right now; `None` between two lines.
+type Line = Mutex<Option<String>>;
+
+fn set_line(line: &Line, session: Option<String>) {
+    *line
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+}
+
+fn current_line(line: &Line) -> Option<String> {
+    line.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Sends the services report: at once when the line is up for the first time, then when its content changed, else at most every
+/// `services_again`. It lives as long as the daemon, so a line that is rebuilt (Wave ends each one after some minutes) does not send
+/// an unchanged report again. It runs on its own thread and posts by itself, never in a request with bytes of a channel or with
+/// health: a slow look or a slow request holds up nothing else, and a failed one is no failure of the line.
+fn services_loop<T: Transport>(
+    t: &T,
+    services: &Services,
+    s: &Settings,
+    line: &Line,
+    over: &AtomicBool,
+) {
+    // the content Wave was last given (without the time of the look), and when
+    let mut last: Option<(Value, Instant)> = None;
+    let mut next = Instant::now();
+    let mut told = false;
+    while !over.load(Ordering::Relaxed) {
+        thread::sleep(s.services_every.min(Duration::from_millis(100)));
+        if Instant::now() < next || current_line(line).is_none() {
+            continue;
+        }
+        let look = (services.report)();
+        next = Instant::now() + s.services_every;
+        let Some(report) = look else {
+            continue;
+        };
+        let mut content = report.clone();
+        if let Some(o) = content.as_object_mut() {
+            o.remove("ts");
+        }
+        if let Some((sent, at)) = &last
+            && *sent == content
+            && at.elapsed() < s.services_again
+        {
+            continue;
+        }
+        // the look took a while: use the line that is up now, and look again for the next one if there is none
+        let Some(session) = current_line(line) else {
+            next = Instant::now();
+            continue;
+        };
+        let body = json!({ "t": "services", "v": report }).to_string() + "\n";
+        match t.post(&session, &body) {
+            Ok(()) => last = Some((content, Instant::now())),
+            // A Wave that does not take this frame (an older one does not know it): quiet for a day, then once more, so that a
+            // Wave that learned it in the meantime gets the report without a restart of the server.
+            Err(TunnelError::Refused(c)) if c == "bad_frame" => {
+                if !told {
+                    (services.refused)();
+                    told = true;
+                }
+                next = Instant::now() + s.services_refused_retry;
+            }
+            // Did not arrive, or the line changed under it: the next look tries again.
+            Err(TunnelError::Network(_)) => {}
+            Err(TunnelError::Refused(c)) if c == "no_stream" => {}
+            // Any other answer: asking again soon does not change it. Even `server_revoked` is left to the stream and to health.
+            Err(TunnelError::Refused(_)) => last = Some((content, Instant::now())),
+        }
+    }
+}
+
+/// Ends the thread of the services report when `run_forever` returns. It is not waited for: a command it runs may take a while.
+struct Over(Arc<AtomicBool>);
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Pause before the next try: doubles up to the maximum, with up to a quarter of random extra.
 pub fn backoff(s: &Settings, failures: u32) -> Duration {
     let base = s
@@ -444,6 +548,7 @@ pub fn run_forever<T: Transport>(
     t: Arc<T>,
     s: &Settings,
     health: Arc<dyn Fn() -> String + Send + Sync>,
+    services: Option<Services>,
     status: &dyn Fn(&str, &str),
     stop: &AtomicBool,
 ) -> End {
@@ -453,13 +558,21 @@ pub fn run_forever<T: Transport>(
     // after that. So the first claim only closes the line; the daemon waits and asks on a new connection, and a line that
     // comes up healthy in between cancels the claim. A real revoke is refused again by the relay at once.
     let claims = AtomicUsize::new(0);
+    let line: Arc<Line> = Arc::new(Mutex::new(None));
+    let over = Over(Arc::new(AtomicBool::new(false)));
+    if let Some(services) = services {
+        let (t, s, line, over) = (t.clone(), s.clone(), line.clone(), over.0.clone());
+        thread::spawn(move || services_loop(&*t, &services, &s, &line, &over));
+    }
     while !stop.load(Ordering::Relaxed) {
         status("connecting", "");
         let started = Instant::now();
-        let end = run_session(&t, s, &health, &|| {
+        let end = run_session(&t, s, &health, &|session| {
+            set_line(&line, Some(session.to_owned()));
             claims.store(0, Ordering::Relaxed);
             status("connected", "");
         });
+        set_line(&line, None);
         match end {
             End::Revoked => {
                 if claims.fetch_add(1, Ordering::Relaxed) + 1 >= 2 {

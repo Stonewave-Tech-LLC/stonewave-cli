@@ -15,6 +15,7 @@ use super::agent_mode;
 use super::dirs::Dirs;
 use super::exec::{Exec, System};
 use super::key::scrub;
+use super::reach::{self, Said};
 use super::spawn::{RealSpawn, Spawn, clean_env};
 use super::station_account::{self, ClaudeAccount, DAY, HOUR, Looked};
 use super::station_run::{self, Caps, Config, Deps, Hold, KeySource, Report, Station};
@@ -43,7 +44,7 @@ Befehle:
 
 Optionen für run:
   --agent <Name>          Der Agent: sein Kurzname oder der Name, den Wave zeigt (Standard: der einzige, der hier verbunden ist)
-  --wave <url>            Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst die, die `agent connect` gemerkt hat)
+  --wave <url>            Adresse der Wave-API (oder STONEWAVE_WAVE_URL); bei einem verbundenen Agenten nur die gemerkte
   --key-env <NAME>        Den Schlüssel des Agenten aus dieser Umgebungsvariable nehmen (zum Beispiel aus dem Befehl eines Geheimnis-Speichers), nie aus einer Datei
   --workdir <Ordner>      Der eigene Ordner des Agenten, der einzige Ort, an dem er lesen und schreiben darf (Standard ~/wave-agents/<Agent>)
   --rooms \"A,B\"           Nur diese Räume bedienen (freiwillig; ohne die Option: jeder Raum, in dem der Agent schreiben darf, auch später
@@ -81,7 +82,7 @@ Commands:
 
 Options for run:
   --agent <name>          The agent: its short name or the name Wave shows (default: the only one connected here)
-  --wave <url>            Address of Wave's API (or STONEWAVE_WAVE_URL; else the one `agent connect` saved)
+  --wave <url>            Address of Wave's API (or STONEWAVE_WAVE_URL); for a connected agent only the recorded one
   --key-env <NAME>        Take the agent's key from this environment variable (for example from a secret-store command), never from a file
   --workdir <folder>      The agent's own folder, the only place it can read and write (default ~/wave-agents/<agent>)
   --rooms \"A,B\"           Serve only these rooms (optional; without it: every room the agent may write in, also ones it is added to
@@ -123,6 +124,7 @@ pub struct Args {
     pub model: Option<String>,
     pub dry_run: bool,
     pub once: bool,
+    pub json: bool,
 }
 
 pub(crate) fn env_name_ok(s: &str) -> bool {
@@ -133,7 +135,15 @@ pub(crate) fn env_name_ok(s: &str) -> bool {
 }
 
 /// The words after `stonewave agent station`, or what is wrong with them in words of `lang`.
+#[cfg(test)]
 pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
+    let a = read(raw, lang)?;
+    check(&a, lang)?;
+    Ok(a)
+}
+
+/// The words and options. Whether they go together is [`check`]'s.
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = raw.iter().cloned();
     while let Some(arg) = it.next() {
@@ -163,8 +173,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         };
         match flag.as_str() {
             "-h" | "--help" | "help" => {
-                a.sub = "help".into();
-                return Ok(a);
+                // help carries nothing else
+                return Ok(Args {
+                    sub: "help".into(),
+                    ..Args::default()
+                });
             }
             "--agent" => {
                 // the short name or the name Wave shows; which agent it is, is looked up where the agents are known
@@ -266,6 +279,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             }
             "--dry-run" => a.dry_run = true,
             "--once" => a.once = true,
+            "--json" => a.json = true,
             s if s.starts_with('-') => {
                 return Err(lang.pick(
                     format!("unbekannte Option {s}"),
@@ -294,6 +308,18 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     if a.sub.is_empty() {
         a.sub = "help".into();
     }
+    Ok(a)
+}
+
+/// Whether the options fit the command.
+pub(crate) fn check(a: &Args, lang: Lang) -> Result<(), String> {
+    // there is no JSON form; it is turned down here, after the command is known
+    if a.json {
+        return Err(lang.pick(
+            "unbekannte Option --json".into(),
+            "unknown option --json".into(),
+        ));
+    }
     if a.sub != "run"
         && (a.dry_run
             || a.once
@@ -308,7 +334,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             format!("these options belong to `run`, not to `{}`", a.sub),
         ));
     }
-    Ok(a)
+    Ok(())
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -499,20 +525,7 @@ fn hold_line(h: Hold, lang: Lang) -> String {
     )
 }
 
-pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    let args = match parse(raw, lang) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!(
-                "stonewave agent station: {e}\n{}",
-                lang.pick(
-                    "Hilfe: `stonewave agent station --help`.",
-                    "Try `stonewave agent station --help`."
-                )
-            );
-            return ExitCode::from(2);
-        }
-    };
+pub(crate) fn run_args(args: Args, lang: Lang) -> ExitCode {
     if args.sub == "help" {
         print!("{}", help(lang));
         return ExitCode::SUCCESS;
@@ -959,18 +972,32 @@ fn run(
     env_get: &dyn Fn(&str) -> Option<String>,
     lang: Lang,
 ) -> Result<ExitCode, String> {
-    let cfg = build_config(args, dirs, env_get, lang)?;
+    let mut cfg = build_config(args, dirs, env_get, lang)?;
     let paths = station_run::paths(dirs, &cfg.agent);
-    let key = if args.dry_run {
+    let stored = matches!(cfg.key, KeySource::File(_));
+    let recorded = dirs.state_file(&cfg.agent).exists();
+    let (key, whose) = match station_run::load_key(&cfg.key, env_get) {
+        Ok(k) => (k, stored.then_some(cfg.agent.as_str())),
         // a dry run needs to know the key exists, not to use it
-        station_run::load_key(&cfg.key, env_get).unwrap_or_else(|_| {
-            super::key::Key::parse("wak_dry-run-placeholder").expect("a valid shape")
-        })
-    } else {
-        station_run::load_key(&cfg.key, env_get)?
+        Err(_) if args.dry_run => (
+            super::key::Key::parse("wak_dry-run-placeholder").expect("a valid shape"),
+            (stored && recorded).then_some(cfg.agent.as_str()),
+        ),
+        Err(e) => return Err(e),
     };
-    let mcp = Account::parse_as("Wave", cfg.mcp_url.trim_end_matches("/mcp"))
-        .map_err(|e| e.to_string())?;
+    // where this key may go (see `reach.rs`); what `build_config` took from the record stands in where nothing was said
+    let env_wave = env_get("STONEWAVE_WAVE_URL").filter(|v| !v.is_empty());
+    let taken = cfg.mcp_url.trim_end_matches("/mcp").to_owned();
+    let said = Said {
+        flag: args
+            .wave
+            .as_deref()
+            .or_else(|| env_wave.is_none().then_some(taken.as_str())),
+        env: env_wave.as_deref(),
+    };
+    let to = reach::reach(Some(dirs), key, whose, said).map_err(|why| why.text(lang))?;
+    let (mcp, key) = (to.wave, to.key);
+    cfg.mcp_url = to.mcp_url;
     let http = Curl {
         allow_plain_http: !mcp.is_https(),
     };

@@ -102,10 +102,8 @@ impl Account {
         {
             return Err(bad("must be just a host, like https://account.example.com"));
         }
-        let host = if let Some(v6) = rest.strip_prefix('[') {
-            v6.split(']').next().unwrap_or("")
-        } else {
-            rest.split(':').next().unwrap_or("")
+        let Some((host, _)) = host_and_port(rest) else {
+            return Err(bad("must be just a host, like https://account.example.com"));
         };
         match scheme {
             "https" => {}
@@ -120,6 +118,31 @@ impl Account {
         Ok(Account {
             base: format!("{scheme}://{rest}"),
         })
+    }
+
+    /// Where a request to this address goes: the scheme, the host in lower case without a closing dot, and the port as a number
+    /// (the scheme's own where none is written).
+    fn target(&self) -> (&str, String, u16) {
+        let (scheme, rest) = self.base.split_once("://").expect("parsed");
+        let (host, port) = host_and_port(rest).expect("parsed");
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let host = host
+            .parse::<std::net::Ipv6Addr>()
+            .map_or(host, |ip| ip.to_string());
+        let own = if scheme == "https" { 443 } else { 80 };
+        (scheme, host, port.unwrap_or(own))
+    }
+
+    /// The same scheme, host and port, however each is written. Every comparison that decides where a secret goes uses this.
+    pub fn same_as(&self, other: &Account) -> bool {
+        self.target() == other.target()
+    }
+
+    /// Whether a sign-in of this account may be handed to `relay`: the built-in account goes with the built-in relay only; another
+    /// account (another environment) says itself which relay it uses.
+    pub fn may_use_relay(&self, relay: &Account) -> bool {
+        let is = |a: &Account, raw: &str| Account::parse(raw).is_ok_and(|b| a.same_as(&b));
+        !is(self, DEFAULT_ACCOUNT) || is(relay, DEFAULT_RELAY)
     }
 
     /// `https://host[:port]`
@@ -147,6 +170,47 @@ impl Account {
     pub fn is_https(&self) -> bool {
         self.base.starts_with("https://")
     }
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`. A port is the digits of a valid number, or nothing after the colon.
+fn host_and_port(rest: &str) -> Option<(&str, Option<u16>)> {
+    let (host, after) = match rest.strip_prefix('[') {
+        Some(v6) => v6.split_once(']')?,
+        None => rest.split_at(rest.find(':').unwrap_or(rest.len())),
+    };
+    let port = match after.strip_prefix(':') {
+        None if after.is_empty() => None,
+        None => return None,
+        Some("") => None,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => Some(p.parse().ok()?),
+        Some(_) => return None,
+    };
+    let named = !host.trim_end_matches('.').is_empty() && !host.contains(['[', ']']);
+    named.then_some((host, port))
+}
+
+/// A URL as the address it goes to and what follows it (without a closing slash, in lower case).
+fn url_parts(url: &str) -> Option<(Account, String)> {
+    let url = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let start = url.find("://")? + 3;
+    let end = url[start..].find('/').map_or(url.len(), |i| start + i);
+    let address = Account::parse_as("Wave", &url[..end]).ok()?;
+    Some((address, url[end..].to_owned()))
+}
+
+/// Whether two URLs lead to the same place (addresses as `Account::same_as` compares them). What cannot be read as an address is
+/// compared as text.
+pub(crate) fn same_url(a: &str, b: &str) -> bool {
+    let plain = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
+    match (url_parts(a), url_parts(b)) {
+        (Some((x, p)), Some((y, q))) => x.same_as(&y) && p == q,
+        _ => plain(a) == plain(b),
+    }
+}
+
+/// Whether `url`, whatever its path, goes to `address`. No, where it cannot be read.
+pub(crate) fn url_goes_to(url: &str, address: &Account) -> bool {
+    url_parts(url).is_some_and(|(a, _)| a.same_as(address))
 }
 
 // ------------------------------------------------------------------ http
@@ -206,6 +270,10 @@ fn curl_config(
     } else {
         "proto = \"=https\"\n"
     });
+    // plain http only ever means this computer: a proxy named in the environment has no business with it
+    if url.starts_with("http://") {
+        c.push_str("noproxy = \"*\"\n");
+    }
     // the headers come first on stdout (only `Retry-After` is read), then the body, then the status line
     c.push_str("dump-header = \"-\"\n");
     c.push_str("write-out = \"\\n%{http_code}\"\n");
@@ -949,6 +1017,81 @@ pub fn wait_for_approval_as(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_built_in_account_goes_with_the_built_in_relay_only() {
+        let at = |a: &str| super::Account::parse(a).unwrap();
+        let (account, relay) = (at(super::DEFAULT_ACCOUNT), at(super::DEFAULT_RELAY));
+        let other = at("http://127.0.0.1:9");
+        assert!(account.may_use_relay(&relay));
+        assert!(!account.may_use_relay(&other));
+        // another account is another environment, with a relay of its own
+        assert!(other.may_use_relay(&other));
+    }
+
+    #[test]
+    fn an_address_is_the_same_however_it_is_written() {
+        let at = |a: &str| super::Account::parse(a).unwrap();
+        let (account, relay) = (at(super::DEFAULT_ACCOUNT), at(super::DEFAULT_RELAY));
+        let other = at("http://127.0.0.1:9");
+        for written in [
+            "https://account.stonewavetech.com:443",
+            "https://account.stonewavetech.com:0443",
+            "https://account.stonewavetech.com:",
+            "https://account.stonewavetech.com.",
+            "https://account.stonewavetech.com.:443",
+            "https://ACCOUNT.StonewaveTech.com/",
+        ] {
+            let a = at(written);
+            assert!(a.same_as(&account) && account.same_as(&a), "{written}");
+            assert!(!a.may_use_relay(&other), "{written}");
+            assert!(a.may_use_relay(&relay), "{written}");
+            let r = at(&written
+                .replace("account.", "relay.")
+                .replace("ACCOUNT.", "RELAY."));
+            assert!(account.may_use_relay(&r), "{written}");
+        }
+        for different in [
+            "https://account.stonewavetech.com:444",
+            "https://account.stonewavetech.com.example",
+            "https://account-stonewavetech.com",
+        ] {
+            assert!(!at(different).same_as(&account), "{different}");
+        }
+        assert!(at("http://localhost").same_as(&at("http://localhost:080")));
+        assert!(at("https://[::1]:443").same_as(&at("https://[0:0:0:0:0:0:0:1]")));
+        for unusable in [
+            "https://:443",
+            "https://.",
+            "https://host:65536",
+            "https://host:4a",
+            "https://host:1:2",
+            "https://[::1]x",
+            "https://host]",
+        ] {
+            assert!(super::Account::parse(unusable).is_err(), "{unusable}");
+        }
+    }
+
+    #[test]
+    fn urls_are_compared_by_where_they_go() {
+        assert!(super::same_url(
+            "https://wave.test/mcp",
+            "https://Wave.test.:0443/mcp/"
+        ));
+        assert!(!super::same_url(
+            "https://wave.test/mcp",
+            "https://wave.test:444/mcp"
+        ));
+        assert!(!super::same_url(
+            "https://wave.test/mcp",
+            "https://a@wave.test/mcp"
+        ));
+        let wave = super::Account::parse("https://wave.test").unwrap();
+        assert!(super::url_goes_to("https://wave.test:443/other", &wave));
+        assert!(!super::url_goes_to("https://elsewhere.test/mcp", &wave));
+        assert!(!super::url_goes_to("nonsense", &wave));
+    }
+
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;

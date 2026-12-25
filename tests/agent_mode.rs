@@ -61,6 +61,24 @@ impl Home {
         )
         .unwrap();
     }
+
+    /// What `agent connect` leaves behind: the key file and the record of where the agent was connected.
+    fn connect(&self, agent: &str, wave: &str) {
+        self.put_key(agent);
+        let id = KEY.split('_').nth(1).unwrap();
+        let record = serde_json::json!({
+            "version": 1, "agent": agent, "agent_name": "Example Agent", "agent_id": id,
+            "team": "ops", "team_name": "Ops", "company": "acme", "engine": "other",
+            "urls": {"wave": wave, "mcp": format!("{wave}/mcp"), "account": "http://127.0.0.1:9"},
+            "created": "2026-01-01T00:00:00Z", "key_expires_at": "2099-01-01T00:00:00Z",
+            "made": {"key_file": "unused"},
+        });
+        std::fs::write(
+            self.config().join(format!("{agent}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+    }
 }
 
 impl Drop for Home {
@@ -240,8 +258,8 @@ fn fleet_with_a_named_agent_reads_its_key_file_and_calls_whoami_then_agents() {
         return;
     }
     let home = Home::new();
-    home.put_key("bot");
     let (addr, server) = wave(3, None, 200);
+    home.connect("bot", &common::loopback(&addr));
     let mut c = home.command();
     c.env("STONEWAVE_WAVE_URL", common::loopback(&addr))
         .args(["fleet", "--agent", "bot", "--json"]);
@@ -277,8 +295,8 @@ fn inside_agent_run_the_program_is_in_agent_mode_on_its_own() {
         return;
     }
     let home = Home::new();
-    home.put_key("bot");
     let (addr, server) = wave(1, None, 200);
+    home.connect("bot", &common::loopback(&addr));
     // `agent run` puts the key into the child's environment; the child is this same program, asked who it is
     let mut c = home.command();
     c.env("STONEWAVE_WAVE_URL", common::loopback(&addr)).args([
@@ -387,6 +405,39 @@ fn people_only_commands_are_refused_before_anything_happens() {
         "{}",
         stderr(&out)
     );
+}
+
+/// `station status` is open to agents and asks `claude` about the account: a program named on the line would be started for them.
+#[test]
+fn station_status_does_not_take_a_program_to_start() {
+    let home = Home::new();
+    home.connect("demo", common::UNREACHABLE);
+    for key in [Some(KEY), None] {
+        let run = |extra: &[&str]| {
+            let mut c = home.command();
+            if let Some(k) = key {
+                c.env("WAVE_AGENT_KEY", k);
+            }
+            c.args(["--lang", "en", "agent", "station", "status"])
+                .args(extra);
+            c.output().unwrap()
+        };
+        let plain = run(&[]);
+        assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+        for extra in [
+            &["--claude", "some-program"][..],
+            &["--claude=some-program"],
+        ] {
+            let out = run(extra);
+            assert_eq!(out.status.code(), Some(2), "{extra:?}: {}", stderr(&out));
+            assert!(
+                stderr(&out).contains("these options belong to `run`, not to `status`"),
+                "{extra:?}: {}",
+                stderr(&out)
+            );
+            assert!(stdout(&out).is_empty(), "{extra:?}: {}", stdout(&out));
+        }
+    }
 }
 
 #[test]
