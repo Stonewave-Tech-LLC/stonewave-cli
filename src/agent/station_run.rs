@@ -1,8 +1,8 @@
 //! The station that runs: it asks Wave's inbox for what is addressed to the agent, and for each room where a person of the company
 //! mentioned it, **continues that room's session** of the engine (Claude Code) with one wake: a fixed text with ids, strict configuration, limits.
 //!
-//! Who wakes it: only a person of the company (author kind `member`, text not of outside origin), never an agent, and only in the rooms it was
-//! told to serve (all rooms it may read if none were named). Everything else is skipped and said with its reason, never with its text.
+//! Who wakes it: only a person of the company (author kind `member`, text not of outside origin), never an agent, and only in rooms the agent may
+//! write in (narrowed to the named ones with `--rooms`). Everything else is skipped and said with its reason, never with its text.
 //!
 //! What it never does: put the text of a message into a prompt, a log or a line; start a run without the limits below; start a second run at the
 //! same time (also not from a second station of the same agent: a lock file); hand the run more of the environment than
@@ -13,13 +13,14 @@
 //!
 //! Slice 1 polls the inbox (every `poll`, 15 s by default). The live line to Wave's doorbell is slice 2.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -29,6 +30,7 @@ use super::engine::KEY_VAR;
 use super::key::{Key, atomic_write, read_key_file, scrub};
 use super::sessions::{RoomSession, Sessions};
 use super::spawn::{Ended, GRACE, RunReq, Spawn, clean_env};
+use super::state::State;
 use crate::connect::{ConnectError, Http};
 
 pub const DEFAULT_POLL: Duration = Duration::from_secs(15);
@@ -38,6 +40,12 @@ const MAX_PAGES: usize = 5;
 const MAX_BASELINE_PAGES: usize = 50;
 /// Entries a woken room is remembered for, so a wake is never repeated for the same entry.
 const DONE_KEEP: usize = 300;
+/// On the very first start at most this many of the newest open mentions are answered.
+const CATCH_UP_MAX: usize = 5;
+/// The very first start reads the inbox to its end; this only stops a Wave that never ends.
+const CATCH_UP_PAGES: usize = 500;
+/// The field of an inbox entry that says when it was written.
+const WRITTEN_AT: &str = "created_at";
 const NOTE: &str = "notes/handover.md";
 
 /// Ids go into a prompt, so they must be plain.
@@ -61,7 +69,7 @@ pub struct Config {
     pub mcp_url: String,
     pub key: KeySource,
     pub workdir: PathBuf,
-    /// Names, short names or ids of the rooms to serve; empty = every room the agent may read.
+    /// Names, short names or ids of the rooms to serve; empty = every room the agent may write in.
     pub rooms: Vec<String>,
     pub poll: Duration,
     pub timeout: Duration,
@@ -190,29 +198,135 @@ fn rpc(
     Ok(data)
 }
 
-/// The rooms the agent may read, as `(id, name)`: what the menu offers when a station is set up. Rooms without a plain id are left out.
-pub fn list_rooms(http: &dyn Http, mcp: &str, key: &Key) -> Result<Vec<(String, String)>, WaveErr> {
-    let d = rpc(http, mcp, key, 1, "rooms", json!({}))?;
-    Ok(d["items"]
+/// A room the agent may write in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoomInfo {
+    id: String,
+    name: String,
+    /// The short name (empty when Wave gives none).
+    key: String,
+}
+
+impl RoomInfo {
+    fn label(&self) -> String {
+        [&self.name, &self.key, &self.id]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !super::key::is_invisible(*c))
+                    .take(80)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// What the `rooms` tool is asked: only the rooms the agent may write in. The inbox also brings mentions from rooms it can only read, and a
+/// run could not answer there.
+fn writable_only() -> Value {
+    json!({ "writable": true })
+}
+
+/// The answer of `rooms`. An entry that does not say the agent may write there is left out, and so is one without a plain id.
+fn writable_rooms(d: &Value) -> Vec<RoomInfo> {
+    d["items"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|r| r["can_write"].as_bool() == Some(true))
         .filter_map(|r| {
             let id = r["id"].as_str().filter(|s| plain_id(s))?;
-            let name = r["name"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| r["key"].as_str())
-                .unwrap_or(id);
-            Some((
-                id.to_owned(),
-                name.chars()
-                    .filter(|c| !super::key::is_invisible(*c))
-                    .take(80)
-                    .collect(),
-            ))
+            let cut = |k: &str| r[k].as_str().unwrap_or("").chars().take(80).collect();
+            Some(RoomInfo {
+                id: id.to_owned(),
+                name: cut("name"),
+                key: cut("key"),
+            })
         })
+        .collect()
+}
+
+/// The rooms the agent may write in, as `(id, name)`: what the menu offers when a station is set up.
+pub fn list_rooms(http: &dyn Http, mcp: &str, key: &Key) -> Result<Vec<(String, String)>, WaveErr> {
+    let d = rpc(http, mcp, key, 1, "rooms", writable_only())?;
+    Ok(writable_rooms(&d)
+        .into_iter()
+        .map(|r| (r.id.clone(), r.label()))
         .collect())
+}
+
+/// A name as it is compared when nothing matches it letter for letter: no capitals, spaces or hyphens.
+fn loose(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{2010}'..='\u{2015}'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// How many letters have to be changed, added or removed to get from one text to the other.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let keep = before + usize::from(x != *y);
+            before = row[j + 1];
+            row[j + 1] = keep.min(row[j] + 1).min(before + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The room one `--rooms` word means: its id, else its exact name or short name, else the name compared loosely, but only when exactly one
+/// room matches that way. A room served by a guess is worse than not starting.
+fn find_room<'r>(rooms: &'r [RoomInfo], want: &str) -> Result<&'r RoomInfo, String> {
+    let w = want.trim();
+    let l = loose(w);
+    let by_id = |r: &RoomInfo| r.id.eq_ignore_ascii_case(w);
+    let exact = |r: &RoomInfo| r.name.trim() == w || (!r.key.is_empty() && r.key.trim() == w);
+    let close = |r: &RoomInfo| !l.is_empty() && (loose(&r.name) == l || loose(&r.key) == l);
+    let tiers: [&dyn Fn(&RoomInfo) -> bool; 3] = [&by_id, &exact, &close];
+    for tier in tiers {
+        let found: Vec<&RoomInfo> = rooms.iter().filter(|r| tier(r)).collect();
+        match found.as_slice() {
+            [] => {}
+            [one] => return Ok(one),
+            many => {
+                let list: Vec<String> = many
+                    .iter()
+                    .take(5)
+                    .map(|r| format!("{} (id {})", r.label(), r.id))
+                    .collect();
+                return Err(format!(
+                    "several rooms match `{}`: {}; name the one you mean by its id",
+                    scrub(w),
+                    list.join(", ")
+                ));
+            }
+        }
+    }
+    let mut near: Vec<(usize, String)> = rooms
+        .iter()
+        .map(|r| {
+            let n = loose(&r.label());
+            let inside = !l.is_empty() && (n.contains(&l) || l.contains(&n));
+            (if inside { 0 } else { distance(&l, &n) }, r.label())
+        })
+        .collect();
+    near.sort();
+    let names: Vec<String> = near.into_iter().take(3).map(|x| x.1).collect();
+    Err(format!(
+        "no room called `{}` that the agent can write in{}",
+        scrub(w),
+        if names.is_empty() {
+            " (it can write in none yet)".to_owned()
+        } else {
+            format!(" (did you mean: {}?)", names.join(", "))
+        }
+    ))
 }
 
 // ------------------------------------------------------------------ who wakes the agent
@@ -270,6 +384,13 @@ pub struct StationState {
     pub runs: Vec<u64>,
     /// Entries already woken for (ids only), so a page that is asked for again does not wake twice.
     pub done: Vec<String>,
+    /// The working folders a station of this agent has used (paths only): `agent disconnect` names them.
+    pub workdirs: Vec<String>,
+    /// Folders that were not there and the station made itself (working folder, `rooms`, room folders, their `notes`): the only things in a
+    /// working folder that `agent disconnect` may remove, and only while they are empty.
+    pub made: Vec<String>,
+    /// Mentions of the last day in rooms the agent may only read, as (entry id, when seen): counted for `station status`, never answered.
+    pub unanswered: Vec<(String, u64)>,
 }
 
 impl StationState {
@@ -295,15 +416,39 @@ impl StationState {
                 .filter(|s| plain_id(s))
                 .map(str::to_owned)
                 .collect(),
+            workdirs: list("workdirs")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            made: list("made")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            unanswered: list("unanswered")
+                .iter()
+                .filter_map(|e| {
+                    let id = e[0].as_str().filter(|s| plain_id(s))?;
+                    Some((id.to_owned(), e[1].as_u64()?))
+                })
+                .collect(),
         }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         atomic_write(
             path,
-            json!({ "next_seq": self.next_seq, "runs": self.runs, "done": self.done })
-                .to_string()
-                .as_bytes(),
+            json!({
+                "next_seq": self.next_seq,
+                "runs": self.runs,
+                "done": self.done,
+                "workdirs": self.workdirs,
+                "made": self.made,
+                "unanswered": self.unanswered,
+            })
+            .to_string()
+            .as_bytes(),
             0o600,
         )
     }
@@ -349,11 +494,9 @@ pub fn paths(dirs: &Dirs, agent: &str) -> Paths {
 
 // ------------------------------------------------------------------ one station per agent
 
-/// A lock file that a running station keeps fresh: a second station for the same agent would share the inbox position and wake twice.
-pub struct Lock {
-    path: PathBuf,
-    stop: Arc<AtomicBool>,
-}
+/// Second line of a lock whose station also keeps the file locked at the system. Such a lock goes away with the process however it ends
+/// (Ctrl-C, a closed window, a kill, a power cut), and a process that later gets the same number does not count as the station.
+const HELD_MARK: &str = "held";
 
 const LOCK_FRESH: Duration = Duration::from_secs(90);
 const LOCK_BEAT: Duration = Duration::from_secs(15);
@@ -388,75 +531,210 @@ pub fn previous_wake_running(child_file: &Path) -> Option<u32> {
     }
 }
 
-/// Whether a station is running for this lock file: its process exists (Linux and macOS), or the file was touched in the last 90 seconds.
-pub fn station_running(lock: &Path) -> bool {
-    let Ok(who) = fs::read_to_string(lock) else {
-        return false;
-    };
-    match who.trim().parse::<u32>() {
-        Ok(p) if cfg!(unix) => pid_alive(p),
-        _ => fs::metadata(lock)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < LOCK_FRESH),
+/// Whether `name`, as the system calls a process, is this program.
+fn is_our_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    let n = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()));
+    n == "stonewave"
+        // Linux cuts the name to 15 letters
+        || own.is_some_and(|o| o == n || (n.len() == 15 && o.starts_with(n)))
+}
+
+/// Whether process `pid` exists and is this program. `None`: the system could not be asked.
+#[cfg(target_os = "linux")]
+fn is_stonewave_process(pid: u32) -> Option<bool> {
+    match fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(name) => Some(is_our_name(&name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && Path::new("/proc/self").exists() => {
+            Some(false)
+        }
+        Err(_) => None,
     }
 }
 
-fn create_lock(path: &Path, pid: &str) -> Result<(), String> {
-    use std::io::Write as _;
-    let mut f = fs::OpenOptions::new()
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_stonewave_process(pid: u32) -> Option<bool> {
+    if !pid_alive(pid) {
+        return Some(false);
+    }
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let name = Path::new(text.trim())
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    Some(is_our_name(&name))
+}
+
+#[cfg(windows)]
+fn is_stonewave_process(pid: u32) -> Option<bool> {
+    let program = crate::update::system_directory()?.join("tasklist.exe");
+    let out = std::process::Command::new(program)
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| tasklist_is_ours(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// `"stonewave.exe","1234",...`; when there is no such process, a sentence in the language of Windows that starts with no quote.
+#[cfg(any(windows, test))]
+fn tasklist_is_ours(text: &str) -> bool {
+    text.lines()
+        .filter_map(|l| l.strip_prefix('"')?.split('"').next())
+        .any(is_our_name)
+}
+
+/// Opens the lock file and locks it at the system. `Ok(None)`: a running station holds it.
+#[cfg(unix)]
+fn open_locked(path: &Path, create: bool) -> std::io::Result<Option<fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    loop {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        // SAFETY: flock on a descriptor that is open for as long as `f` lives.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        // a station that ended may have removed the file between the open and the lock: then this is not the lock any more
+        if fs::metadata(path).is_ok_and(|m| f.metadata().is_ok_and(|n| m.ino() == n.ino())) {
+            return Ok(Some(f));
+        }
+    }
+}
+
+/// Windows: while the station has the file open, nobody else can open it for writing or delete it.
+#[cfg(windows)]
+fn open_locked(path: &Path, create: bool) -> std::io::Result<Option<fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
+        .create(create)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ)
         .open(path)
-        .map_err(|_| "another station for this agent has just started".to_owned())?;
-    f.write_all(pid.as_bytes())
-        .map_err(|e| format!("cannot write the lock file: {}", e.kind()))
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A lock file that no station holds at the system: is one running all the same? A station of an earlier version keeps only its process id
+/// in it; that process must still exist and be this program. Where that cannot be asked, a file touched in the last 90 seconds counts.
+fn left_over_is_running(text: &str, file: &fs::File, probe: &dyn Fn(u32) -> Option<bool>) -> bool {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("").trim();
+    if text.trim().is_empty() || lines.next() == Some(HELD_MARK) {
+        return false;
+    }
+    let fresh = || {
+        file.metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < LOCK_FRESH)
+    };
+    match first.parse::<u32>() {
+        Ok(p) if p == std::process::id() => false,
+        Ok(p) => probe(p).unwrap_or_else(fresh),
+        Err(_) => fresh(),
+    }
+}
+
+/// Whether a station is running for this lock file.
+pub fn station_running(lock: &Path) -> bool {
+    match open_locked(lock, false) {
+        Ok(None) => true,
+        Ok(Some(mut f)) => {
+            let mut text = String::new();
+            let _ = f.read_to_string(&mut text);
+            left_over_is_running(&text, &f, &is_stonewave_process)
+        }
+        Err(_) => false,
+    }
+}
+
+/// A lock file that a running station holds and keeps fresh: a second station for the same agent would share the inbox position and wake twice.
+pub struct Lock {
+    path: PathBuf,
+    file: Option<Arc<fs::File>>,
+    stop: Arc<AtomicBool>,
+    beat: Option<thread::JoinHandle<()>>,
 }
 
 impl Lock {
-    /// The lock file is made in one step that fails if it exists. One that exists blocks while its station is alive (its process id is still
-    /// there on Linux and macOS; elsewhere: its file was touched in the last 90 seconds); otherwise it is replaced.
+    /// Refused while another station of this agent runs; a lock that was left behind is taken over.
     pub fn acquire(path: &Path) -> Result<Lock, String> {
-        let pid = std::process::id().to_string();
-        if create_lock(path, &pid).is_err() {
-            let who = fs::read_to_string(path).unwrap_or_default();
-            let fresh = fs::metadata(path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age < LOCK_FRESH);
-            let alive = match who.trim().parse::<u32>() {
-                Ok(p) if cfg!(unix) => pid_alive(p),
-                _ => fresh,
-            };
-            if alive {
-                return Err(format!(
-                    "another station for this agent is running (process {}); stop it first. If you are sure it is gone, delete {}",
-                    who.trim().chars().take(12).collect::<String>(),
-                    super::dirs::text(path)
-                ));
-            }
-            // nobody keeps it: replace it, in a step that fails if a second new station does the same at the same moment
-            let _ = fs::remove_file(path);
-            create_lock(path, &pid)?;
+        Lock::acquire_with(path, &is_stonewave_process)
+    }
+
+    fn acquire_with(path: &Path, probe: &dyn Fn(u32) -> Option<bool>) -> Result<Lock, String> {
+        let running = |who: &str| {
+            format!(
+                "another station for this agent is running (process {}); stop it first. If you are sure it is gone, delete {}",
+                who.lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(12)
+                    .collect::<String>(),
+                super::dirs::text(path)
+            )
+        };
+        let cannot = |e: std::io::Error| format!("cannot write the lock file: {}", e.kind());
+        let Some(mut f) = open_locked(path, true).map_err(cannot)? else {
+            return Err(running(&fs::read_to_string(path).unwrap_or_default()));
+        };
+        let mut text = String::new();
+        let _ = f.read_to_string(&mut text);
+        if left_over_is_running(&text, &f, probe) {
+            return Err(running(&text));
         }
+        f.set_len(0)
+            .and_then(|()| f.seek(SeekFrom::Start(0)))
+            .and_then(|_| f.write_all(format!("{}\n{HELD_MARK}\n", std::process::id()).as_bytes()))
+            .map_err(cannot)?;
+        let file = Arc::new(f);
         let stop = Arc::new(AtomicBool::new(false));
-        let (p2, s2) = (path.to_path_buf(), stop.clone());
-        thread::spawn(move || {
+        let (f2, s2) = (file.clone(), stop.clone());
+        let beat = thread::spawn(move || {
             let mut waited = Duration::ZERO;
             while !s2.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(250));
                 waited += Duration::from_millis(250);
                 if waited >= LOCK_BEAT {
                     waited = Duration::ZERO;
-                    let _ = atomic_write(&p2, pid.as_bytes(), 0o600);
+                    let _ = f2.set_modified(SystemTime::now());
                 }
             }
         });
         Ok(Lock {
             path: path.to_path_buf(),
+            file: Some(file),
             stop,
+            beat: Some(beat),
         })
     }
 }
@@ -464,7 +742,15 @@ impl Lock {
 impl Drop for Lock {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(b) = self.beat.take() {
+            let _ = b.join();
+        }
+        // Windows deletes only a file that is closed; elsewhere it is removed while it is still held, so nobody takes it in between
+        if cfg!(windows) {
+            drop(self.file.take());
+        }
         let _ = fs::remove_file(&self.path);
+        drop(self.file.take());
     }
 }
 
@@ -478,7 +764,7 @@ fn same_place(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn starts_with_place(path: &Path, prefix: &Path) -> bool {
+pub(super) fn starts_with_place(path: &Path, prefix: &Path) -> bool {
     let (p, q): (Vec<_>, Vec<_>) = (path.components().collect(), prefix.components().collect());
     p.len() >= q.len()
         && p.iter()
@@ -487,7 +773,7 @@ fn starts_with_place(path: &Path, prefix: &Path) -> bool {
 }
 
 /// The real place of a path, or the path itself where it does not exist (yet).
-fn real(p: &Path) -> PathBuf {
+pub(super) fn real(p: &Path) -> PathBuf {
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let mut cur = p.to_path_buf();
     loop {
@@ -747,8 +1033,14 @@ pub struct Station<'a> {
     key: Key,
     pub state: StationState,
     pub sessions: Sessions,
-    /// The ids of the rooms that are served (the names of `Config::rooms` turned into ids once).
+    /// The ids of the rooms that are served now: the rooms the agent may write in, narrowed by `only`.
     pub room_ids: BTreeSet<String>,
+    /// The ids of all rooms the agent may write in, as last listed.
+    writable: BTreeSet<String>,
+    /// The ids of the rooms named with `--rooms` (the names are turned into ids once); none: no restriction.
+    only: Option<BTreeSet<String>>,
+    /// Names of the rooms seen, to say which room came or went.
+    room_names: BTreeMap<String, String>,
     rooms_resolved: bool,
     notes: Vec<String>,
     rpc_id: u64,
@@ -756,7 +1048,11 @@ pub struct Station<'a> {
 
 impl<'a> Station<'a> {
     pub fn new(cfg: Config, deps: Deps<'a>, dirs: Dirs, paths: Paths, key: Key) -> Station<'a> {
-        let state = StationState::load(&paths.state);
+        let mut state = StationState::load(&paths.state);
+        let workdir = super::dirs::text(&cfg.workdir);
+        if !state.workdirs.contains(&workdir) {
+            state.workdirs.push(workdir);
+        }
         let sessions = Sessions::load(&paths.sessions);
         Station {
             cfg,
@@ -767,6 +1063,9 @@ impl<'a> Station<'a> {
             state,
             sessions,
             room_ids: BTreeSet::new(),
+            writable: BTreeSet::new(),
+            only: None,
+            room_names: BTreeMap::new(),
             rooms_resolved: false,
             notes: Vec::new(),
             rpc_id: 0,
@@ -790,80 +1089,79 @@ impl<'a> Station<'a> {
         let _ = self.state.save(&self.paths.state);
     }
 
-    /// Turns the rooms the person named (a name, a short name or an id) into ids, once. A name that matches no room the agent can read, or more than
-    /// one, is refused: serving a room by a guess is worse than not starting.
-    fn resolve_rooms(&mut self) -> Result<(), RoomsErr> {
-        if self.cfg.rooms.is_empty() {
-            return Err(RoomsErr::Fatal(
-                "no rooms to serve: name them with --rooms (a station that answers in every room it can read is not the default)".into(),
-            ));
+    /// Notes a folder the station has just made.
+    fn note_made(&mut self, dir: &Path) {
+        let dir = super::dirs::text(dir);
+        if !self.state.made.contains(&dir) {
+            self.state.made.push(dir);
         }
-        let d = match self.call("rooms", json!({})) {
+    }
+
+    /// Writes down right away what `prepare` made, so it is known even if the station ends before its first look at Wave. For the holder of the
+    /// lock only.
+    pub fn keep_made(&self) {
+        if !self.state.made.is_empty() {
+            self.save_state();
+        }
+    }
+
+    /// The first look at the rooms: the names of `--rooms` become ids, once. Without `--rooms` every room the agent may write in is served.
+    fn resolve_rooms(&mut self) -> Result<(), RoomsErr> {
+        let d = match self.call("rooms", writable_only()) {
             Ok(d) => d,
             Err(WaveErr::Key(m)) => return Err(RoomsErr::Fatal(m)),
             Err(WaveErr::Later(m, secs)) => return Err(RoomsErr::Wait(m, secs)),
             Err(WaveErr::Other(m)) => return Err(RoomsErr::Wait(m, None)),
         };
-        let rooms: Vec<(String, String, String)> = d["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| {
-                let id = r["id"].as_str().filter(|s| plain_id(s))?;
-                let name = r["name"].as_str().unwrap_or("");
-                let key = r["key"].as_str().unwrap_or("");
-                Some((
-                    id.to_owned(),
-                    name.chars().take(80).collect(),
-                    key.chars().take(80).collect(),
-                ))
-            })
+        let rooms = writable_rooms(&d);
+        if !self.cfg.rooms.is_empty() {
+            let mut ids = BTreeSet::new();
+            for want in &self.cfg.rooms {
+                ids.insert(find_room(&rooms, want).map_err(RoomsErr::Fatal)?.id.clone());
+            }
+            self.only = Some(ids);
+        }
+        self.take_rooms(&rooms);
+        if self.room_ids.is_empty() {
+            self.notes.push(
+                "the agent may not write in any room yet; it is woken as soon as it is added to one"
+                    .into(),
+            );
+        }
+        self.rooms_resolved = true;
+        Ok(())
+    }
+
+    /// Sets the served rooms from what Wave lists now, and says which room came or went.
+    fn take_rooms(&mut self, rooms: &[RoomInfo]) {
+        self.writable = rooms.iter().map(|r| r.id.clone()).collect();
+        let served: Vec<&RoomInfo> = rooms
+            .iter()
+            .filter(|r| self.only.as_ref().is_none_or(|o| o.contains(&r.id)))
             .collect();
-        let mut ids = BTreeSet::new();
-        for want in self.cfg.rooms.clone() {
-            let w = want.trim();
-            let by_id: Vec<&(String, String, String)> = rooms
-                .iter()
-                .filter(|r| r.0.eq_ignore_ascii_case(w))
-                .collect();
-            let found: Vec<&(String, String, String)> = if by_id.is_empty() {
-                rooms
-                    .iter()
-                    .filter(|r| {
-                        r.1.trim().eq_ignore_ascii_case(w)
-                            || (!r.2.is_empty() && r.2.trim().eq_ignore_ascii_case(w))
-                    })
-                    .collect()
-            } else {
-                by_id
-            };
-            match found.as_slice() {
-                [one] => {
-                    self.notes.push(format!(
-                        "serving room {} ({})",
-                        if one.1.is_empty() { &one.2 } else { &one.1 },
-                        one.0.chars().take(8).collect::<String>()
-                    ));
-                    ids.insert(one.0.clone());
-                }
-                [] => {
-                    let known: Vec<&str> = rooms.iter().map(|r| r.1.as_str()).take(20).collect();
-                    return Err(RoomsErr::Fatal(format!(
-                        "no room called `{}` that the agent can read (it can read: {})",
-                        scrub(w),
-                        known.join(", ")
-                    )));
-                }
-                _ => {
-                    return Err(RoomsErr::Fatal(format!(
-                        "several rooms are called `{}`: name the one you mean by its id",
-                        scrub(w)
-                    )));
-                }
+        let now: BTreeSet<String> = served.iter().map(|r| r.id.clone()).collect();
+        let short = |id: &str| id.chars().take(8).collect::<String>();
+        for r in &served {
+            self.room_names.insert(r.id.clone(), r.label());
+            if !self.room_ids.contains(&r.id) {
+                self.notes
+                    .push(format!("serving room {} ({})", r.label(), short(&r.id)));
             }
         }
-        self.room_ids = ids;
-        self.rooms_resolved = true;
+        for id in self.room_ids.difference(&now) {
+            self.notes.push(format!(
+                "no longer serving room {} ({}): the agent may not write there any more",
+                self.room_names.get(id).map_or("?", String::as_str),
+                short(id)
+            ));
+        }
+        self.room_ids = now;
+    }
+
+    /// Asks Wave again which rooms the agent may write in: it may have been added to one, or removed from one, since the last look.
+    fn refresh_rooms(&mut self) -> Result<(), WaveErr> {
+        let d = self.call("rooms", writable_only())?;
+        self.take_rooms(&writable_rooms(&d));
         Ok(())
     }
 
@@ -968,7 +1266,11 @@ impl<'a> Station<'a> {
         self.state.runs.retain(|t| now.saturating_sub(*t) < 86_400);
         self.state.runs.push(now);
         self.save_state();
-        let out = self.deps.spawn.run(&req, self.deps.stop);
+        let mut out = self.deps.spawn.run(&req, self.deps.stop);
+        // Windows gives Ctrl-C to the run as well: it may end before the station has seen the stop. Such a run was stopped, it did not fail.
+        if self.deps.stop.load(Ordering::SeqCst) && !matches!(out.ended, Ended::Exited(Some(0))) {
+            out.ended = Ended::Stopped;
+        }
         let verdict = claude::parse_verdict(&out.stdout, &out.stderr);
         let usage_error =
             verdict.is_none() && matches!(out.ended, Ended::Exited(Some(c)) if c != 0) && {
@@ -1000,7 +1302,10 @@ impl<'a> Station<'a> {
         }
         let note = dir.join(NOTE);
         let _ = fs::remove_file(&note);
-        let _ = fs::create_dir_all(dir.join("notes"));
+        let notes = dir.join("notes");
+        if fs::symlink_metadata(&notes).is_err() && fs::create_dir_all(&notes).is_ok() {
+            self.note_made(&notes);
+        }
         let prompt = format!("{} The file: {NOTE}", claude::HANDOVER_PROMPT);
         let ran = self
             .run_once(room, dir, &prompt, s.session.as_deref())
@@ -1049,12 +1354,25 @@ impl<'a> Station<'a> {
             KeySource::Env(_) => None,
         };
         // a folder that is not acceptable (a link that leads out, say) stops THIS room, not the whole station
-        if check_workdir(&self.cfg.workdir, &self.dirs, key_file.as_deref()).is_err() {
+        let work = self.cfg.workdir.clone();
+        let new_work = fs::symlink_metadata(&work).is_err();
+        if check_workdir(&work, &self.dirs, key_file.as_deref()).is_err() {
             return Ok(Outcome::FolderRefused);
         }
+        if new_work {
+            self.note_made(&work);
+        }
         let dir = self.room_dir(room);
+        let around = work.join("rooms");
+        let new: Vec<&Path> = [around.as_path(), dir.as_path()]
+            .into_iter()
+            .filter(|d| fs::symlink_metadata(d).is_err())
+            .collect();
         fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create the room folder: {}", e.kind()))?;
+        for d in new {
+            self.note_made(d);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1161,33 +1479,22 @@ impl<'a> Station<'a> {
                 }
             }
         }
+        if self.state.next_seq.is_none()
+            && let Some(connected) = self.connected_at()
+        {
+            self.catch_up(connected, &mut rep);
+            return rep;
+        }
         let mut pages = 0;
         loop {
             let baseline = self.state.next_seq.is_none();
             let since = self.state.next_seq.unwrap_or(0);
-            let data = match self.call("inbox", json!({ "since_seq": since, "limit": PAGE })) {
-                Ok(d) => d,
-                Err(WaveErr::Key(m)) => {
-                    rep.fatal = Some(m);
-                    return rep;
-                }
-                Err(WaveErr::Later(m, secs)) => {
-                    rep.waiting = Some(m);
-                    rep.backoff = true;
-                    rep.wait_secs = secs;
-                    return rep;
-                }
-                Err(WaveErr::Other(m)) => {
-                    rep.waiting = Some(m);
-                    rep.backoff = true;
-                    return rep;
-                }
+            let Some((items, next)) = self.inbox_page(since, &mut rep) else {
+                return rep;
             };
-            let items: Vec<Value> = data["items"].as_array().cloned().unwrap_or_default();
-            let next = data["next_seq"].as_u64().unwrap_or(since).max(since);
             let full = (items.len() as u64) >= PAGE;
             if baseline {
-                // the first start: what is old stays old; nothing is woken for it
+                // a first start that does not know when the agent was connected: what is old stays old; nothing is woken for it
                 self.state.next_seq = Some(next);
                 self.save_state();
                 pages += 1;
@@ -1196,88 +1503,7 @@ impl<'a> Station<'a> {
                 }
                 continue;
             }
-            // who is woken, room by room in the order of the first entry
-            let mut order: Vec<String> = Vec::new();
-            let mut by_room: BTreeMap<String, (Vec<String>, u64)> = BTreeMap::new();
-            for it in &items {
-                match classify(it, &self.room_ids) {
-                    Verdict2::Skip(why) => rep.skipped.push(why),
-                    Verdict2::Wake { room, entry } => {
-                        if self.state.done.contains(&entry) {
-                            continue;
-                        }
-                        let seq = it["seq"].as_u64().unwrap_or(next);
-                        let e = by_room.entry(room.clone()).or_insert_with(|| {
-                            order.push(room.clone());
-                            (Vec::new(), seq)
-                        });
-                        e.0.push(entry);
-                    }
-                }
-            }
-            let mut cursor = next;
-            for room in order {
-                let (entries, first_seq) = by_room.remove(&room).unwrap_or_default();
-                let held = first_seq.saturating_sub(1).max(since);
-                if self.deps.stop.load(Ordering::SeqCst) {
-                    rep.waiting = Some("stopping".into());
-                    cursor = held;
-                    break;
-                }
-                if let Some(why) = self.limit_hit((self.deps.now)()) {
-                    rep.waiting = Some(why);
-                    cursor = held;
-                    break;
-                }
-                match self.wake_room(&room, &entries) {
-                    Ok(Outcome::Login) => {
-                        rep.fatal = Some("Claude Code is not logged in for this user (or its login ran out); log in once with `claude auth login`".into());
-                        cursor = held;
-                        break;
-                    }
-                    Ok(Outcome::TooOld) => {
-                        rep.fatal = Some(format!(
-                            "this Claude Code does not know a flag the station needs; the station needs Claude Code {}.{}.{} or newer",
-                            claude::MIN_VERSION.0,
-                            claude::MIN_VERSION.1,
-                            claude::MIN_VERSION.2
-                        ));
-                        cursor = held;
-                        break;
-                    }
-                    Ok(Outcome::Stopped) => {
-                        rep.waiting = Some("stopping".into());
-                        cursor = held;
-                        break;
-                    }
-                    Ok(o) => {
-                        if matches!(
-                            o,
-                            Outcome::Timeout
-                                | Outcome::Failed
-                                | Outcome::NotStarted
-                                | Outcome::FolderRefused
-                        ) {
-                            let why = match o {
-                                Outcome::Timeout => "time limit",
-                                Outcome::NotStarted => "the engine could not be started",
-                                Outcome::FolderRefused => {
-                                    "the working folder is not acceptable: ask whoever set the station up"
-                                }
-                                _ => "the engine ended with an error",
-                            };
-                            self.post_failure(&room, why);
-                        }
-                        self.state.remember(&entries);
-                        rep.woke.push((room.clone(), o.word().to_owned()));
-                    }
-                    Err(m) => {
-                        rep.fatal = Some(m);
-                        cursor = held;
-                        break;
-                    }
-                }
-            }
+            let cursor = self.wake_for(&items, since, next, &mut rep);
             self.state.next_seq = Some(cursor);
             self.save_state();
             pages += 1;
@@ -1285,6 +1511,251 @@ impl<'a> Station<'a> {
                 return rep;
             }
         }
+    }
+
+    /// Notes in the report why Wave could not be used.
+    fn wave_trouble(e: WaveErr, rep: &mut Report) {
+        match e {
+            WaveErr::Key(m) => rep.fatal = Some(m),
+            WaveErr::Later(m, secs) => {
+                rep.waiting = Some(m);
+                rep.backoff = true;
+                rep.wait_secs = secs;
+            }
+            WaveErr::Other(m) => {
+                rep.waiting = Some(m);
+                rep.backoff = true;
+            }
+        }
+    }
+
+    /// One page of the inbox after `since`, with the number to go on from. `None`: said in the report.
+    fn inbox_page(&mut self, since: u64, rep: &mut Report) -> Option<(Vec<Value>, u64)> {
+        match self.call("inbox", json!({ "since_seq": since, "limit": PAGE })) {
+            Ok(d) => {
+                let items = d["items"].as_array().cloned().unwrap_or_default();
+                let next = d["next_seq"].as_u64().unwrap_or(since).max(since);
+                Some((items, next))
+            }
+            Err(e) => {
+                Self::wave_trouble(e, rep);
+                None
+            }
+        }
+    }
+
+    /// A person's mention in a room the agent may only read wakes nobody, since no answer could be posted there. It is counted for
+    /// `station status` (once per entry). True when `it` is such a mention.
+    fn note_read_only(&mut self, it: &Value) -> bool {
+        let its_room: BTreeSet<String> = it["room_id"]
+            .as_str()
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let Verdict2::Wake { room, entry } = classify(it, &its_room) else {
+            return false;
+        };
+        if self.writable.contains(&room) {
+            return false;
+        }
+        let now = (self.deps.now)();
+        let done = self.state.done.contains(&entry);
+        let seen = &mut self.state.unanswered;
+        seen.retain(|(_, t)| now.saturating_sub(*t) < 86_400);
+        if !done && !seen.iter().any(|(id, _)| *id == entry) {
+            seen.push((entry, now));
+            if seen.len() > DONE_KEEP {
+                seen.remove(0);
+            }
+        }
+        true
+    }
+
+    /// Wakes the rooms these entries call for, one wake per room, and says where to go on from: `next`, or a place before the first entry
+    /// that is still to be answered.
+    fn wake_for(&mut self, items: &[Value], since: u64, next: u64, rep: &mut Report) -> u64 {
+        // a person wrote something not yet answered: see which rooms the agent may write in right now
+        let someone_waits = items.iter().any(|it| {
+            let room: BTreeSet<String> = it["room_id"].as_str().map(str::to_owned).into_iter().collect();
+            matches!(classify(it, &room), Verdict2::Wake { entry, .. } if !self.state.done.contains(&entry))
+        });
+        if someone_waits {
+            let asked = self.refresh_rooms();
+            rep.notes.append(&mut self.notes);
+            if let Err(e) = asked {
+                Self::wave_trouble(e, rep);
+                return since;
+            }
+        }
+        // who is woken, room by room in the order of the first entry
+        let mut order: Vec<String> = Vec::new();
+        let mut by_room: BTreeMap<String, (Vec<String>, u64)> = BTreeMap::new();
+        for it in items {
+            match classify(it, &self.room_ids) {
+                Verdict2::Skip(why) => rep.skipped.push(if self.note_read_only(it) {
+                    "a room the agent may not write in"
+                } else {
+                    why
+                }),
+                Verdict2::Wake { room, entry } => {
+                    if self.state.done.contains(&entry) {
+                        continue;
+                    }
+                    let seq = it["seq"].as_u64().unwrap_or(next);
+                    let e = by_room.entry(room.clone()).or_insert_with(|| {
+                        order.push(room.clone());
+                        (Vec::new(), seq)
+                    });
+                    e.0.push(entry);
+                }
+            }
+        }
+        let mut cursor = next;
+        for room in order {
+            let (entries, first_seq) = by_room.remove(&room).unwrap_or_default();
+            let held = first_seq.saturating_sub(1).max(since);
+            if self.deps.stop.load(Ordering::SeqCst) {
+                rep.waiting = Some("stopping".into());
+                cursor = held;
+                break;
+            }
+            if let Some(why) = self.limit_hit((self.deps.now)()) {
+                rep.waiting = Some(why);
+                cursor = held;
+                break;
+            }
+            match self.wake_room(&room, &entries) {
+                Ok(Outcome::Login) => {
+                    rep.fatal = Some("Claude Code is not logged in for this user (or its login ran out); log in once with `claude auth login`".into());
+                    cursor = held;
+                    break;
+                }
+                Ok(Outcome::TooOld) => {
+                    rep.fatal = Some(format!(
+                        "this Claude Code does not know a flag the station needs; the station needs Claude Code {}.{}.{} or newer",
+                        claude::MIN_VERSION.0,
+                        claude::MIN_VERSION.1,
+                        claude::MIN_VERSION.2
+                    ));
+                    cursor = held;
+                    break;
+                }
+                Ok(Outcome::Stopped) => {
+                    rep.waiting = Some("stopping".into());
+                    cursor = held;
+                    break;
+                }
+                Ok(o) => {
+                    if matches!(
+                        o,
+                        Outcome::Timeout
+                            | Outcome::Failed
+                            | Outcome::NotStarted
+                            | Outcome::FolderRefused
+                    ) {
+                        let why = match o {
+                            Outcome::Timeout => "time limit",
+                            Outcome::NotStarted => "the engine could not be started",
+                            Outcome::FolderRefused => {
+                                "the working folder is not acceptable: ask whoever set the station up"
+                            }
+                            _ => "the engine ended with an error",
+                        };
+                        self.post_failure(&room, why);
+                    }
+                    self.state.remember(&entries);
+                    rep.woke.push((room.clone(), o.word().to_owned()));
+                }
+                Err(m) => {
+                    rep.fatal = Some(m);
+                    cursor = held;
+                    break;
+                }
+            }
+        }
+        cursor
+    }
+
+    /// When `agent connect` connected this agent on this computer (none for an agent that only has its key in the environment).
+    fn connected_at(&self) -> Option<i64> {
+        let st = State::load(&self.dirs.state_file(&self.cfg.agent)).ok()?;
+        super::timefmt::parse_iso(&st.created)
+    }
+
+    /// The very first start: what was written to the agent since it was connected, and not marked as handled, is answered now; the newest
+    /// [`CATCH_UP_MAX`] of it, in one wake per room. What is older than the connection stays unanswered. If Wave cannot be asked, nothing is
+    /// noted and the next look does this again.
+    fn catch_up(&mut self, connected: i64, rep: &mut Report) {
+        // Wave's own bookmark for this agent: what stands before it has been marked as handled
+        let start = match self.call("new_since", json!({})) {
+            Ok(d) => d["since_seq"]
+                .as_u64()
+                .or_else(|| d["since_seq"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0),
+            Err(WaveErr::Other(_)) => 0,
+            Err(e) => return Self::wave_trouble(e, rep),
+        };
+        let mut open: VecDeque<Value> = VecDeque::new();
+        let (mut since, mut pages) = (start, 0);
+        let (mut more, mut undated) = (0usize, 0usize);
+        loop {
+            let Some((items, next)) = self.inbox_page(since, rep) else {
+                return;
+            };
+            let full = (items.len() as u64) >= PAGE;
+            for it in items {
+                let at = it[WRITTEN_AT].as_str().and_then(super::timefmt::parse_iso);
+                if !matches!(classify(&it, &self.room_ids), Verdict2::Wake { .. }) {
+                    if at.is_some_and(|t| t >= connected) {
+                        self.note_read_only(&it);
+                    }
+                    continue;
+                }
+                match at {
+                    Some(t) if t >= connected => {
+                        open.push_back(it);
+                        if open.len() > CATCH_UP_MAX {
+                            open.pop_front();
+                            more += 1;
+                        }
+                    }
+                    Some(_) => {}
+                    None => undated += 1,
+                }
+            }
+            pages += 1;
+            let done = !full || next == since || pages >= CATCH_UP_PAGES;
+            since = next;
+            if done {
+                break;
+            }
+        }
+        if !open.is_empty() {
+            rep.notes.push(format!(
+                "first start: answering {} mention(s) written since this agent was connected",
+                open.len()
+            ));
+        }
+        if more > 0 {
+            rep.notes.push(format!(
+                "first start: {more} older mention(s) are not answered (at most {CATCH_UP_MAX} are); mention the agent again"
+            ));
+        }
+        if undated > 0 {
+            rep.notes.push(format!(
+                "first start: {undated} mention(s) do not say when they were written and are not answered; mention the agent again"
+            ));
+        }
+        let open: Vec<Value> = open.into();
+        // a mention that has to wait is asked for again from right before it, never from further back: what is older stays unanswered
+        let floor = open.first().map_or(start, |it| {
+            it["seq"]
+                .as_u64()
+                .map_or(since, |seq| seq.saturating_sub(1).max(start))
+        });
+        let cursor = self.wake_for(&open, floor, since, rep);
+        self.state.next_seq = Some(cursor);
+        self.save_state();
     }
 
     /// Whether a wake can be planned at all (Claude Code is found, the settings are valid): what `--dry-run` shows before it says anything else.
@@ -1319,7 +1790,7 @@ impl<'a> Station<'a> {
         o.push_str(&format!(
             "rooms        {}\n",
             if self.cfg.rooms.is_empty() {
-                "every room the agent may read".to_owned()
+                "every room the agent may write in, also ones it is added to later".to_owned()
             } else {
                 self.cfg.rooms.join(", ")
             }
@@ -1381,7 +1852,7 @@ fn shell_words(program: &Path, args: &[String]) -> String {
 }
 
 /// Sets the paths and the MCP file up and checks the folder. Called before the first cycle.
-pub fn prepare(st: &Station<'_>) -> Result<Vec<String>, String> {
+pub fn prepare(st: &mut Station<'_>) -> Result<Vec<String>, String> {
     fs::create_dir_all(&st.dirs.state).map_err(|e| {
         format!(
             "cannot create {}: {}",
@@ -1393,7 +1864,12 @@ pub fn prepare(st: &Station<'_>) -> Result<Vec<String>, String> {
         KeySource::File(p) => Some(p.as_path()),
         KeySource::Env(_) => None,
     };
+    let new_work = fs::symlink_metadata(&st.cfg.workdir).is_err();
     let warnings = check_workdir(&st.cfg.workdir, &st.dirs, key_file)?;
+    if new_work {
+        let work = st.cfg.workdir.clone();
+        st.note_made(&work);
+    }
     st.write_mcp_file()
         .map_err(|e| format!("cannot write the MCP file: {}", e.kind()))?;
     Ok(warnings)

@@ -206,6 +206,95 @@ pub fn schtasks_create_args(task: &str, xml_file: &str) -> Vec<String> {
     ]
 }
 
+// ------------------------------------------------------------------ reading a definition back
+
+/// What the definition of a wake service (unit, plist, wrapper) says it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// The program it starts (Node.js), by its full path.
+    pub program: PathBuf,
+    /// The folders of a PATH the definition sets itself; empty when it sets none.
+    pub path: Vec<PathBuf>,
+}
+
+/// Reads a definition of the kind this program writes. `None`: it does not say which program it starts.
+pub fn definition(kind: &str, text: &str) -> Option<Definition> {
+    let (program, path, separator) = match kind {
+        "systemd" => {
+            let program =
+                systemd_first_word(text.lines().find_map(|l| l.strip_prefix("ExecStart="))?);
+            let path = text.lines().find_map(|l| {
+                let v = l.strip_prefix("Environment=")?.trim();
+                v.trim_start_matches('"')
+                    .strip_prefix("PATH=")
+                    .map(|p| p.trim_end_matches('"').to_owned())
+            });
+            (program, path, ':')
+        }
+        "launchd" => {
+            let string_after = |mark: &str| {
+                let rest = text.split_once(mark)?.1;
+                let v = rest.split_once("<string>")?.1.split_once("</string>")?.0;
+                Some(xml_unescape(v))
+            };
+            (
+                string_after("<key>ProgramArguments</key>")?,
+                string_after("<key>PATH</key>"),
+                ':',
+            )
+        }
+        "schtasks" => {
+            let value = |name: &str| {
+                let v = text
+                    .lines()
+                    .find_map(|l| l.trim_start_matches('\u{feff}').trim().strip_prefix(name))?;
+                Some(v.strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'"))
+            };
+            (value("$node = ")?, value("$env:PATH = "), ';')
+        }
+        _ => return None,
+    };
+    let program = PathBuf::from(program);
+    program.has_root().then(|| Definition {
+        program,
+        path: path
+            .iter()
+            .flat_map(|p| p.split(separator))
+            .map(PathBuf::from)
+            .filter(|p| p.has_root())
+            .collect(),
+    })
+}
+
+/// The first word of an `ExecStart=` line, the way [`systemd_exec_word`] writes it.
+fn systemd_first_word(line: &str) -> String {
+    let line = line.trim();
+    let word = match line.strip_prefix('"') {
+        Some(quoted) => {
+            let mut word = String::new();
+            let mut chars = quoted.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => word.extend(chars.next()),
+                    c => word.push(c),
+                }
+            }
+            word
+        }
+        None => line.split_whitespace().next().unwrap_or("").to_owned(),
+    };
+    word.replace("%%", "%").replace("$$", "$")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 // ------------------------------------------------------------------ helpers
 
 /// `v18.19.0` -> 18.
@@ -772,6 +861,31 @@ mod tests {
     use super::super::exec::fake::{Fake, failed as fail_out};
     use super::super::key::testdir::TempDir;
     use super::*;
+
+    #[test]
+    fn the_program_is_read_back_from_each_kind_of_definition() {
+        let node = if cfg!(windows) {
+            "C:\\a $b%c's & d\\node.exe"
+        } else {
+            "/opt/a $b%c's & d/node"
+        };
+        let u = unit(node, "/s.mjs", "/l.log", "/k.key");
+        let wrapper = winproc::wrapper_script(&u, "/p.json");
+        for (kind, text) in [
+            ("systemd", systemd_unit(&u)),
+            ("launchd", launchd_plist(&u)),
+            ("schtasks", wrapper),
+        ] {
+            let d = definition(kind, &text).unwrap();
+            assert_eq!(d.program, PathBuf::from(node), "{kind}");
+            assert!(d.path.is_empty(), "{kind}: it sets no PATH");
+        }
+        let with_path = "ExecStart=/usr/bin/node x\nEnvironment=\"PATH=/opt/a:/opt/b\"\n";
+        let d = definition("systemd", with_path).unwrap();
+        assert_eq!(d.path.len(), 2);
+        assert_eq!(definition("systemd", "[Service]\n"), None);
+        assert_eq!(definition("other", with_path), None);
+    }
 
     fn unit<'a>(node: &'a str, script: &'a str, log: &'a str, key: &'a str) -> Unit<'a> {
         Unit {

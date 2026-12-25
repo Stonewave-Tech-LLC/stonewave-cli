@@ -37,11 +37,12 @@ Befehle:
   status     Die Sitzungen, die Weckrufe des letzten Tages und ob pausiert ist zeigen
 
 Optionen für run:
-  --agent <Name>          Der Agent (Standard: der einzige, der hier verbunden ist)
+  --agent <Name>          Der Agent: sein Kurzname oder der Name, den Wave zeigt (Standard: der einzige, der hier verbunden ist)
   --wave <url>            Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst die, die `agent connect` gemerkt hat)
   --key-env <NAME>        Den Schlüssel des Agenten aus dieser Umgebungsvariable nehmen (zum Beispiel aus dem Befehl eines Geheimnis-Speichers), nie aus einer Datei
   --workdir <Ordner>      Der eigene Ordner des Agenten, der einzige Ort, an dem er lesen und schreiben darf (Standard ~/wave-agents/<Agent>)
-  --rooms \"A,B\"           Die Räume, die bedient werden (nötig; Namen, Kurznamen oder Ids; die Namen werden einmal beim Start zu Ids)
+  --rooms \"A,B\"           Nur diese Räume bedienen (freiwillig; ohne die Option: jeder Raum, in dem der Agent schreiben darf, auch später
+                          dazugekommene). Namen, Kurznamen oder Ids; Groß/klein, Leerzeichen und Bindestriche zählen nicht
   --poll-secs <n>         Sekunden zwischen zwei Blicken in den Posteingang (Standard 15)
   --timeout-min <n>       Minuten, die ein Weckruf höchstens dauern darf (Standard 20)
   --max-turns <n>         Züge, die ein Weckruf höchstens machen darf (Standard 40)
@@ -70,11 +71,12 @@ Commands:
   status     Show the sessions, the wakes of the last day and whether it is paused
 
 Options for run:
-  --agent <name>          The agent (default: the only one connected here)
+  --agent <name>          The agent: its short name or the name Wave shows (default: the only one connected here)
   --wave <url>            Address of Wave's API (or STONEWAVE_WAVE_URL; else the one `agent connect` saved)
   --key-env <NAME>        Take the agent's key from this environment variable (for example from a secret-store command), never from a file
   --workdir <folder>      The agent's own folder, the only place it can read and write (default ~/wave-agents/<agent>)
-  --rooms \"A,B\"           The rooms to serve (required; names, short names or ids; the names become ids once, at the start)
+  --rooms \"A,B\"           Serve only these rooms (optional; without it: every room the agent may write in, also ones it is added to
+                          later). Names, short names or ids; capitals, spaces and hyphens do not matter
   --poll-secs <n>         Seconds between looks at the inbox (default 15)
   --timeout-min <n>       Minutes one wake may take (default 20)
   --max-turns <n>         Turns one wake may take (default 40)
@@ -153,13 +155,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 return Ok(a);
             }
             "--agent" => {
+                // the short name or the name Wave shows; which agent it is, is looked up where the agents are known
                 let v = value("--agent")?;
-                if !crate::connect::is_agent_slug(&v) {
+                if v.chars().count() > 120 || v.chars().any(char::is_control) {
                     return Err(lang
-                        .pick(
-                            "--agent: Ein Agentenname besteht aus Kleinbuchstaben, Ziffern und Bindestrichen",
-                            "--agent: an agent name has lower case letters, digits and dashes",
-                        )
+                        .pick("--agent: ein Agentenname", "--agent: an agent name")
                         .into());
                 }
                 a.agent = Some(v);
@@ -301,6 +301,24 @@ extern "C" fn on_signal(_: i32) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+#[cfg(windows)]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_console_event(kind: u32) -> i32 {
+    // CTRL_C_EVENT = 0 and CTRL_BREAK_EVENT = 1: handled here, so the station ends in order; closing the window keeps its normal course
+    if kind > 1 {
+        return 0;
+    }
+    STOP.store(true, Ordering::SeqCst);
+    1
+}
+
 /// While the station runs, Ctrl-C and SIGTERM only ask it to stop (a wake that is going is ended too); afterwards the signals work as before,
 /// so the menu can be left with Ctrl-C again.
 struct Signals;
@@ -315,6 +333,11 @@ impl Signals {
                 libc::signal(libc::SIGTERM, on_signal as extern "C" fn(i32) as usize);
             }
         }
+        #[cfg(windows)]
+        // SAFETY: the handler only stores into an atomic.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_console_event), 1);
+        }
         Signals
     }
 }
@@ -328,6 +351,11 @@ impl Drop for Signals {
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGTERM, libc::SIG_DFL);
             }
+        }
+        #[cfg(windows)]
+        // SAFETY: removes the handler added in `install`.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_console_event), 0);
         }
     }
 }
@@ -443,10 +471,7 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
 }
 
 fn agent_of(args: &Args, dirs: &Dirs, lang: Lang) -> Result<String, String> {
-    match &args.agent {
-        Some(a) => Ok(a.clone()),
-        None => super::manage::pick_agent(dirs, None, true, lang),
-    }
+    super::manage::pick_agent(dirs, args.agent.as_deref(), true, lang)
 }
 
 /// Builds the configuration from the flags, the saved state of `agent connect` and the environment.
@@ -601,6 +626,20 @@ pub fn status_text(agent: &str, p: &station_run::Paths, now: u64, lang: Lang) ->
             n(86_400)
         ),
     ));
+    // mentions where the agent may only read: the count of the last day, like the wakes
+    let unanswered = st
+        .unanswered
+        .iter()
+        .filter(|(_, t)| now.saturating_sub(*t) < 86_400)
+        .count();
+    if unanswered > 0 {
+        o.push_str(&lang.pick(
+            format!(
+                "Erwähnungen im letzten Tag: {unanswered} gesehen, darf dort nicht antworten\n"
+            ),
+            format!("mentions in the last day: {unanswered} seen, may not answer there\n"),
+        ));
+    }
     o.push_str(&format!(
         "{}: {}\n",
         lang.pick("Stand im Posteingang", "inbox position"),
@@ -704,12 +743,6 @@ fn run(
     lang: Lang,
 ) -> Result<ExitCode, String> {
     let cfg = build_config(args, dirs, env_get, lang)?;
-    if cfg.rooms.is_empty() {
-        return Err(lang.pick(
-            "nenne die Räume, die bedient werden, mit --rooms \"Raum A,Raum B\" (ein Name, ein Kurzname oder eine Id); eine Station, die in jedem Raum antwortet, den sie lesen kann, ist nicht der Normalfall",
-            "name the rooms to serve with --rooms \"Room A,Room B\" (a name, a short name or an id); a station that answers in every room it can read is not the default",
-        ).into());
-    }
     let paths = station_run::paths(dirs, &cfg.agent);
     let key = if args.dry_run {
         // a dry run needs to know the key exists, not to use it
@@ -800,12 +833,15 @@ fn run(
         });
     }
     check_claude(&st.cfg, &which, lang)?;
-    let warnings = station_run::prepare(&st)?;
+    let warnings = station_run::prepare(&mut st)?;
     for w in &warnings {
         say(&format!("{}: {w}", lang.pick("Warnung", "warning")));
     }
+    // Ctrl-C ends the station in order from here on, so the lock is removed on the way out
+    let _signals = Signals::install();
     // one station per agent: a second one would share the inbox position and wake twice
     let _lock = station_run::Lock::acquire(&st.paths.lock)?;
+    st.keep_made();
     if let Some(pid) = station_run::previous_wake_running(&st.paths.child) {
         return Err(lang.pick(
             format!(
@@ -816,7 +852,6 @@ fn run(
             ),
         ));
     }
-    let _signals = Signals::install();
     say(&lang.pick(
         format!(
             "gestartet für Agent {agent}; pro Raum wird eine Sitzung weitergeführt, wenn jemand aus der Firma ihn erwähnt"
@@ -934,6 +969,13 @@ mod tests {
         assert!(de(&["run", "--per-hour", "0"]).contains("eine ganze Zahl ab 1"));
         assert!(de(&["pause", "--dry-run"]).contains("gehören zu `run`"));
         assert!(p(&["--bogus"]).unwrap_err().contains("unknown option"));
+    }
+
+    #[test]
+    fn the_agent_may_be_named_as_wave_shows_it() {
+        let a = p(&["status", "--agent", "Demo Bot"]).unwrap();
+        assert_eq!(a.agent.as_deref(), Some("Demo Bot"));
+        assert!(p(&["status", "--agent", "a\u{7}b"]).is_err());
     }
 
     #[test]

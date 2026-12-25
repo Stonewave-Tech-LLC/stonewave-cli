@@ -36,6 +36,8 @@ pub struct Dirs {
     pub state: PathBuf,
     /// Codex: `CODEX_HOME` or `~/.codex`.
     pub codex_home: PathBuf,
+    /// Claude Code: `CLAUDE_CONFIG_DIR` or `~/.claude`.
+    pub claude_home: PathBuf,
     pub systemd_user: PathBuf,
     pub launch_agents: PathBuf,
     /// The account name icacls grants access to (Windows only).
@@ -63,6 +65,8 @@ impl Dirs {
         }))
         .ok_or("cannot find your home folder (HOME is not set)")?;
         let codex_home = absolute(get("CODEX_HOME")).unwrap_or_else(|| home.join(".codex"));
+        let claude_home =
+            absolute(get("CLAUDE_CONFIG_DIR")).unwrap_or_else(|| home.join(".claude"));
         let (config, state, systemd_user) = if os == Os::Windows {
             let local = absolute(get("LOCALAPPDATA")).ok_or(
                 "cannot find your local application data folder (LOCALAPPDATA is not set)",
@@ -89,6 +93,7 @@ impl Dirs {
             config,
             state,
             codex_home,
+            claude_home,
             systemd_user,
             win_user,
         })
@@ -107,6 +112,7 @@ impl Dirs {
             config: root.join("config").join("wave"),
             state: root.join("state").join("wave"),
             codex_home: root.join("home").join(".codex"),
+            claude_home: root.join("home").join(".claude"),
             systemd_user: root.join("config").join("systemd").join("user"),
             launch_agents: root.join("home").join("Library").join("LaunchAgents"),
             win_user: "TESTPC\\tester".into(),

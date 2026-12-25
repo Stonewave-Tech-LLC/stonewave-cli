@@ -85,7 +85,7 @@ fn handle(mut stream: TcpStream, seen: Seen) {
     let data = match tool.as_str() {
         "inbox" => serde_json::json!({ "items": [], "next_seq": 1, "tasks": [], "stuck": [] }),
         "rooms" => {
-            serde_json::json!({ "items": [{ "id": "room-1", "name": "Team room" }, { "id": "room-2", "name": "Sales" }] })
+            serde_json::json!({ "items": [{ "id": "room-1", "name": "Team room", "can_write": true }, { "id": "room-2", "name": "Sales", "can_write": true }] })
         }
         _ => serde_json::json!({ "ok": true }),
     };
@@ -461,6 +461,8 @@ fn the_whole_wizard_for_an_agent_whose_key_lives_in_the_environment() {
     t.send(ENTER);
     t.expect("Räumen soll der Agent geweckt werden");
     t.expect("Team room");
+    // every room is chosen at first: take the second one out
+    t.send(DOWN);
     t.send(" ");
     t.send(ENTER);
     t.expect("Der Arbeitsordner des Agenten");
@@ -677,7 +679,7 @@ fn handle_account(mut stream: TcpStream, url: &str, bodies: Bodies, polls: Arc<M
             let b: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
             let data = match b["params"]["name"].as_str().unwrap_or("") {
                 "rooms" => {
-                    serde_json::json!({ "items": [{ "id": "room-1", "name": "Team room" }, { "id": "room-2", "name": "Sales" }] })
+                    serde_json::json!({ "items": [{ "id": "room-1", "name": "Team room", "can_write": true }, { "id": "room-2", "name": "Sales", "can_write": true }] })
                 }
                 "inbox" => {
                     serde_json::json!({ "items": [], "next_seq": 1, "tasks": [], "stuck": [] })

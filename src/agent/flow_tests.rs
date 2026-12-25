@@ -1,7 +1,7 @@
 //! The commands against scripted answers: what they ask, what they write, what they say.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,7 +15,9 @@ use super::key::testdir::TempDir;
 use super::manage::{self, DisconnectOpts};
 use super::report::{Clock, JsonUi};
 use super::state::{self, State};
+use super::station_run;
 use super::testkit::{FakeHttp, FakePace, Shared, TestUi, reply};
+use super::tui::profile::Profile;
 use super::ui::Kind;
 use super::{Ctx, Timing};
 use super::{cli, talk};
@@ -1186,6 +1188,296 @@ fn disconnect(rig: &Rig, exec: &Fake, ui: &mut TestUi, yes: bool, keep_remote: b
     .unwrap()
 }
 
+/// What a station of `agent-demo` leaves behind: its files, a working folder it made with one room, and Claude Code's history of that room.
+struct StationLeftovers {
+    files: Vec<PathBuf>,
+    others: PathBuf,
+    work: PathBuf,
+    history: PathBuf,
+}
+
+/// Writes what the station of `agent` noted: the folders it worked in and the ones it made.
+fn station_noted(rig: &Rig, agent: &str, workdirs: &[&Path], made: &[&Path]) {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    let text = |all: &[&Path]| all.iter().map(|p| super::dirs::text(p)).collect();
+    station_run::StationState {
+        workdirs: text(workdirs),
+        made: text(made),
+        ..Default::default()
+    }
+    .save(&station_run::paths(&rig.dirs, agent).state)
+    .unwrap();
+}
+
+fn station_leftovers(rig: &Rig) -> StationLeftovers {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    let p = station_run::paths(&rig.dirs, "agent-demo");
+    let files = vec![
+        p.state,
+        p.sessions,
+        p.mcp,
+        p.runs_log,
+        p.paused,
+        rig.dirs.state.join("agent-demo.station.log"),
+        Profile::path(&rig.dirs, "agent-demo"),
+    ];
+    for f in &files {
+        std::fs::write(f, "{}").unwrap();
+    }
+    let mut sessions = super::sessions::Sessions::default();
+    sessions.put("r-1", Default::default());
+    sessions.save(&files[1]).unwrap();
+    let others = station_run::paths(&rig.dirs, "agent-demo2").runs_log;
+    std::fs::write(&others, "another agent's").unwrap();
+    let work = rig.dirs.home.join("wave-agents").join("agent-demo");
+    let room = work.join("rooms").join("r-1");
+    std::fs::create_dir_all(&room).unwrap();
+    station_noted(
+        rig,
+        "agent-demo",
+        &[&work],
+        &[&work, &work.join("rooms"), &room],
+    );
+    let name: String = super::dirs::text(&room)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = rig.dirs.claude_home.join("projects").join(name);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("s.jsonl"), "said").unwrap();
+    StationLeftovers {
+        files,
+        others,
+        work,
+        history,
+    }
+}
+
+/// `disconnect` of `agent-demo` with a yes to every question: the rig, and what was said and asked.
+fn disconnect_saying_yes(rig: &Rig) -> TestUi {
+    let mut ui = TestUi::new(&[true, true, true]);
+    let out = disconnect_named(rig, &mut ui);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    ui
+}
+
+fn demo_rig() -> (Rig, StationLeftovers) {
+    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    (rig, left)
+}
+
+#[test]
+fn disconnect_removes_the_station_files_and_only_names_the_folders_without_a_yes() {
+    for yes in [true, false] {
+        let (rig, left) = demo_rig();
+        let mut ui = if yes {
+            TestUi::new(&[])
+        } else {
+            // yes to disconnecting, no to the folders
+            TestUi::new(&[true, false])
+        };
+        let out = disconnect(&rig, &Fake::new(&[]), &mut ui, yes, false);
+        assert!(matches!(out, Outcome::Done), "{}", ui.text());
+        for f in &left.files {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        assert!(left.others.exists(), "another agent's file stays");
+        assert!(left.work.join("rooms").join("r-1").exists());
+        assert!(left.history.exists());
+        let text = ui.text();
+        assert!(
+            text.contains(&super::dirs::text(&left.work))
+                && text.contains(&super::dirs::text(&left.history)),
+            "{text}"
+        );
+        assert_eq!(ui.asked.len(), if yes { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn disconnect_removes_the_empty_folders_the_station_made_after_a_yes_and_no_history() {
+    let (rig, left) = demo_rig();
+    let ui = disconnect_saying_yes(&rig);
+    assert!(!left.work.exists(), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 2);
+    // the history is Claude Code's, not the station's: only named
+    assert!(left.history.join("s.jsonl").exists());
+    assert!(ui.text().contains(&super::dirs::text(&left.history)));
+}
+
+#[test]
+fn disconnect_never_removes_a_folder_that_was_there_before_or_a_file_in_it() {
+    let (rig, _) = demo_rig();
+    // `station run --workdir Documents`: the station made only what is under `rooms`
+    let docs = rig.dirs.home.join("Documents");
+    let rooms = docs.join("rooms");
+    let (empty, written) = (rooms.join("r-1"), rooms.join("r-2"));
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&written).unwrap();
+    std::fs::write(docs.join("letter.txt"), "mine").unwrap();
+    std::fs::write(written.join("notes.md"), "written by the agent").unwrap();
+    station_noted(&rig, "agent-demo", &[&docs], &[&rooms, &empty, &written]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(!empty.exists(), "{}", ui.text());
+    assert!(docs.join("letter.txt").exists() && written.join("notes.md").exists());
+    assert!(
+        ui.text().contains(&super::dirs::text(&docs)),
+        "{}",
+        ui.text()
+    );
+
+    // nothing but the station's own empty folders inside: they go, the person's folder stays
+    let (rig, _) = demo_rig();
+    let docs = rig.dirs.home.join("Documents");
+    let room = docs.join("rooms").join("r-1");
+    std::fs::create_dir_all(&room).unwrap();
+    station_noted(&rig, "agent-demo", &[&docs], &[&docs.join("rooms"), &room]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        docs.exists() && !docs.join("rooms").exists(),
+        "{}",
+        ui.text()
+    );
+}
+
+#[test]
+fn disconnect_keeps_a_folder_the_station_made_once_something_else_is_in_it() {
+    let (rig, left) = demo_rig();
+    let rooms = left.work.join("rooms");
+    let empty = rooms.join("r-2");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(rooms.join("r-1").join("mine.txt"), "added later").unwrap();
+    station_noted(
+        &rig,
+        "agent-demo",
+        &[&left.work],
+        &[&left.work, &rooms, &rooms.join("r-1"), &empty],
+    );
+    let ui = disconnect_saying_yes(&rig);
+    assert!(rooms.join("r-1").join("mine.txt").exists(), "{}", ui.text());
+    assert!(!empty.exists(), "{}", ui.text());
+}
+
+#[test]
+fn disconnect_only_says_where_a_working_folder_is_when_nothing_was_noted_as_made() {
+    let (rig, left) = demo_rig();
+    // the state of an earlier version
+    station_noted(&rig, "agent-demo", &[&left.work], &[]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        left.work.join("rooms").join("r-1").exists(),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.text().contains(&super::dirs::text(&left.work)));
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+#[test]
+fn disconnect_leaves_the_folder_of_a_second_agent_inside_alone() {
+    let (rig, left) = demo_rig();
+    let inner = left.work.join("rooms").join("r-1").join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    station_noted(&rig, "agent-other", &[&inner], &[&inner]);
+    state::sample("agent-other")
+        .save(&rig.dirs.state_file("agent-other"))
+        .unwrap();
+    let ui = disconnect_saying_yes(&rig);
+    assert!(inner.exists(), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+    assert!(ui.text().contains("agent-other"));
+}
+
+#[test]
+fn disconnect_counts_an_agent_that_has_only_a_station_file_as_a_user_of_a_folder() {
+    let (rig, left) = demo_rig();
+    // run with `--key-env`: no key file, no connection, no profile
+    station_noted(&rig, "agent-env", &[&left.work], &[]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        left.work.join("rooms").join("r-1").exists(),
+        "{}",
+        ui.text()
+    );
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+/// A symlink to a folder (on Windows a junction, which needs no rights).
+fn link_folder(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn disconnect_never_follows_or_removes_a_link_inside() {
+    let (rig, left) = demo_rig();
+    let rooms = left.work.join("rooms");
+    let (outside, empty_outside) = (rig.dirs.home.join("outside"), rig.dirs.home.join("bare"));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&empty_outside).unwrap();
+    std::fs::write(outside.join("theirs.txt"), "not ours").unwrap();
+    // one link where the station once made a room folder, one that something else put there
+    let (was_a_room, foreign) = (rooms.join("r-2"), rooms.join("r-1").join("elsewhere"));
+    link_folder(&was_a_room, &empty_outside);
+    link_folder(&foreign, &outside);
+    station_noted(
+        &rig,
+        "agent-demo",
+        &[&left.work],
+        &[&left.work, &rooms, &rooms.join("r-1"), &was_a_room],
+    );
+    let ui = disconnect_saying_yes(&rig);
+    assert!(outside.join("theirs.txt").exists(), "{}", ui.text());
+    assert!(empty_outside.exists());
+    assert!(std::fs::symlink_metadata(&was_a_room).is_ok());
+    assert!(std::fs::symlink_metadata(&foreign).is_ok());
+}
+
+fn disconnect_named(rig: &Rig, ui: &mut TestUi) -> Outcome {
+    rig.run(&Fake::new(&[]), |ctx| {
+        manage::disconnect(
+            ctx,
+            ui,
+            &DisconnectOpts {
+                agent: Some("agent-demo"),
+                wave: None,
+                yes: false,
+                keep_remote: false,
+            },
+        )
+    })
+    .unwrap()
+}
+
+#[test]
+fn disconnect_changes_nothing_while_the_station_runs() {
+    let rig = Rig::new(Os::Linux, vec![], vec![]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    let lock = station_run::Lock::acquire(&station_run::paths(&rig.dirs, "agent-demo").lock)
+        .expect("the lock");
+    let mut ui = TestUi::new(&[]);
+    let out = disconnect(&rig, &Fake::new(&[]), &mut ui, true, false);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(ui.text().contains("still running"), "{}", ui.text());
+    assert!(rig.wave.seen().is_empty());
+    assert!(rig.dirs.key_file("agent-demo").exists());
+    assert!(left.files.iter().all(|f| f.exists()));
+    drop(lock);
+}
+
 #[test]
 fn disconnect_revokes_first_then_removes_exactly_what_was_recorded() {
     let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
@@ -2239,6 +2531,71 @@ fn call_prints_every_part_without_keys_or_hidden_characters() {
     assert_eq!(body["method"], "tools/call");
     assert_eq!(body["params"]["name"], "post");
     assert_eq!(body["params"]["arguments"]["body"], "x");
+}
+
+#[test]
+fn call_takes_its_json_from_standard_input_or_a_file_as_utf8() {
+    let sent = r#"{"body":"Grüße aus Köln, \"ohne\" Maskieren"}"#;
+    let marked = format!("\u{feff}{sent}\r\n");
+    let t = TempDir::new("call");
+    let file = t.path().join("Angaben ü.json");
+    std::fs::write(&file, &marked).unwrap();
+    let stdin = |bytes: &[u8]| talk::arguments(Some("-"), None, &mut &bytes[..], Lang::En);
+    let from_file =
+        |path: &Path| talk::arguments(None, Some(path), &mut std::io::empty(), Lang::En);
+    for got in [stdin(marked.as_bytes()), from_file(&file)] {
+        let json = got.unwrap().unwrap();
+        assert!(!json.starts_with('\u{feff}'));
+        let rig = talking(vec![tool_reply(&["ok"], false)]);
+        rig.run(&Fake::new(&[]), |ctx| {
+            talk::call(ctx, None, Some("post"), Some(&json))
+        })
+        .unwrap();
+        let body: Value = serde_json::from_str(rig.wave.seen()[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["params"]["arguments"]["body"],
+            "Grüße aus Köln, \"ohne\" Maskieren"
+        );
+    }
+    // inline JSON is taken as it is, and no arguments stay none
+    let inline = talk::arguments(Some("{}"), None, &mut std::io::empty(), Lang::En);
+    assert_eq!(inline.unwrap().as_deref(), Some("{}"));
+    let none = talk::arguments(None, None, &mut std::io::empty(), Lang::En);
+    assert_eq!(none.unwrap(), None);
+}
+
+#[test]
+fn call_says_what_is_wrong_with_its_source_without_the_content() {
+    let t = TempDir::new("callbad");
+    let from_file =
+        |path: &Path| talk::arguments(None, Some(path), &mut std::io::empty(), Lang::En);
+    let e = from_file(&t.path().join("missing.json")).unwrap_err();
+    assert!(e.contains("missing.json"), "{e}");
+    assert!(
+        from_file(t.path())
+            .unwrap_err()
+            .contains("this is not a file")
+    );
+    // UTF-16, as Windows PowerShell writes it by default
+    let wide = t.path().join("wide.json");
+    std::fs::write(&wide, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
+    assert!(from_file(&wide).unwrap_err().contains("not UTF-8"));
+    let big = vec![b' '; 1024 * 1024 + 1];
+    let e = talk::arguments(Some("-"), None, &mut &big[..], Lang::En).unwrap_err();
+    assert!(e.contains("1 MiB"), "{e}");
+    // what is read is checked like inline JSON, and not said back
+    let bad = t.path().join("bad.json");
+    std::fs::write(&bad, "{\"body\": SECRET").unwrap();
+    let json = from_file(&bad).unwrap();
+    let rig = talking(vec![]);
+    let e = rig
+        .run(&Fake::new(&[]), |ctx| {
+            talk::call(ctx, None, Some("post"), json.as_deref())
+        })
+        .err()
+        .expect("refused");
+    assert!(e.contains("JSON") && !e.contains("SECRET"), "{e}");
+    assert!(rig.wave.seen().is_empty());
 }
 
 #[test]

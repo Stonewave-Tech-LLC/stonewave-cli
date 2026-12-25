@@ -48,7 +48,7 @@ nothing. Exit code 0 means no line is red. The report has the same four groups o
 |---|---|
 | **This machine** | free disk space, a pending restart, the clock, and the system's own checks (operating system, CPU; on a PC `curl.exe`; on a server root, systemd, OpenSSH and the firewall) |
 | **Connection** | the account service and Wave, the sign-in with Stonewave (signed in, signed out, run out; never a name), on a PC whether it is connected and whether its background task runs |
-| **Agents** | which agent programs are installed (Claude Code, Codex, Grok Build), whether Claude Code and Codex are signed in, and for every agent connected to Wave: whether its key is there and accepted, its `wave` entry, its wake service and its last wake-up |
+| **Agents** | which agent programs are installed (Claude Code, Codex, Grok Build), whether Claude Code and Codex are signed in, and for every agent connected to Wave: whether its key is there and accepted, its `wave` entry, its wake service, the programs that one needs, and its last wake-up |
 | **Stonewave CLI** | the version, whether typing `stonewave` starts this program, on a server whether it is set up |
 
 A **yellow** line is worth a look, a **red** one means something does not work. Each of them says in one sentence what is wrong and in one
@@ -68,6 +68,12 @@ key, as `stonewave agent status` does. It reads the plain facts of your Stonewav
 help of the program lists that command; their token and credential files are never opened, and nothing they print is kept. No such command,
 no answer within 15 seconds or an answer that is not understood is "unknown". Grok Build has no such command here, so only whether it is
 installed is said. Run as root, `doctor` starts no agent program and looks at no agent.
+
+**The programs of a connected agent.** The line of a connected agent is yellow when its program (Claude Code, Codex, Grok Build) is not
+installed: not on the PATH, and, with a wake service, not where the service would find it either (a PATH set in its definition, or the folder of
+the Node.js it starts). It is also yellow when that Node.js is gone ("cannot wake up, program is missing"). When a registered wake service does
+not say what it uses, the line is unknown (`?`). An installed agent without a wake service (and no running station) is green and says that it
+does not wake up by itself. Agents of another kind are not judged.
 
 **Last wake-up.** A station records when it woke its agent. The wake service writes news to its log without a time, so it is the time the log
 was last written, when its last line is news. Anything else is "unknown".
@@ -505,6 +511,11 @@ stonewave agent call post '{"room_id":"...","body":"Hello"}'
 stonewave agent call                                   # every tool with its arguments
 ```
 
+The JSON of a call can also come from standard input or from a file, so that nothing has to be escaped for the shell:
+`stonewave agent call post -` reads it from standard input, `stonewave agent call post --file body.json` from that file (and from
+nothing else). Exactly one of the three; UTF-8 (a byte order mark is dropped), at most 1 MiB. In Windows PowerShell 5.1 use a file
+written with `-Encoding utf8`: what it pipes into a program loses letters such as umlauts.
+
 **With a link from Wave.** Where Wave shows one line with a link for the agent ("Connect device"), the agent asks with it and
 the person confirms in Wave; there is no code to type and no browser:
 
@@ -530,7 +541,9 @@ configuration, and every text shown passes a filter that cuts out anything shape
 extends it: `status` shows the date and warns 14 days before, and then you run `stonewave agent connect` again. `rotate` replaces a key
 you fear is exposed (a new key with the old one, **the same expiry**; the old one stops working) and restarts the wake service.
 `disconnect` revokes the key in Wave **first** (without a connection it refuses, unless `--keep-remote`; a 401 means it was
-already dead), then removes exactly what this tool made.
+already dead), then removes exactly what this tool made, including the files of the agent's station; the entry `wave` stays in the engine while
+another agent uses the same program. It refuses while that station runs. It deletes no file in the agent's working folder: it only offers to remove empty folders the station
+itself created (default No; kept with `--yes`), and names what stays, including Claude Code's history of it.
 
 **Files.** `~/.config/wave/<agent>.key`, `~/.config/wave/<agent>.json` (what was created, for `disconnect`; no key inside),
 `~/.config/wave/fleet-watch.mjs` and `~/.local/state/wave/<agent>.wake.log` (on Windows all of them are in `%LOCALAPPDATA%\wave\`), plus the engine's own

@@ -478,6 +478,25 @@ pub fn detail_for(code: &str, facts: &Value) -> Option<Text> {
                 en.push_str(" · wake service unknown");
                 de.push_str(" · Weck-Dienst unbekannt");
             }
+            match f.s("program_missing").as_str() {
+                "" => {}
+                "node" => {
+                    en.push_str(" · cannot wake up, program is missing");
+                    de.push_str(" · kann nicht aufwachen, Programm fehlt");
+                }
+                _ => {
+                    en.push_str(" · program not installed");
+                    de.push_str(" · Programm nicht installiert");
+                }
+            }
+            if facts["wakes_by_itself"] == false {
+                en.push_str(" · does not wake up by itself");
+                de.push_str(" · wacht nicht von selbst auf");
+            }
+            if facts["program_unknown"] == true {
+                en.push_str(" · unknown whether its program is there");
+                de.push_str(" · unbekannt, ob sein Programm da ist");
+            }
             text(format!("{en} · {}", wake.en), format!("{de} · {}", wake.de))
         }
         "cli_version" => {
@@ -728,6 +747,43 @@ pub fn advice_for(code: &str, facts: &Value) -> Option<Advice> {
                 ),
             ),
             connect_again("to add it again", "um ihn wieder einzutragen"),
+        ),
+        "agent_program_missing" => {
+            let p = engine_label(&f.s("program_missing"));
+            say(
+                text(
+                    format!(
+                        "{} is not installed on this PC. This agent cannot work here.",
+                        p.en
+                    ),
+                    format!(
+                        "{} ist auf diesem PC nicht installiert. Dieser Agent kann hier nicht arbeiten.",
+                        p.de
+                    ),
+                ),
+                text(
+                    format!(
+                        "Install {}, or remove the connection with `stonewave agent disconnect --agent {agent}`.",
+                        p.en
+                    ),
+                    format!(
+                        "Installiere {}, oder entferne die Verbindung mit `stonewave agent disconnect --agent {agent}`.",
+                        p.de
+                    ),
+                ),
+            )
+        }
+        "agent_wake_program_missing" => say(
+            text(
+                format!("Agent {agent} cannot wake up, program is missing: Node.js was not found."),
+                format!(
+                    "Der Agent {agent} kann nicht aufwachen, Programm fehlt: Node.js wurde nicht gefunden."
+                ),
+            ),
+            text(
+                "Install Node.js 18 or newer, then run `stonewave agent connect` again.",
+                "Installiere Node.js 18 oder neuer und starte dann `stonewave agent connect` noch einmal.",
+            ),
         ),
         "agent_service_down" => say(
             text(
@@ -1647,6 +1703,70 @@ fn news_written(log: &Path) -> Option<i64> {
         .flatten()
 }
 
+/// What can be said about the programs a connected agent needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Programs {
+    /// An agent of another kind: there is no program this computer could be asked about.
+    NotJudged,
+    There,
+    /// The agent's own program is not installed.
+    NoEngine(&'static str),
+    /// The program the wake service starts (Node.js) is gone.
+    NoNode,
+    /// A wake service is registered, but what it uses cannot be told.
+    Unknown,
+}
+
+/// The agent's program counts when it is on the PATH, or else where its wake service would find it: in a PATH the definition of the service sets,
+/// or next to the program it starts (where npm installs).
+fn agent_programs(env: &Env<'_>, st: &State) -> Programs {
+    let Some(engine) = Engine::parse(&st.engine) else {
+        return Programs::NotJudged;
+    };
+    let Some(name) = engine.program() else {
+        return Programs::NotJudged;
+    };
+    let on_path = find(env, name).is_some();
+    let Some(service) = &st.service else {
+        return if on_path {
+            Programs::There
+        } else {
+            Programs::NoEngine(engine.name())
+        };
+    };
+    let Some(d) = service
+        .files
+        .first()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| station::definition(&service.kind, &t))
+    else {
+        return Programs::Unknown;
+    };
+    let endings: &[&str] = if env.os == Os::Windows {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    let at_the_service = || {
+        d.path
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(d.program.parent())
+            .any(|folder| {
+                endings
+                    .iter()
+                    .any(|e| folder.join(format!("{name}{e}")).is_file())
+            })
+    };
+    if !on_path && !at_the_service() {
+        Programs::NoEngine(engine.name())
+    } else if !d.program.is_file() {
+        Programs::NoNode
+    } else {
+        Programs::There
+    }
+}
+
 fn agent_row(
     env: &Env<'_>,
     name: &str,
@@ -1697,6 +1817,7 @@ fn agent_row(
     // an engine of another kind has no file to look into: that is not something that could be found out
     let entry_unknown = j["local"]["engine_entry"].as_str() == Some("unknown")
         && Engine::parse(&st.engine).is_some_and(|e| e != Engine::Other);
+    let programs = agent_programs(env, &st);
     let code = if !exists {
         "agent_key_missing"
     } else if !readable {
@@ -1705,8 +1826,12 @@ fn agent_row(
         "agent_key_expired"
     } else if report.refused {
         "agent_key_refused"
+    } else if matches!(programs, Programs::NoEngine(_)) {
+        "agent_program_missing"
     } else if j["local"]["engine_entry"].as_str() == Some("missing") {
         "agent_entry_missing"
+    } else if programs == Programs::NoNode {
+        "agent_wake_program_missing"
     } else if wake_service == "not_running" {
         "agent_service_down"
     } else if service["inbox_failing"].as_bool() == Some(true) {
@@ -1719,6 +1844,8 @@ fn agent_row(
         "agent_entry_unknown"
     } else if wake_service == "unknown" {
         "agent_service_unknown"
+    } else if programs == Programs::Unknown {
+        "agent_program_unknown"
     } else if !accepted {
         "agent_key_unknown"
     } else {
@@ -1726,7 +1853,10 @@ fn agent_row(
     };
     let level = match code {
         "agent_ok" => Level::Ok,
-        "agent_key_unknown" | "agent_entry_unknown" | "agent_service_unknown" => Level::Info,
+        "agent_key_unknown"
+        | "agent_entry_unknown"
+        | "agent_service_unknown"
+        | "agent_program_unknown" => Level::Info,
         _ => Level::Warn,
     };
     let key_state = if !exists {
@@ -1742,6 +1872,15 @@ fn agent_row(
     };
     let now = i64::try_from(env.probe.now_secs()).unwrap_or(i64::MAX);
     let age = last_wake(dirs, &st).map(|t| now.saturating_sub(t).max(0));
+    let missing = match programs {
+        Programs::NoEngine(p) => Some(p),
+        Programs::NoNode => Some("node"),
+        _ => None,
+    };
+    // an agent that is there but has nothing to wake it is fine, and the row says it; a running station wakes it too
+    let wakes_by_itself = !(programs == Programs::There
+        && wake_service == "none"
+        && !station_run::station_running(&station_run::paths(dirs, name).lock));
     row(
         &id,
         level,
@@ -1749,6 +1888,8 @@ fn agent_row(
         json!({
             "agent": st.agent, "engine": st.engine, "key": key_state, "days_left": days,
             "entry_unknown": entry_unknown, "wake_service": wake_service, "last_wake_age_s": age,
+            "program_missing": missing, "program_unknown": programs == Programs::Unknown,
+            "wakes_by_itself": wakes_by_itself,
         }),
     )
 }

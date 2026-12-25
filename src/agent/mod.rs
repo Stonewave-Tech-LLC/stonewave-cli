@@ -179,12 +179,20 @@ pub fn main(raw: &[String], lang: Lang) -> ExitCode {
         cli::Sub::Run => return run(&ctx, &args),
         cli::Sub::Inbox => return answer(talk::inbox(&ctx, args.agent.as_deref())),
         cli::Sub::Call => {
-            return answer(talk::call(
-                &ctx,
-                args.agent.as_deref(),
-                args.tool.as_deref(),
+            let json = talk::arguments(
                 args.tool_args.as_deref(),
-            ));
+                args.tool_file.as_deref().map(std::path::Path::new),
+                &mut std::io::stdin().lock(),
+                lang,
+            );
+            return answer(json.and_then(|json| {
+                talk::call(
+                    &ctx,
+                    args.agent.as_deref(),
+                    args.tool.as_deref(),
+                    json.as_deref(),
+                )
+            }));
         }
         cli::Sub::Status if args.json => {
             println!(

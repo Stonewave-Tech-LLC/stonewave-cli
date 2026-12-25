@@ -87,16 +87,29 @@ impl Http for Wave {
             .and_then(VecDeque::pop_front)
             .unwrap_or_else(|| {
                 if tool == "rooms" {
-                    mcp_ok(json!({ "items": [
-                        { "id": "r-1", "name": "Team room" },
-                        { "id": "r-2", "name": "Other room" },
-                        { "id": "r-3", "name": "Third room" }
-                    ] }))
+                    rooms(vec![
+                        room("r-1", "Team room"),
+                        room("r-2", "Other room"),
+                        room("r-3", "Third room"),
+                    ])
                 } else {
                     mcp_ok(json!({ "items": [], "next_seq": 0 }))
                 }
             })
     }
+}
+
+/// A room as `rooms` lists it for an agent that may write there.
+fn room(id: &str, name: &str) -> Value {
+    json!({ "id": id, "name": name, "can_write": true })
+}
+
+fn read_only(id: &str, name: &str) -> Value {
+    json!({ "id": id, "name": name, "can_write": false })
+}
+
+fn rooms(list: Vec<Value>) -> Result<Reply, ConnectError> {
+    mcp_ok(json!({ "items": list }))
 }
 
 fn item(id: &str, room: &str, seq: u64, kind: &str, untrusted: bool, text: &str) -> Value {
@@ -795,6 +808,10 @@ fn room_names_are_turned_into_ids_once_and_a_failure_waits_before_anything_is_as
     assert_eq!(st.room_ids, ["r-1".to_owned()].into());
     // from now on only the id counts: a room that shows up under the same name later is not served
     wave.say(
+        "rooms",
+        rooms(vec![room("r-1", "Team room"), room("r-9", "Team room")]),
+    );
+    wave.say(
         "inbox",
         inbox(
             vec![
@@ -817,38 +834,344 @@ fn room_names_are_turned_into_ids_once_and_a_failure_waits_before_anything_is_as
 }
 
 #[test]
-fn a_name_that_matches_no_room_or_two_rooms_is_refused_and_so_are_no_rooms_at_all() {
+fn a_name_that_matches_no_room_or_two_rooms_is_refused() {
     let r = rig("names2");
     let spawn = Recorder::new(vec![]);
-    let go = |rooms: Vec<&str>, answer: Value| {
+    let go = |wanted: Vec<&str>, answer: Result<Reply, ConnectError>| {
         let wave = Wave::new();
-        wave.say("rooms", mcp_ok(answer));
+        wave.say("rooms", answer);
         let mut c = cfg(&r);
-        c.rooms = rooms.into_iter().map(String::from).collect();
+        c.rooms = wanted.into_iter().map(String::from).collect();
         let mut st = make(&r, c, &wave, &spawn, &no_program);
         let rep = st.cycle();
         (rep.fatal, wave.tools())
     };
-    let two =
-        json!({ "items": [{ "id": "r-1", "name": "Same" }, { "id": "r-2", "name": "same" }] });
-    let (fatal, tools) = go(vec!["Same"], two.clone());
-    assert!(fatal.unwrap().contains("several rooms are called"));
+    let two = || rooms(vec![room("r-1", "Same"), room("r-2", "same")]);
+    let (fatal, tools) = go(vec!["SAME"], two());
+    assert!(fatal.unwrap().contains("several rooms match"));
     assert_eq!(tools, vec!["rooms"], "nothing else was asked");
-    // an id settles what a name cannot
-    let (fatal, _) = go(vec!["r-2"], two);
-    assert!(fatal.is_none());
-    let (fatal, _) = go(
-        vec!["Nowhere"],
-        json!({ "items": [{ "id": "r-1", "name": "Team room" }] }),
-    );
+    // the exact name settles it, and so does an id
+    assert!(go(vec!["Same"], two()).0.is_none());
+    assert!(go(vec!["r-2"], two()).0.is_none());
+    let (fatal, _) = go(vec!["Nowhere"], rooms(vec![room("r-1", "Team room")]));
     let f = fatal.unwrap();
     assert!(
-        f.contains("no room called `Nowhere`") && f.contains("Team room"),
+        f.contains("no room called `Nowhere`") && f.contains("did you mean: Team room"),
         "{f}"
     );
-    let (fatal, tools) = go(vec![], json!({ "items": [] }));
-    assert!(fatal.unwrap().contains("--rooms"));
-    assert!(tools.is_empty(), "no rooms named: nothing is asked of Wave");
+    // a room the agent can only read cannot be named
+    let (fatal, _) = go(
+        vec!["Team room"],
+        rooms(vec![read_only("r-1", "Team room")]),
+    );
+    assert!(fatal.unwrap().contains("it can write in none yet"));
+}
+
+#[test]
+fn a_room_name_may_differ_in_capitals_spaces_and_hyphens_when_only_one_room_matches_so() {
+    let info = |id: &str, name: &str| RoomInfo {
+        id: id.into(),
+        name: name.into(),
+        key: String::new(),
+    };
+    let list = vec![
+        info("r-1", "Demo Lab"),
+        info("r-2", "Team room"),
+        info("r-3", "team-room"),
+    ];
+    let id = |want: &str| find_room(&list, want).map(|r| r.id.clone());
+    assert_eq!(id("Demo-Lab").unwrap(), "r-1");
+    assert_eq!(id("demolab").unwrap(), "r-1");
+    assert_eq!(id("Team room").unwrap(), "r-2", "the exact name wins");
+    assert_eq!(id("team-room").unwrap(), "r-3");
+    let e = id("TeamRoom").unwrap_err();
+    assert!(
+        e.contains("several rooms match") && e.contains("r-2") && e.contains("r-3"),
+        "{e}"
+    );
+    let e = id("Demo La").unwrap_err();
+    assert!(e.contains("did you mean: Demo Lab"), "{e}");
+    assert!(id(" - ").is_err());
+}
+
+#[test]
+fn without_named_rooms_the_agent_is_woken_in_every_room_it_may_write_in_also_later_ones() {
+    let r = rig("allrooms");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID2)]);
+    let mut c = cfg(&r);
+    c.rooms.clear();
+    wave.say("rooms", rooms(vec![room("r-1", "Team room")]));
+    let mut st = started(&r, c, &wave, &spawn);
+    assert_eq!(wave.last("rooms").unwrap()["writable"], true);
+    // added to a second room after the start; a third it can only read
+    wave.say(
+        "rooms",
+        rooms(vec![
+            room("r-1", "Team room"),
+            room("r-2", "Other room"),
+            read_only("r-3", "Third room"),
+        ]),
+    );
+    wave.say(
+        "inbox",
+        inbox(
+            vec![
+                item("e-1", "r-1", 2, "member", false, "a"),
+                item("e-2", "r-2", 3, "member", false, "b"),
+                item("e-3", "r-3", 4, "member", false, "c"),
+            ],
+            4,
+        ),
+    );
+    let rep = st.cycle();
+    assert_eq!(
+        rep.woke,
+        vec![
+            ("r-1".to_owned(), "ok".to_owned()),
+            ("r-2".to_owned(), "ok".to_owned())
+        ]
+    );
+    assert_eq!(rep.skipped, vec!["a room the agent may not write in"]);
+    assert!(
+        rep.notes
+            .iter()
+            .any(|n| n.contains("serving room Other room")),
+        "{rep:?}"
+    );
+    assert_ne!(spawn.reqs.borrow()[0].cwd, spawn.reqs.borrow()[1].cwd);
+    let sessions = Sessions::load(&st.paths.sessions);
+    assert_eq!(sessions.rooms["r-1"].session.as_deref(), Some(SID1));
+    assert_eq!(sessions.rooms["r-2"].session.as_deref(), Some(SID2));
+    // removed from the first room: nothing wakes from there any more
+    wave.say("rooms", rooms(vec![room("r-2", "Other room")]));
+    wave.say(
+        "inbox",
+        inbox(vec![item("e-4", "r-1", 5, "member", false, "d")], 5),
+    );
+    let rep = st.cycle();
+    assert!(rep.woke.is_empty());
+    assert_eq!(spawn.reqs.borrow().len(), 2);
+    assert!(
+        rep.notes
+            .iter()
+            .any(|n| n.contains("no longer serving room Team room")),
+        "{rep:?}"
+    );
+    assert_eq!(st.state.next_seq, Some(5));
+    // when the rooms cannot be asked for, the mention waits
+    wave.say("rooms", status(500));
+    wave.say(
+        "inbox",
+        inbox(vec![item("e-5", "r-2", 6, "member", false, "e")], 6),
+    );
+    let rep = st.cycle();
+    assert!(rep.waiting.is_some() && rep.backoff, "{rep:?}");
+    assert_eq!(st.state.next_seq, Some(5));
+    assert_eq!(spawn.reqs.borrow().len(), 2);
+}
+
+#[test]
+fn a_mention_where_the_agent_may_only_read_is_counted_for_status_and_wakes_nobody() {
+    use crate::agent::station_cli::status_text;
+    use crate::lang::Lang;
+    let r = rig("readonly");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![]);
+    let mut c = cfg(&r);
+    c.rooms.clear();
+    let list = || {
+        rooms(vec![
+            room("r-1", "Team room"),
+            read_only("r-3", "Third room"),
+        ])
+    };
+    wave.say("rooms", list());
+    let mut st = started(&r, c, &wave, &spawn);
+    assert!(!status_text("demo", &st.paths, 2_100, Lang::En).contains("may not answer"));
+    let person = item("e-1", "r-3", 2, "member", false, "SECRET WORDS");
+    let agent = item("e-2", "r-3", 3, "agent", false, "robot");
+    // the same entry delivered twice counts once
+    for _ in 0..2 {
+        wave.say("rooms", list());
+        wave.say("inbox", inbox(vec![person.clone(), agent.clone()], 3));
+        let rep = st.cycle();
+        assert!(rep.woke.is_empty() && spawn.reqs.borrow().is_empty());
+    }
+    let en = status_text("demo", &st.paths, 2_100, Lang::En);
+    assert!(en.contains("1 seen, may not answer there"), "{en}");
+    assert!(!en.contains("SECRET"), "{en}");
+    let de = status_text("demo", &st.paths, 2_100, Lang::De);
+    assert!(de.contains("1 gesehen, darf dort nicht antworten"), "{de}");
+    // after a day it leaves the count, like the wakes
+    let later = status_text("demo", &st.paths, 2_000 + 86_400, Lang::En);
+    assert!(!later.contains("may not answer"), "{later}");
+}
+
+#[test]
+fn an_agent_in_no_room_yet_is_not_an_error() {
+    let r = rig("noroom");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![]);
+    let mut c = cfg(&r);
+    c.rooms.clear();
+    wave.say("rooms", rooms(vec![]));
+    let mut st = make(&r, c, &wave, &spawn, &no_program);
+    let rep = st.cycle();
+    assert!(rep.fatal.is_none());
+    assert!(
+        rep.notes
+            .iter()
+            .any(|n| n.contains("may not write in any room yet")),
+        "{rep:?}"
+    );
+}
+
+/// `agent connect` connected the agent at this time.
+fn connected_at(r: &Rig, when: &str) {
+    let mut s = crate::agent::state::sample("demo");
+    s.created = when.into();
+    s.save(&r.dirs.state_file("demo")).unwrap();
+}
+
+fn written(mut v: Value, when: &str) -> Value {
+    v["created_at"] = json!(when);
+    v
+}
+
+fn said(id: &str, room: &str, seq: u64, when: &str) -> Value {
+    written(item(id, room, seq, "member", false, "hello"), when)
+}
+
+#[test]
+fn the_first_start_answers_what_was_written_since_the_agent_was_connected_once_per_room() {
+    let r = rig("catchup");
+    connected_at(&r, "2026-12-01T10:00:00Z");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1), ok_run(SID2)]);
+    wave.say(
+        "new_since",
+        mcp_ok(json!({ "since_seq": "40", "next_seq": 50, "new": 7 })),
+    );
+    wave.say(
+        "inbox",
+        inbox(
+            vec![
+                said("e-0", "r-1", 41, "2026-12-01T09:59:59Z"),
+                said("e-1", "r-1", 42, "2026-12-01T10:00:00.000Z"),
+                // the same moment as the connection, written with an offset
+                said("e-2", "r-2", 43, "2026-12-01T11:00:00+01:00"),
+                said("e-3", "r-1", 44, "2026-12-02T08:00:00.123Z"),
+                written(
+                    item("e-4", "r-1", 45, "agent", false, "robot"),
+                    "2026-12-02T08:00:00Z",
+                ),
+                said("e-5", "r-9", 46, "2026-12-02T08:00:00Z"),
+                item("e-6", "r-1", 47, "member", false, "no time"),
+            ],
+            47,
+        ),
+    );
+    let mut st = make(&r, cfg(&r), &wave, &spawn, &no_program);
+    let rep = st.cycle();
+    assert_eq!(wave.last("inbox").unwrap()["since_seq"], 40);
+    assert_eq!(
+        rep.woke,
+        vec![
+            ("r-1".to_owned(), "ok".to_owned()),
+            ("r-2".to_owned(), "ok".to_owned())
+        ]
+    );
+    assert_eq!(spawn.reqs.borrow().len(), 2, "one wake per room");
+    let mut done = st.state.done.clone();
+    done.sort();
+    assert_eq!(done, ["e-1", "e-2", "e-3"]);
+    assert_eq!(st.state.next_seq, Some(47));
+    assert_eq!(st.state.unanswered.len(), 1, "the room it cannot write in");
+    assert!(
+        rep.notes
+            .iter()
+            .any(|n| n.contains("answering 3 mention(s)"))
+            && rep
+                .notes
+                .iter()
+                .any(|n| n.contains("1 mention(s) do not say when")),
+        "{rep:?}"
+    );
+}
+
+#[test]
+fn the_first_start_answers_only_the_newest_few() {
+    let r = rig("catchupcap");
+    connected_at(&r, "2026-12-01T10:00:00Z");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    let items = (1..=8u64)
+        .map(|n| said(&format!("e-{n}"), "r-1", n, "2026-12-02T08:00:00Z"))
+        .collect();
+    wave.say("inbox", inbox(items, 8));
+    let mut st = make(&r, cfg(&r), &wave, &spawn, &no_program);
+    let rep = st.cycle();
+    assert_eq!(rep.woke, vec![("r-1".to_owned(), "ok".to_owned())]);
+    assert_eq!(st.state.done, ["e-4", "e-5", "e-6", "e-7", "e-8"]);
+    assert!(
+        rep.notes.iter().any(|n| n.contains("3 older mention(s)")),
+        "{rep:?}"
+    );
+}
+
+#[test]
+fn the_first_start_leaves_what_is_older_than_the_connection_and_tries_again_when_wave_is_away() {
+    let r = rig("catchupold");
+    connected_at(&r, "2026-12-01T10:00:00Z");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![]);
+    wave.say("new_since", status(429));
+    let mut st = make(&r, cfg(&r), &wave, &spawn, &no_program);
+    let rep = st.cycle();
+    assert!(rep.waiting.is_some() && rep.backoff);
+    assert_eq!(st.state.next_seq, None, "it is still the first start");
+    wave.say(
+        "inbox",
+        inbox(vec![said("e-1", "r-1", 3, "2026-11-30T08:00:00Z")], 3),
+    );
+    let rep = st.cycle();
+    assert!(rep.woke.is_empty() && spawn.reqs.borrow().is_empty());
+    assert_eq!(st.state.next_seq, Some(3));
+}
+
+#[test]
+fn a_run_cut_off_by_the_stop_is_not_a_failure_and_the_mention_stays_open() {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let r = rig("stopped");
+    connected_at(&r, "2026-12-01T10:00:00Z");
+    let wave = Wave::new();
+    // the run got the Ctrl-C itself and ended with an error before the station stopped it
+    let spawn = Recorder::new(vec![err_run("interrupted", 1)])
+        .with_hook(|_| STOP.store(true, Ordering::SeqCst));
+    wave.say(
+        "inbox",
+        inbox(
+            vec![
+                said("e-0", "r-1", 2, "2026-11-30T08:00:00Z"),
+                said("e-1", "r-1", 7, "2026-12-02T08:00:00Z"),
+            ],
+            9,
+        ),
+    );
+    let mut st = make_with(&r, cfg(&r), &wave, &spawn, &no_program, &STOP);
+    let rep = st.cycle();
+    assert!(rep.fatal.is_none());
+    assert!(
+        !wave.tools().contains(&"post".to_owned()),
+        "nothing is said"
+    );
+    assert!(st.state.done.is_empty());
+    assert_eq!(
+        st.state.next_seq,
+        Some(6),
+        "asked for again from right before it, not from further back"
+    );
 }
 
 #[test]
@@ -1149,26 +1472,69 @@ fn a_link_out_of_the_working_folder_is_refused() {
 fn a_second_station_for_the_same_agent_is_refused_and_the_lock_goes_with_the_first() {
     let r = rig("lock");
     let p = paths(&r.dirs, "demo").lock;
+    assert!(!station_running(&p));
     let first = Lock::acquire(&p).unwrap();
-    let e = Lock::acquire(&p).err().expect("refused");
+    assert!(station_running(&p));
+    // held by a running station: refused whatever the system says about the process
+    let e = Lock::acquire_with(&p, &|_| Some(false))
+        .err()
+        .expect("refused");
     assert!(
         e.contains("another station for this agent is running"),
         "{e}"
     );
     drop(first);
     assert!(!p.exists(), "the lock goes when the station ends");
-    let again = Lock::acquire(&p).unwrap();
-    drop(again);
-    // a lock that nobody keeps fresh (the station was killed) does not block for ever
+    drop(Lock::acquire(&p).unwrap());
+}
+
+#[test]
+fn a_lock_left_behind_by_a_station_that_is_gone_is_taken_over() {
+    let r = rig("leftlock");
+    let p = paths(&r.dirs, "demo").lock;
+    // this program's own lock that nobody holds any more (killed, window closed): free, even if the number is in use again
+    fs::write(&p, format!("999999\n{HELD_MARK}\n")).unwrap();
+    assert!(!station_running(&p));
+    drop(Lock::acquire_with(&p, &|_| Some(true)).unwrap());
+    // a lock of an earlier version holds only the number: a fresh file, but no station has that number any more
     fs::write(&p, "999999").unwrap();
+    drop(Lock::acquire_with(&p, &|_| Some(false)).unwrap());
+    // ... and it is one: refused, however old the file is
     let old = std::time::SystemTime::now() - Duration::from_secs(600);
-    fs::File::options()
-        .write(true)
-        .open(&p)
-        .unwrap()
-        .set_modified(old)
-        .unwrap();
-    assert!(Lock::acquire(&p).is_ok());
+    let write_old = || {
+        fs::write(&p, "999999").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    write_old();
+    assert!(Lock::acquire_with(&p, &|_| Some(true)).is_err());
+    // the system cannot be asked: the age of the file decides, as before
+    write_old();
+    assert!(Lock::acquire_with(&p, &|_| None).is_ok());
+    fs::write(&p, "999999").unwrap();
+    assert!(Lock::acquire_with(&p, &|_| None).is_err());
+}
+
+#[test]
+fn only_a_process_of_this_program_counts_as_a_station() {
+    assert!(is_our_name("stonewave") && is_our_name("Stonewave.EXE\n"));
+    assert!(!is_our_name("explorer.exe") && !is_our_name(""));
+    assert!(tasklist_is_ours(
+        "\"stonewave.exe\",\"4321\",\"Console\",\"1\",\"9.000 K\"\r\n"
+    ));
+    assert!(!tasklist_is_ours(
+        "\"notepad.exe\",\"4321\",\"Console\",\"1\",\"9.000 K\"\r\n"
+    ));
+    assert!(!tasklist_is_ours(
+        "INFO: No tasks are running which match the specified criteria.\r\n"
+    ));
+    // this very process, asked of the real system
+    assert_eq!(is_stonewave_process(std::process::id()), Some(true));
+    assert_eq!(is_stonewave_process(4_000_000), Some(false));
 }
 
 #[test]
@@ -1179,6 +1545,9 @@ fn the_status_text_says_sessions_and_counts_without_any_text() {
         next_seq: Some(9),
         runs: vec![1_000, 1_100],
         done: vec![],
+        workdirs: vec![],
+        made: vec![],
+        unanswered: vec![],
     }
     .save(&p.state)
     .unwrap();
@@ -1396,4 +1765,45 @@ fn the_wake_writes_its_process_id_where_a_new_station_can_find_it() {
     let st = make(&r, cfg(&r), &wave, &spawn, &no_program);
     let req = st.plan("x", None, &st.cfg.workdir).unwrap();
     assert_eq!(req.pid_file, Some(st.paths.child.clone()));
+}
+
+#[test]
+fn only_the_folders_the_station_makes_itself_are_noted_as_made() {
+    let r = rig("made");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    // the working folder is not there yet: the station makes it
+    let mut c = cfg(&r);
+    c.workdir = r.root.join("home").join("new-folder");
+    let work = c.workdir.clone();
+    let mut st = make(&r, c, &wave, &spawn, &no_program);
+    prepare(&mut st).unwrap();
+    st.keep_made();
+    let text = crate::agent::dirs::text(&work);
+    assert_eq!(
+        StationState::load(&r.dirs.state.join("demo.station.json")).made,
+        vec![text.clone()]
+    );
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say(
+        "inbox",
+        inbox(vec![item("e-1", "r-1", 2, "member", false, "hello")], 2),
+    );
+    st.cycle();
+    let below = |p: PathBuf| crate::agent::dirs::text(&p);
+    assert_eq!(
+        st.state.made,
+        vec![
+            text,
+            below(work.join("rooms")),
+            below(work.join("rooms").join("r-1"))
+        ]
+    );
+
+    // a folder that was already there is the person's: not noted
+    let r = rig("notmade");
+    let mut st = make(&r, cfg(&r), &wave, &spawn, &no_program);
+    prepare(&mut st).unwrap();
+    assert!(st.state.made.is_empty());
 }
