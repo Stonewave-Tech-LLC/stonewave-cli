@@ -111,25 +111,14 @@ pub(crate) fn running_as_root() -> bool {
     }
 }
 
-/// `stonewave agent ...`. `lang` is the global `--lang`: German unless `--lang en` was given (the locale is not asked).
+/// The menu's way in: the words after `agent`, split and run like any command line.
 pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    // `stonewave agent station ...` has its own words and options
-    if raw.first().map(String::as_str) == Some("station") {
-        return station_cli::main(&raw[1..], lang);
-    }
-    let args = match cli::parse(raw, lang) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!(
-                "stonewave agent: {e}\n{}",
-                lang.pick(
-                    "Hilfe: `stonewave agent --help`.",
-                    "Try `stonewave agent --help`."
-                )
-            );
-            return ExitCode::from(2);
-        }
-    };
+    let words = std::iter::once("agent".to_owned()).chain(raw.iter().cloned());
+    crate::line::run(crate::line::split(words.collect(), lang), lang)
+}
+
+/// `stonewave agent ...` (without `station`). `lang` is the global `--lang`: German unless `--lang en` was given (the locale is not asked).
+pub(crate) fn run_agent(args: cli::Args, lang: Lang) -> ExitCode {
     if args.sub == cli::Sub::Help {
         print!("{}", cli::help(lang));
         return ExitCode::SUCCESS;

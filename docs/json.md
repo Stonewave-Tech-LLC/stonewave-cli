@@ -383,7 +383,7 @@ agent mode, with exit code `4` and one sentence ("Das darf nur ein Mensch." / "O
 {"schema": "stonewave.error/1", "error": "not_allowed", "reason": "human_only", "applicable": false, "action": "account.logout", "group": "sign_in_security", "as": "agent", "message": "Only a person may do this."}
 ```
 
-`action` is the id in the list (`null` for a command that is not in the list at all: an unknown or unlisted command is never released by accident), `group`
+`action` is the id in the list (`null` for a command that is not in the list at all, and for a command line the program cannot read: an unknown or unlisted command is never released by accident), `group`
 the group of `human_only_groups` (or `not_released`). The `message` is English in both languages (rule 9). The three commands that read with a
 person's sign-in in the list (`whoami`, `company show`, `fleet`) are the exception: in agent mode they read with the agent's own key as above.
 

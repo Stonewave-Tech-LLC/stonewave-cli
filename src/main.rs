@@ -16,6 +16,7 @@ mod flow;
 mod health;
 mod health_checks;
 mod lang;
+mod line;
 mod logs;
 mod no_input;
 mod operations;
@@ -287,7 +288,15 @@ fn try_help(lang: Lang) -> &'static str {
 }
 
 /// The command line, or what is wrong with it in words of `lang` (German unless `--lang en`; exit code 2 either way).
+#[cfg(test)]
 fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, String> {
+    let args = read(raw, lang)?;
+    check(&args, lang)?;
+    Ok(args)
+}
+
+/// The words and options of a command line: which command, with what. Whether they go together is [`check`]'s.
+fn read(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, String> {
     let mut args = Args {
         command: Command::Connect,
         term: term::Options::default(),
@@ -433,6 +442,11 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             }
         }
     }
+    Ok(args)
+}
+
+/// Whether the options fit the command.
+fn check(args: &Args, lang: Lang) -> Result<(), String> {
     if args.json
         && !matches!(
             args.command,
@@ -588,7 +602,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             )
             .into());
     }
-    Ok(args)
+    Ok(())
 }
 
 /// `stonewave server check|health|updates|logs|services|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
@@ -960,71 +974,49 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(code) = agent::agent_mode::main_gate(&raw, &explicit, lang) {
+    // split once: what agent mode checks is the value that runs
+    let line = line::split(raw.clone(), lang);
+    if let Some(code) = agent::agent_mode::main_gate(&raw, &line, &explicit, lang) {
         return code;
     }
-    // `stonewave agent ...` has its own words and options
-    let raw = match expand_server(raw, lang) {
-        Ok(r) => r,
+    line::run(line, lang)
+}
+
+/// The menu of coding agents, or its plain page.
+fn run_menu(req: MenuRequest, lang: Lang) -> ExitCode {
+    use crossterm::tty::IsTty;
+    let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
+    // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu). `--no-input` means the same
+    if req.plain || no_input::on() {
+        return if req.agents {
+            agent::menu::main(false, lang)
+        } else {
+            agent::menu::start_main(lang)
+        };
+    }
+    if on_terminal && !no_input::on() {
+        // the home page, the search and the help speak the language asked for; the pages below the home page are German
+        return agent::tui::main(req.agents, lang);
+    }
+    if req.agents {
+        return agent::menu::main(false, lang);
+    }
+    // a bare `stonewave` with nobody at a terminal used to fall through to `connect`. On a PC that is no server command: the plain start
+    // page is what a person who pipes it wants (exit 0), like `--plain`
+    if platform::Os::current() != platform::Os::Linux {
+        return agent::menu::start_main(lang);
+    }
+    match read(Vec::new(), lang) {
+        Ok(args) => run_main(args, lang),
         Err(e) => {
             eprintln!("stonewave: {e}\n{}", try_help(lang));
-            return ExitCode::from(2);
-        }
-    };
-    // `stonewave actions`: the list of everything this program does, for agents and scripts
-    if raw.first().map(String::as_str) == Some("actions") {
-        return actions::main(&raw[1..], lang);
-    }
-    // `stonewave admin ...`: the interim signer for agent certificates, and the commands that make a server trust it (own words and options)
-    if raw.first().map(String::as_str) == Some("admin") {
-        return admin::main(&raw[1..], lang);
-    }
-    if raw.first().map(String::as_str) == Some("agent") {
-        return agent::main(&raw[1..], lang);
-    }
-    // `stonewave update` has its own words and options
-    if raw.first().map(String::as_str) == Some("update") {
-        return update::main(&raw[1..], lang);
-    }
-    // sign in, sign out, who am I, my company: `login`, `logout`, `whoami`, `company show`
-    if matches!(
-        raw.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "company" | "fleet" | "account")
-    ) {
-        return agent::signin::main(&raw, lang);
-    }
-    // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
-    if let Some(req) = menu_request(&raw) {
-        use crossterm::tty::IsTty;
-        let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
-        // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu). `--no-input` means the same
-        if req.plain || no_input::on() {
-            return if req.agents {
-                agent::menu::main(false, lang)
-            } else {
-                agent::menu::start_main(lang)
-            };
-        }
-        if on_terminal && !no_input::on() {
-            // the home page, the search and the help speak the language asked for; the pages below the home page are German
-            return agent::tui::main(req.agents, lang);
-        }
-        if req.agents {
-            return agent::menu::main(false, lang);
-        }
-        // a bare `stonewave` with nobody at a terminal used to fall through to `connect`. On a PC that is no server command: the plain start
-        // page is what a person who pipes it wants (exit 0), like `--plain`
-        if platform::Os::current() != platform::Os::Linux {
-            return agent::menu::start_main(lang);
+            ExitCode::from(2)
         }
     }
-    let args = match parse(raw, lang) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("stonewave: {e}\n{}", try_help(lang));
-            return ExitCode::from(2);
-        }
-    };
+}
+
+/// The commands of [`read`].
+fn run_main(args: Args, lang: Lang) -> ExitCode {
     // not a Linux server: one calm line and exit code 4, before any check runs (a wrong command line above stays exit 2)
     if let Some(code) = server_gate(&args, lang) {
         return code;
