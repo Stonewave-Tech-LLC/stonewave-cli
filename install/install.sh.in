@@ -1,23 +1,41 @@
 #!/bin/sh
-# Stonewave CLI installer, version @VERSION@.
+# Stonewave CLI server installer, version @VERSION@. Runs as root.
 #
 # Short on purpose, so you can read it before running it. It:
 #   1. picks the file for this CPU (x86_64 or aarch64),
 #   2. downloads it over HTTPS,
 #   3. checks its SHA-256 against the value written below (nothing is installed on a mismatch),
-#   4. installs it as /usr/local/bin/stonewave,
-#   5. runs `stonewave doctor` (read only).
+#   4. checks that the program starts, then puts it in place in one step as /usr/local/bin/stonewave,
+#   5. restarts the daemon if it is running (an update), and goes back to the old program if that fails,
+#   6. runs `stonewave doctor` (read only).
+# Running it again changes nothing. An interrupted run leaves a working program in place. It never
+# replaces a newer version with an older one.
 #
 # Options:
 #   --dry-run      check everything, install nothing (works without root)
 #   --from FILE    use a local file instead of downloading (still checked)
+#   --remove       remove the program again (disconnect the server first: sudo stonewave revoke)
+
+# Nothing is taken over from the environment of the caller.
+PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+unset CDPATH ENV TMPDIR CURL_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR WGETRC \
+    http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+IFS='
+'
 set -eu
+umask 022
 
 VERSION="@VERSION@"
 BASE="@BASE@"
 SHA256_X86_64="@SHA256_X86_64@"
 SHA256_AARCH64="@SHA256_AARCH64@"
 TARGET=/usr/local/bin/stonewave
+UNITS=/etc/systemd/system
+
+tmp=
+ours=no
 
 say() { printf '  %s\n' "$*"; }
 fail() {
@@ -25,65 +43,145 @@ fail() {
     exit 1
 }
 
-dry_run=no
-from=
-while [ $# -gt 0 ]; do
-    case "$1" in
-    --dry-run) dry_run=yes ;;
-    --from)
-        [ $# -ge 2 ] || fail "--from needs a file"
-        from=$2
-        shift
-        ;;
-    *) fail "unknown option: $1" ;;
-    esac
-    shift
-done
+cleanup() {
+    [ -z "$tmp" ] || rm -rf "$tmp"
+    [ "$ours" = no ] || rm -f "$TARGET.new" "$TARGET.old"
+}
 
-[ "$(uname -s)" = Linux ] || fail "Linux only"
-case "$(uname -m)" in
-x86_64 | amd64) arch=x86_64 want=$SHA256_X86_64 ;;
-aarch64 | arm64) arch=aarch64 want=$SHA256_AARCH64 ;;
-*) fail "unsupported CPU: $(uname -m)" ;;
-esac
-if [ "$dry_run" = no ] && [ "$(id -u)" -ne 0 ]; then
-    fail "run as root: sudo sh install.sh (or --dry-run to only check)"
-fi
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is missing"
+sum_of() { sha256sum "$1" | cut -d' ' -f1; }
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-trap 'rm -rf "$tmp"; exit 130' INT TERM
+# the version `stonewave --version` names ("stonewave 1.2.3 (abc)"), empty when the program does not say it
+version_of() {
+    "$1" --version 2>/dev/null | sed -n '1s/^stonewave \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p'
+}
 
-if [ -n "$from" ]; then
-    cp "$from" "$tmp/stonewave" || fail "cannot read $from"
-else
-    url="$BASE/stonewave-$arch-linux"
-    say "downloading stonewave $VERSION for $arch"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/stonewave" "$url" || fail "download failed: $url"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q --https-only -O "$tmp/stonewave" "$url" || fail "download failed: $url"
+# true when the unit $1 is running or starts with the machine
+in_use() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    systemctl is-active --quiet "$1" || systemctl is-enabled --quiet "$1" 2>/dev/null
+}
+
+need_root() {
+    [ "$(id -u)" -eq 0 ] || fail "run as root: sudo sh install.sh (or --dry-run to only check)"
+}
+
+remove() {
+    need_root
+    for unit in stonewaved.service stonewave-sshd.service; do
+        if [ -e "$UNITS/$unit" ] && in_use "$unit"; then
+            fail "$unit is still in use. Disconnect the server first: sudo stonewave revoke. Nothing was removed."
+        fi
+    done
+    if [ -e "$TARGET" ]; then
+        rm -f "$TARGET"
+        say "removed $TARGET"
     else
-        fail "needs curl or wget"
+        say "$TARGET is not there: nothing to remove"
     fi
-fi
+    say "kept: the settings, keys, logs, users and service files of a set up server"
+}
 
-got=$(sha256sum "$tmp/stonewave" | cut -d' ' -f1)
-say "sha256    $got"
-say "expected  $want"
-[ "$got" = "$want" ] || fail "checksum does not match. Nothing was installed."
-say "checksum ok"
+install_it() {
+    case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 want=$SHA256_X86_64 ;;
+    aarch64 | arm64) arch=aarch64 want=$SHA256_AARCH64 ;;
+    *) fail "unsupported CPU: $(uname -m)" ;;
+    esac
+    [ "$dry_run" = yes ] || need_root
+    command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is missing"
 
-if [ "$dry_run" = yes ]; then
-    say "dry run: would install $TARGET"
-    exit 0
-fi
+    if [ -f "$TARGET" ]; then
+        if [ "$(sum_of "$TARGET")" = "$want" ]; then
+            say "stonewave $VERSION is already installed as $TARGET: nothing to do"
+            exit 0
+        fi
+        have=$(version_of "$TARGET") || have=
+        if [ -n "$have" ] && [ "$have" != "$VERSION" ] &&
+            [ "$(printf '%s\n%s\n' "$have" "$VERSION" | sort -V | tail -n 1)" = "$have" ]; then
+            fail "$TARGET is version $have, newer than $VERSION. Nothing was changed."
+        fi
+    fi
 
-install -m 0755 "$tmp/stonewave" "$TARGET.new"
-mv -f "$TARGET.new" "$TARGET"
-say "installed $TARGET"
-# exec replaces this shell, so its EXIT trap would never run: clean up first.
-rm -rf "$tmp"
-trap - EXIT INT TERM
-exec "$TARGET" doctor
+    trap cleanup EXIT
+    trap 'exit 130' HUP INT TERM
+    tmp=$(mktemp -d)
+
+    if [ -n "$from" ]; then
+        cp "$from" "$tmp/stonewave" || fail "cannot read $from"
+    else
+        url="$BASE/stonewave-$arch-linux"
+        say "downloading stonewave $VERSION for $arch"
+        if command -v curl >/dev/null 2>&1; then
+            # -q (first): no curlrc
+            curl -q -fsSL --proto '=https' --tlsv1.2 -o "$tmp/stonewave" "$url" || fail "download failed: $url"
+        elif command -v wget >/dev/null 2>&1; then
+            wget --no-config -q --https-only -O "$tmp/stonewave" "$url" || fail "download failed: $url"
+        else
+            fail "needs curl or wget"
+        fi
+    fi
+
+    got=$(sum_of "$tmp/stonewave")
+    say "sha256    $got"
+    say "expected  $want"
+    [ "$got" = "$want" ] || fail "checksum does not match. Nothing was installed."
+    say "checksum ok"
+
+    if [ "$dry_run" = yes ]; then
+        say "dry run: would install $TARGET"
+        exit 0
+    fi
+
+    # next to the target (not in /tmp, which may forbid running programs), and started once before it replaces anything
+    ours=yes
+    rm -f "$TARGET.new" "$TARGET.old"
+    install -m 0755 "$tmp/stonewave" "$TARGET.new" || fail "cannot write to /usr/local/bin. Nothing was changed."
+    "$TARGET.new" --version >/dev/null 2>&1 || fail "the program does not start on this machine. Nothing was changed."
+    [ ! -f "$TARGET" ] || cp -p "$TARGET" "$TARGET.old"
+    mv -f "$TARGET.new" "$TARGET"
+    say "installed $TARGET"
+
+    if [ -e "$UNITS/stonewaved.service" ] && command -v systemctl >/dev/null 2>&1; then
+        if ! systemctl try-restart stonewaved.service; then
+            [ -f "$TARGET.old" ] || fail "the daemon did not restart: see systemctl status stonewaved"
+            mv -f "$TARGET.old" "$TARGET"
+            systemctl try-restart stonewaved.service || true
+            fail "the daemon did not restart. The program that was there before is back."
+        fi
+    fi
+}
+
+main() {
+    dry_run=no
+    from=
+    removing=no
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --dry-run) dry_run=yes ;;
+        --remove) removing=yes ;;
+        --from)
+            [ $# -ge 2 ] || fail "--from needs a file"
+            from=$2
+            shift
+            ;;
+        *) fail "unknown option: $1" ;;
+        esac
+        shift
+    done
+
+    [ "$(uname -s)" = Linux ] || fail "Linux only"
+    if [ "$removing" = yes ]; then
+        [ "$dry_run" = no ] && [ -z "$from" ] || fail "--remove takes no other option"
+        remove
+        exit 0
+    fi
+    install_it
+
+    # exec replaces this shell, so its EXIT trap would never run: clean up first.
+    cleanup
+    trap - EXIT HUP INT TERM
+    exec "$TARGET" doctor
+}
+
+# The whole file has to be here before anything happens.
+main "$@"
