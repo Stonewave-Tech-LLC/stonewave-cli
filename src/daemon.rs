@@ -143,11 +143,7 @@ fn services_value(
     look: fn() -> crate::services::Report,
     settled: &RefCell<crate::services_frame::Settled>,
 ) -> Option<serde_json::Value> {
-    let r = look();
-    settled
-        .borrow_mut()
-        .passes(&r)
-        .then(|| crate::services_frame::value(now_secs(), &r))
+    settled.borrow_mut().frame(now_secs(), look())
 }
 
 /// The text of the health report of this machine.

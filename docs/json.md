@@ -97,7 +97,7 @@ The object carries no secrets and no path of the user's profile.
 
 ### `stonewave.services/1`: what runs on a server
 
-`server services --json` (`src/services.rs`) is read only. It looks at four things: the names and states of systemd units, the listening ports of `ss -ltnH` (as root `ss -ltnpH`, to map a port to its process), one fixed version command per product, and, when Docker runs, one `docker ps -a --format` with a fixed template (container name, image, state and the labels `service`, `role`, `destination`, `com.docker.compose.project`, `com.docker.compose.service`). It never uses `docker inspect`, environment values, mounts, other labels, config contents, log lines, user or mailbox names or the paths of configs. Images are reported without the registry host.
+`server services --json` (`src/services.rs`) is read only. It looks at four things: the names and states of systemd units, the listening ports of `ss -ltnH` (as root `ss -ltnpH`, to map a port to its process), one fixed version command per product, and, when Docker runs, one `docker ps -a --format` with a fixed template (container name, image, state and the labels `service`, `role`, `destination`, `com.docker.compose.project`, `com.docker.compose.service`, and how long ago it was made). It never uses `docker inspect`, environment values, mounts, other labels, config contents, log lines, user or mailbox names or the paths of configs. Images are reported without the registry host.
 
 ```json
 {

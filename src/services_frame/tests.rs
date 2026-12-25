@@ -124,7 +124,52 @@ fn item(id: &str, name: &str) -> Item {
         state: State::Running,
         units: Vec::new(),
         ports: BTreeMap::new(),
+        brief: false,
     }
+}
+
+#[test]
+fn a_container_made_a_moment_ago_is_not_sent_and_no_gap_says_so() {
+    let young = Item {
+        brief: true,
+        ..item("container:job-1", "postgres:16")
+    };
+    let r = report(vec![item("container:db", "postgres:16"), young], vec![]);
+    let v = value(1, &r);
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["container:db"]);
+    assert_eq!(v["not_collected"], serde_json::json!([]));
+}
+
+#[test]
+fn a_young_container_wave_was_told_about_stays_in_the_report() {
+    let ids = |v: Value| -> Vec<String> {
+        let items = v["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let at = |name: &str, brief: bool| Item {
+        brief,
+        ..item(name, "postgres:16")
+    };
+    let mut settled = Settled::default();
+    let mut frame = |items: Vec<Item>| ids(settled.frame(1, report(items, vec![])).unwrap());
+    assert_eq!(frame(vec![at("container:db", false)]), ["container:db"]);
+    // made anew under its name, also after a look that fell between the old and the new one
+    assert_eq!(frame(vec![at("container:db", true)]), ["container:db"]);
+    assert!(frame(vec![]).is_empty());
+    assert_eq!(
+        frame(vec![at("container:db", true), at("container:new", true)]),
+        ["container:db"]
+    );
+    assert_eq!(frame(vec![at("container:new", false)]), ["container:new"]);
 }
 
 fn gap(what: &'static str, reason: String) -> Gap {

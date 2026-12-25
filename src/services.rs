@@ -11,7 +11,7 @@
 //! * the version, only from one fixed version command per product (`caddy version`, `nginx -v`, ...);
 //! * Docker, only through **one** command, `docker ps -a --format <template>`, with a fixed template that names exactly these fields: the
 //!   container name, the image, the state and the labels `service`, `role`, `destination` (Kamal), `com.docker.compose.project` and
-//!   `com.docker.compose.service`. Images are reported without their registry host.
+//!   `com.docker.compose.service`, and how long ago the container was made. Images are reported without their registry host.
 //!
 //! `health_checks.rs` deliberately does not call Docker. **This module is the one place that does**, and only in the way described above:
 //! never `docker inspect`, never environment values, mounts, other labels, config file contents, log lines, user or mailbox names, or the
@@ -201,6 +201,9 @@ pub struct Item {
     pub state: State,
     pub units: Vec<String>,
     pub ports: BTreeMap<u16, Scope>,
+    /// A single container made only a few minutes ago, maybe one that is gone again in a moment. It is listed here, but the daemon
+    /// does not tell Wave about it until it is older.
+    pub brief: bool,
 }
 
 /// Something that could not be read: never "nothing there". English for the JSON, German for the screen.
@@ -455,8 +458,8 @@ fn parse_listeners(text: &str) -> Vec<Listener> {
 
 // ---------------------------------------------------------------- docker
 
-/// The one template of `docker ps -a --format`: name, image, state and the six labels. A constant: nothing of the machine is in it.
-const DOCKER_FORMAT: &str = "{{.Names}}\\t{{.Image}}\\t{{.State}}\\t{{.Label \"service\"}}\\t{{.Label \"role\"}}\\t{{.Label \"destination\"}}\\t{{.Label \"com.docker.compose.project\"}}\\t{{.Label \"com.docker.compose.service\"}}";
+/// The one template of `docker ps -a --format`: name, image, state, the six labels and the age. A constant: nothing of the machine is in it.
+const DOCKER_FORMAT: &str = "{{.Names}}\\t{{.Image}}\\t{{.State}}\\t{{.Label \"service\"}}\\t{{.Label \"role\"}}\\t{{.Label \"destination\"}}\\t{{.Label \"com.docker.compose.project\"}}\\t{{.Label \"com.docker.compose.service\"}}\\t{{.RunningFor}}";
 
 struct Container {
     name: String,
@@ -468,6 +471,21 @@ struct Container {
     destination: String,
     compose_project: String,
     compose_service: String,
+    young: bool,
+}
+
+/// Made less than ten minutes ago, read from what docker prints for `.RunningFor` ("3 seconds ago", "About a minute ago",
+/// "9 minutes ago"). Anything else counts as older: when in doubt the container is reported.
+fn is_young(age: &str) -> bool {
+    let Some(age) = age.trim().strip_suffix(" ago") else {
+        return false;
+    };
+    match age.split_once(' ') {
+        Some((_, "second" | "seconds")) | Some(("Less", "than a second")) => true,
+        Some(("About", "a minute")) => true,
+        Some((n, "minute" | "minutes")) => n.parse::<u32>().is_ok_and(|n| n < 10),
+        _ => false,
+    }
 }
 
 fn container_state(s: &str) -> State {
@@ -478,7 +496,7 @@ fn container_state(s: &str) -> State {
     }
 }
 
-/// The rows of `docker ps -a --format`. A row that is not eight tab separated fields, or whose name or image is not plain, is left out.
+/// The rows of `docker ps -a --format`. A row that is not nine tab separated fields, or whose name or image is not plain, is left out.
 /// Labels that are not plain are read as empty (so such a container is never taken for a Kamal app); both are counted.
 ///
 /// Returns the containers and how many rows (or labels) could not be read: the caller says so under `not_collected`.
@@ -487,7 +505,7 @@ fn parse_containers(text: &str) -> (Vec<Container>, usize) {
     let mut out = Vec::new();
     for l in text.lines().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = l.split('\t').collect();
-        if f.len() != 8 || !plain(f[0], 128, false) {
+        if f.len() != 9 || !plain(f[0], 128, false) {
             dropped += 1;
             continue;
         }
@@ -518,6 +536,7 @@ fn parse_containers(text: &str) -> (Vec<Container>, usize) {
             destination,
             compose_project,
             compose_service,
+            young: is_young(f[8]),
         });
     }
     (out, dropped)
@@ -566,6 +585,7 @@ fn container_items(containers: &[Container]) -> Vec<Item> {
                 state: c.state,
                 units: Vec::new(),
                 ports: BTreeMap::new(),
+                brief: false,
             });
             item.state = best_of(item.state, c.state);
             item.units.push(unit);
@@ -587,6 +607,7 @@ fn container_items(containers: &[Container]) -> Vec<Item> {
                 state: c.state,
                 units,
                 ports: BTreeMap::new(),
+                brief: c.young,
             },
         );
     }
@@ -708,6 +729,7 @@ pub fn collect(p: &dyn Probe) -> Report {
                 state: u.state,
                 units: vec![u.name.clone()],
                 ports: BTreeMap::new(),
+                brief: false,
             },
         );
     }
@@ -1238,7 +1260,7 @@ mod tests {
 
     fn row(name: &str, image: &str, state: &str, labels: [&str; 5]) -> String {
         format!(
-            "{name}\t{image}\t{state}\t{}\t{}\t{}\t{}\t{}\n",
+            "{name}\t{image}\t{state}\t{}\t{}\t{}\t{}\t{}\t3 weeks ago\n",
             labels[0], labels[1], labels[2], labels[3], labels[4]
         )
     }
@@ -1252,6 +1274,52 @@ mod tests {
                 SS,
                 "LISTEN 0 4096 127.0.0.1:2375 0.0.0.0:* users:((\"dockerd\",pid=2,fd=4))\n",
             )
+    }
+
+    #[test]
+    fn only_a_single_container_made_a_moment_ago_is_marked_brief() {
+        for young in [
+            "Less than a second ago",
+            "1 second ago",
+            "45 seconds ago",
+            "About a minute ago",
+            "9 minutes ago",
+        ] {
+            assert!(is_young(young), "{young}");
+        }
+        for old in [
+            "10 minutes ago",
+            "59 minutes ago",
+            "About an hour ago",
+            "3 weeks ago",
+            "",
+            "soon",
+        ] {
+            assert!(!is_young(old), "{old}");
+        }
+        let fresh = |line: String| line.replace("3 weeks ago", "2 minutes ago");
+        let out = [
+            fresh(row("job", "postgres:16", "running", ["", "", "", "", ""])),
+            row("db", "postgres:16", "running", ["", "", "", "", ""]),
+            fresh(row(
+                "kamal-proxy",
+                "basecamp/kamal-proxy:v0.8",
+                "running",
+                ["", "", "", "", ""],
+            )),
+            fresh(row(
+                "app-web-abc",
+                "example/app:abc",
+                "running",
+                ["app", "web", "", "", ""],
+            )),
+        ]
+        .concat();
+        let r = collect(&docker_server().docker_says(&out));
+        assert!(item(&r, "container:job").brief);
+        assert!(!item(&r, "container:db").brief);
+        // a Kamal app is a service of its own kind, however new its containers are
+        assert!(!item(&r, "kamal:app:web").brief);
     }
 
     #[test]
@@ -1277,10 +1345,11 @@ mod tests {
             "{{.Label \"destination\"}}",
             "{{.Label \"com.docker.compose.project\"}}",
             "{{.Label \"com.docker.compose.service\"}}",
+            "{{.RunningFor}}",
         ] {
             assert!(ps[0].contains(field), "{field}");
         }
-        assert_eq!(ps[0].matches("{{").count(), 8, "exactly eight fields");
+        assert_eq!(ps[0].matches("{{").count(), 9, "exactly nine fields");
         assert!(
             asked
                 .iter()
