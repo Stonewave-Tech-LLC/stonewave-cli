@@ -78,7 +78,8 @@ before(async () => {
       if (name === 'rooms') return reply({ items: wire.rooms });
       if (name === 'inbox') {
         const mine = wire.items.filter((i) => i.seq > a.since_seq).slice(0, a.limit);
-        if (mine.some((i) => i.huge)) return reply({ error: { code: 'result_too_large' } }, true);          // the answer would be over the limit of the MCP endpoint
+        // the answer would be over the limit of the MCP endpoint; asked for one item, Wave names the entry that does not fit
+        if (mine.some((i) => i.huge)) return reply({ error: { code: 'result_too_large', ...(a.limit === 1 && wire.mode !== 'no-seq' ? { details: { seq: wire.mode === 'seq-not-ahead' ? a.since_seq : mine[0].seq } } : {}) } }, true);
         // A cursor that does not advance can make a full-page loop run forever.
         // Return a normal answer after two malformed ones to bound the red test.
         const stalled = wire.mode === 'stalled-cursor' && wire.calls.filter((c) => c.name === 'inbox').length <= 2;
@@ -533,7 +534,7 @@ test('an answer that is too large: fewer items per ask, down to one; one entry t
   assert.equal(r.code, 0);
   const told = r.lines.filter((l) => l.includes('| entry '));
   assert.deepEqual(told.map((l) => /seq (\d+)/.exec(l)[1]), ['1', '3', '4'], r.lines.join('\n'));
-  assert.deepEqual(r.lines.filter((l) => l.includes('too large')), ['fleet: skipped one inbox entry (seq 2) that is too large to read; it stays in Wave, read it with the entry tool']);
+  assert.deepEqual(r.lines.filter((l) => l.includes('too large')), ['fleet: skipped one inbox entry (seq 2) that is too large to read; it stays in Wave']);
   const sizes = wire.calls.filter((c) => c.name === 'inbox').map((c) => c.args.limit);
   assert.ok(sizes.includes(25) && sizes.includes(1), 'it asked for fewer items first: ' + sizes.join(','));
   assert.equal(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).next_seq, 4, 'and the state moved past it');
@@ -543,28 +544,36 @@ test('an answer that is too large: fewer items per ask, down to one; one entry t
   assert.deepEqual(again.lines, []); assert.ok(wire.calls.every((c) => c.args.limit === 50 || c.name !== 'inbox'), 'no more shrinking');
 });
 
-test('the entry that is too large sits far ahead: found by halving, not one by one', async () => {
+test('the entry that is too large sits far ahead: Wave names it, nothing is searched', async () => {
   wire.items = [item(1), item(40_000, { huge: true }), item(40_001)];
   const r = await once({ fromStart: true });
-  assert.deepEqual(r.lines.filter((l) => l.includes('too large')), ['fleet: WARNING: an inbox entry is too large to read; skipped from seq 2 to 40000. Other entries in that range MAY BE MISSING here; look for them in Wave']);
+  assert.deepEqual(r.lines.filter((l) => l.includes('too large')), ['fleet: skipped one inbox entry (seq 40000) that is too large to read; it stays in Wave']);
   assert.deepEqual(r.lines.filter((l) => l.includes('| entry ')).map((l) => /seq (\d+)/.exec(l)[1]), ['1', '40001']);
-  assert.ok(wire.calls.filter((c) => c.name === 'inbox').length < 80, 'about 2 log2(distance) calls, not 40000');
+  assert.ok(wire.calls.filter((c) => c.name === 'inbox').length < 20, 'halving the page, then going on from the named number');
 });
 
-// Until Wave names the number itself, the search can pass over normal entries when several large ones sit close together: it has to say so.
-test('several entries that are too large: every number passed over is inside a loud warning', async () => {
+test('several entries that are too large: each is skipped by itself, every other one is shown', async () => {
   wire.items = Array.from({ length: 9 }, (_, i) => item(i + 1, { huge: [1, 2, 4, 8].includes(i + 1) }));
   const r = await once({ fromStart: true });
   assert.equal(r.code, 0);
-  const shown = r.lines.filter((l) => l.includes('| entry ')).map((l) => Number(/seq (\d+)/.exec(l)[1]));
-  const said = new Set(shown);
-  for (const l of r.lines) {
-    const range = /MAY BE MISSING/.test(l) && /from seq (\d+) to (\d+)/.exec(l);
-    const one = /skipped one inbox entry \(seq (\d+)\)/.exec(l);
-    if (range) for (let n = Number(range[1]); n <= Number(range[2]); n++) said.add(n);
-    if (one) said.add(Number(one[1]));
+  assert.deepEqual(r.lines.filter((l) => l.includes('| entry ')).map((l) => Number(/seq (\d+)/.exec(l)[1])), [3, 5, 6, 7, 9], r.lines.join('\n'));
+  assert.deepEqual(r.lines.filter((l) => l.includes('too large')).map((l) => Number(/seq (\d+)/.exec(l)[1])), [1, 2, 4, 8]);
+});
+
+test('too large and no usable number: nothing is skipped, and it is said', async () => {
+  for (const mode of ['no-seq', 'seq-not-ahead']) {
+    dir = mkdtempSync(join(tmpdir(), 'fleet-watch-'));
+    wire.mode = mode; wire.items = [item(1, { huge: true }), item(2)];
+    const r = await once({ fromStart: true });
+    assert.equal(r.code, 1, mode);
+    assert.deepEqual(r.lines, ['fleet: cannot read the inbox: the answer is too large and Wave names no entry to skip.'], mode);
+    // --check says the same, asked as a program
+    writeFileSync(join(dir, 'check.json'), '{"next_seq":0,"tasks":[],"stuck":[]}\n');
+    const checked = await runCheck(join(dir, 'check.json'), { FLEET_STREAM: 'off' });
+    assert.equal(checked.status, 1, mode);
+    assert.match(checked.stdout, /^fleet: check inbox: the answer is too large and Wave names no entry to skip\r?$/m, mode);
+    rmSync(dir, { recursive: true, force: true }); dir = null;
   }
-  assert.deepEqual([...said].sort((x, y) => x - y), [1, 2, 3, 4, 5, 6, 7, 8, 9], r.lines.join('\n'));
 });
 
 test('a broken state file is kept as .corrupt and said, not skipped silently; a state file that cannot be saved is its own message', async () => {
