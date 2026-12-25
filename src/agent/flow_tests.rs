@@ -3146,11 +3146,20 @@ fn key_of(id: &str, turn: &str) -> String {
 }
 
 fn twice(connects: &[(&There, &str)], after: Vec<Result<Reply, ConnectError>>) -> Rig {
+    twice_for("grok", connects, after)
+}
+
+/// [`twice`] where the person confirms this program.
+fn twice_for(
+    engine: &str,
+    connects: &[(&There, &str)],
+    after: Vec<Result<Reply, ConnectError>>,
+) -> Rig {
     let mut account = Vec::new();
     let mut wave = Vec::new();
     for (t, turn) in connects {
         account.extend(account_ok(
-            json!({"company": t.company, "company_name": t.company, "wave_url": t.wave}),
+            json!({"company": t.company, "company_name": t.company, "wave_url": t.wave, "engine": engine}),
         ));
         let mut m: Value = serde_json::from_str(&minted(false)).unwrap();
         m["key"] = json!(key_of(t.id, turn));
@@ -3492,4 +3501,251 @@ fn json_names_the_other_local_name_and_its_commands_parse() {
     let args = cli::parse(&words, Lang::En).unwrap();
     assert_eq!(args.agent.as_deref(), Some("agent-demo-acme"));
     assert_eq!(args.tool.as_deref(), Some("start_here"));
+}
+
+// ------------------------------------------------------------------ whose Wave the one `wave` entry is
+
+const OTHER_WAVE: There = There {
+    company: "example-co",
+    wave: "https://wave.other.test",
+    id: ID_C,
+};
+const HERE_URL: &str = "https://wave.test/mcp";
+
+/// The words of `agent run`, or why it starts nothing.
+fn run_of(rig: &Rig, agent: &str, cmd: &[&str]) -> Result<(), String> {
+    let exec = Fake::new(&["claude", "codex", "grok", "sh", "my-tool"]);
+    let cmd: Vec<String> = cmd.iter().map(|w| (*w).to_owned()).collect();
+    manage::plan_run(&rig.dirs, &exec, Some(agent), &cmd, Lang::En).map(|_| ())
+}
+
+fn grok_points_at(rig: &Rig, url: &str) {
+    std::fs::create_dir_all(rig.dirs.grok_config().parent().unwrap()).unwrap();
+    std::fs::write(
+        rig.dirs.grok_config(),
+        format!("[mcp_servers.wave]\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+}
+
+fn report_of(rig: &Rig, name: &str) -> (String, String) {
+    let st = State::load(&rig.dirs.state_file(name)).unwrap();
+    let exec = Fake::new(&["grok"]);
+    let r = rig.run(&exec, |ctx| manage::report(ctx, &st, None));
+    let entry = r.json["local"]["engine_entry"].as_str().unwrap().to_owned();
+    (entry, r.json["warnings"].to_string())
+}
+
+#[test]
+fn run_never_takes_a_key_to_the_wave_of_another_connection() {
+    let down = || reply(500, "{}");
+    let rig = twice(
+        &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+        vec![down(), down()],
+    );
+    connect_next(&rig);
+    // what `grok mcp add` wrote
+    grok_points_at(&rig, HERE_URL);
+    let (_, ui) = connect_next(&rig);
+    assert!(
+        ui.has(Kind::Note, "disconnect --agent agent-demo`"),
+        "{}",
+        ui.text()
+    );
+
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+    for cmd in [
+        &["grok"][..],
+        &["/opt/bin/grok", "--resume"],
+        &["C:\\tools\\Grok.CMD"],
+        // no engine named: the one it was connected for
+        &["sh", "-c", "grok --resume"],
+        &["my-tool"],
+    ] {
+        let e = run_of(&rig, SECOND, cmd).unwrap_err();
+        for part in [
+            "nothing was started",
+            "points at https://wave.test/mcp",
+            "connected to https://wave.other.test/mcp",
+            "disconnect --agent agent-demo`",
+        ] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        assert!(!e.contains("madeUp"), "{e}");
+    }
+    // another program has no `wave` entry here
+    assert_eq!(run_of(&rig, SECOND, &["codex"]), Ok(()));
+
+    assert_eq!(report_of(&rig, "agent-demo").0, "present");
+    let (entry, warnings) = report_of(&rig, SECOND);
+    assert_eq!(entry, "other_address");
+    assert!(
+        warnings.contains("`agent run` will not start it"),
+        "{warnings}"
+    );
+
+    // a file that says nothing: no telling where the entry goes, and another connection set it up
+    std::fs::remove_file(rig.dirs.grok_config()).unwrap();
+    let e = run_of(&rig, SECOND, &["grok"]).unwrap_err();
+    assert!(e.contains("cannot be read"), "{e}");
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+
+    // a key without a record: its Wave is not known
+    std::fs::remove_file(rig.dirs.state_file(SECOND)).unwrap();
+    grok_points_at(&rig, HERE_URL);
+    let e = run_of(&rig, SECOND, &["grok"]).unwrap_err();
+    assert!(e.contains("no connection record"), "{e}");
+}
+
+#[test]
+fn a_single_connection_runs_unless_its_entry_points_elsewhere() {
+    let rig = twice(&[(&FIRST_CO, "1")], vec![]);
+    connect_next(&rig);
+    // no file, a matching one, one without an address: as before
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+    for url in [HERE_URL, "https://Wave.test/mcp/"] {
+        grok_points_at(&rig, url);
+        assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+    }
+    std::fs::write(rig.dirs.grok_config(), "[mcp_servers.wave]\n").unwrap();
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+
+    grok_points_at(&rig, "https://wave.other.test/mcp");
+    let e = run_of(&rig, "agent-demo", &["grok"]).unwrap_err();
+    assert!(
+        e.contains("`stonewave agent connect` sets the entry up again"),
+        "{e}"
+    );
+
+    // and `disconnect` leaves an entry that goes somewhere else
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: None,
+                    wave: None,
+                    yes: true,
+                    keep_remote: true,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(
+        ui.text().contains("points at another address"),
+        "{}",
+        ui.text()
+    );
+    assert!(
+        exec.lines().iter().all(|l| !l.contains("mcp remove")),
+        "{:?}",
+        exec.lines()
+    );
+}
+
+/// Claude Code with `CLAUDE_CONFIG_DIR`: an old file at home without `wave`, the one in that folder with the first agent's.
+fn claude_folder(rig: &mut Rig) -> PathBuf {
+    let folder = rig.dirs.home.join("claude-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(rig.dirs.home.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+    rig.dirs.claude_home = folder.clone();
+    rig.dirs.claude_config_dir = Some(folder.clone());
+    folder.join(".claude.json")
+}
+
+fn connect_claude(rig: &Rig, add_fails: bool) -> (Outcome, TestUi, Vec<String>) {
+    let exec = Fake::new(&["claude", "node"]).with(move |_, a| {
+        if a == ["--version"] {
+            Some(ok_out("v20.1.0\n"))
+        } else if add_fails && a.get(1).map(String::as_str) == Some("add") {
+            Some(failed("MCP server wave already exists in user config"))
+        } else {
+            None
+        }
+    });
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect(&exec, &mut ui, &opts(Some(Engine::ClaudeCode)));
+    let mcp = exec
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains(" mcp "))
+        .collect();
+    (out, ui, mcp)
+}
+
+#[test]
+fn claude_config_dir_is_where_the_entry_of_another_connection_is_found() {
+    let mut rig = twice_for(
+        "claude-code",
+        &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+        vec![],
+    );
+    let file = claude_folder(&mut rig);
+    let (out, ui, mcp) = connect_claude(&rig, false);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(mcp.len(), 1, "{mcp:?}");
+    std::fs::write(
+        &file,
+        format!(r#"{{"mcpServers":{{"wave":{{"type":"http","url":"{HERE_URL}"}}}}}}"#),
+    )
+    .unwrap();
+
+    // the program would say the name is taken; it is not even asked
+    let (out, ui, mcp) = connect_claude(&rig, true);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(mcp.is_empty(), "{mcp:?}");
+    assert!(
+        ui.has(Kind::Note, "is used by agent agent-demo"),
+        "{}",
+        ui.text()
+    );
+    let first = State::load(&rig.dirs.state_file("agent-demo")).unwrap();
+    assert!(first.mcp_entry.is_some());
+    let e = run_of(&rig, SECOND, &["claude"]).unwrap_err();
+    assert!(e.contains("points at https://wave.test/mcp"), "{e}");
+    assert_eq!(run_of(&rig, "agent-demo", &["claude"]), Ok(()));
+}
+
+#[test]
+fn where_the_claude_entry_is_not_known_nothing_is_removed() {
+    // the file cannot be placed, or is half written: not even `add` is tried
+    for unknown in ["relative", "half"] {
+        let mut rig = twice_for(
+            "claude-code",
+            &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+            vec![],
+        );
+        let file = claude_folder(&mut rig);
+        connect_claude(&rig, false);
+        if unknown == "relative" {
+            rig.dirs.claude_config_dir = Some("claude-folder".into());
+        } else {
+            std::fs::write(&file, "{\"mcpSer").unwrap();
+        }
+        let (out, ui, mcp) = connect_claude(&rig, true);
+        assert!(matches!(out, Outcome::Failed), "{unknown}: {}", ui.text());
+        assert!(mcp.is_empty(), "{unknown}: {mcp:?}");
+    }
+    // the file says there is none, the program says there is: it stays
+    let mut rig = twice_for(
+        "claude-code",
+        &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+        vec![],
+    );
+    let file = claude_folder(&mut rig);
+    connect_claude(&rig, false);
+    std::fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+    let (out, ui, mcp) = connect_claude(&rig, true);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert_eq!(mcp.len(), 1, "{mcp:?}");
+    assert!(mcp[0].contains(" mcp add "), "{mcp:?}");
+    assert!(
+        ui.text().contains("No existing `wave` entry was removed"),
+        "{}",
+        ui.text()
+    );
 }

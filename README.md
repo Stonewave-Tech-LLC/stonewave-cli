@@ -500,8 +500,11 @@ service. Then, step by step and each one checking first:
 
 Without `--engine` it takes the one program it finds on the PATH (`claude`, `codex`, `grok`) and asks when there are several.
 A missing program stops the run before anything is written. What the person confirms on the page wins over `--engine`.
-Each program has one `wave` entry. When another connected agent uses it with another Wave address, it is left as it is and `connect`
-says so (exit code 1); `agent call` and `agent inbox` with `--agent` work for both.
+Each program has one `wave` entry. One that is, or may be, another connected agent's for another Wave address is left as it is, and
+`connect` says so (exit code 1); `agent call` and `agent inbox` with `--agent` work for both. `agent run` starts nothing when the
+program's `wave` entry is for another address than the agent's own, and `agent status` and `stonewave doctor` say so. With
+`CLAUDE_CONFIG_DIR` set, Claude Code's entry is read from that folder. Only the user-wide entry is looked at, not one that a single
+folder brings along (`.mcp.json`, the local scope of Claude Code).
 
 **From a sandbox (two steps).** An agent that runs in somebody's cloud sees a command's output only when the command has
 ended, and often cannot change its own MCP settings. It connects in two steps and then talks to Wave from the shell:

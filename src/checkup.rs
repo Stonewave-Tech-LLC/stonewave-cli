@@ -748,6 +748,24 @@ pub fn advice_for(code: &str, facts: &Value) -> Option<Advice> {
             ),
             connect_again("to add it again", "um ihn wieder einzutragen"),
         ),
+        "agent_entry_elsewhere" => say(
+            text(
+                format!(
+                    "The `wave` entry in {} is not for the Wave of agent {agent}.",
+                    engine_label(&f.s("engine")).en
+                ),
+                format!(
+                    "Der Eintrag `wave` bei {} gehört nicht zum Wave des Agenten {agent}.",
+                    engine_label(&f.s("engine")).de
+                ),
+            ),
+            text(
+                format!("Run `stonewave agent status --agent {agent}` to see what to do."),
+                format!(
+                    "Starte `stonewave agent status --agent {agent}`, um zu sehen, was zu tun ist."
+                ),
+            ),
+        ),
         "agent_program_missing" => {
             let p = engine_label(&f.s("program_missing"));
             say(
@@ -1830,6 +1848,8 @@ fn agent_row(
         "agent_program_missing"
     } else if j["local"]["engine_entry"].as_str() == Some("missing") {
         "agent_entry_missing"
+    } else if j["local"]["engine_entry"].as_str() == Some("other_address") {
+        "agent_entry_elsewhere"
     } else if programs == Programs::NoNode {
         "agent_wake_program_missing"
     } else if wake_service == "not_running" {

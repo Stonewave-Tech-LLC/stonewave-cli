@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::Ctx;
 use super::dirs::Dirs;
-use super::engine::{self, Engine, Unregistered};
+use super::engine::{self, Engine, Entry, Unregistered};
 use super::key::{self, Acl, Key, ReadError, read_key_file, scrub};
 use super::sessions::Sessions;
 use super::state::{self, State};
@@ -162,6 +162,96 @@ fn load_state(dirs: &Dirs, agent: &str, lang: Lang) -> std::result::Result<State
     State::load(&path)
 }
 
+// ------------------------------------------------------------------ the one `wave` entry
+
+/// Another connected agent that set up the `wave` entry of this program for another MCP address than `mcp_url`.
+pub(super) fn recorded_elsewhere(
+    dirs: &Dirs,
+    engine: Engine,
+    agent: &str,
+    mcp_url: &str,
+) -> Option<String> {
+    let file = (engine == Engine::Codex).then(|| super::dirs::text(&dirs.codex_config()));
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            let entry = other.mcp_entry?;
+            (entry.kind == engine.name()
+                && entry.file == file
+                && !engine::same_address(&other.mcp_url, mcp_url))
+            .then_some(name)
+        })
+}
+
+/// Another connected agent whose Wave is at this MCP address.
+pub(super) fn connected_at(dirs: &Dirs, agent: &str, mcp_url: &str) -> Option<String> {
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            engine::same_address(&other.mcp_url, mcp_url).then_some(name)
+        })
+}
+
+/// Where the program's `wave` entry would send the key of an agent whose Wave is at `mcp_url`.
+#[derive(Debug, PartialEq, Eq)]
+enum Wired {
+    Here,
+    /// To another address (none: it cannot be read, but another agent here set the entry up for one).
+    Elsewhere(Option<String>),
+    Missing,
+    Unknown,
+}
+
+fn wired(dirs: &Dirs, engine: Engine, agent: &str, mcp_url: &str) -> Wired {
+    let another = || recorded_elsewhere(dirs, engine, agent, mcp_url).is_some();
+    match engine::entry(engine, dirs) {
+        Entry::At(url) if engine::same_address(&url, mcp_url) => Wired::Here,
+        Entry::At(url) => Wired::Elsewhere(Some(url)),
+        Entry::Absent => Wired::Missing,
+        Entry::Unreadable | Entry::Unknown if another() => Wired::Elsewhere(None),
+        Entry::Unreadable => Wired::Here,
+        Entry::Unknown => Wired::Unknown,
+    }
+}
+
+/// An address out of the engine's file, fit for one line of the screen.
+fn shown(url: &str) -> String {
+    scrub(
+        &url.chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect::<String>(),
+    )
+}
+
+/// What to do about an entry that points at `url`, not at the Wave of this agent (which is at `mcp_url`).
+fn how_to_rewire(
+    dirs: &Dirs,
+    engine: Engine,
+    agent: &str,
+    mcp_url: &str,
+    url: Option<&str>,
+    lang: Lang,
+) -> String {
+    let other = url
+        .and_then(|u| connected_at(dirs, agent, u))
+        .or_else(|| recorded_elsewhere(dirs, engine, agent, mcp_url));
+    match other {
+        Some(other) => lang.pick(
+            format!("`stonewave agent call` und `inbox` gehen mit `--agent {agent}`. Wird die Verbindung {other} nicht mehr gebraucht: `stonewave agent disconnect --agent {other}`, dann `stonewave agent connect` noch einmal."),
+            format!("`stonewave agent call` and `inbox` work with `--agent {agent}`. If the connection {other} is no longer needed: `stonewave agent disconnect --agent {other}`, then `stonewave agent connect` again."),
+        ),
+        None => lang.pick(
+            "`stonewave agent connect` richtet den Eintrag neu ein.".to_owned(),
+            "`stonewave agent connect` sets the entry up again.".to_owned(),
+        ),
+    }
+}
+
 // ------------------------------------------------------------------ status
 
 fn service_text(st: &State, ctx_exec: &dyn super::exec::Exec, lang: Lang) -> (&'static str, Value) {
@@ -246,16 +336,25 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         ),
     };
     let engine = Engine::parse(&st.engine);
-    let entry = engine.and_then(|e| engine::entry_present(e, dirs));
-    let entry_text = match entry {
-        Some(true) => "present",
-        Some(false) => "missing",
-        None => "unknown",
-    };
-    let entry_line = match entry {
-        Some(true) => lang.pick("da", "present"),
-        Some(false) => lang.pick("fehlt", "missing"),
-        None => lang.pick("unbekannt", "unknown"),
+    let entry = engine
+        .filter(|e| *e != Engine::Other)
+        .map_or(Wired::Unknown, |e| wired(dirs, e, &st.agent, &st.mcp_url));
+    let (entry_text, entry_line) = match &entry {
+        Wired::Here => ("present", lang.pick("da", "present").to_owned()),
+        Wired::Elsewhere(url) => {
+            let to = url
+                .as_deref()
+                .map_or_else(String::new, |u| format!(": {}", shown(u)));
+            (
+                "other_address",
+                lang.pick(
+                    format!("zeigt nicht auf das Wave dieses Agenten{to}"),
+                    format!("not for this agent's Wave{to}"),
+                ),
+            )
+        }
+        Wired::Missing => ("missing", lang.pick("fehlt", "missing").to_owned()),
+        Wired::Unknown => ("unknown", lang.pick("unbekannt", "unknown").to_owned()),
     };
     let (service_line, mut service_json) = service_text(st, ctx.exec, lang);
     let mut service_line = service_line.to_owned();
@@ -392,7 +491,24 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         }
         None => timefmt::date_of(&expires),
     };
-    if entry == Some(false) {
+    if let (Wired::Elsewhere(url), Some(e)) = (&entry, engine) {
+        let how = |l| how_to_rewire(dirs, e, &st.agent, &st.mcp_url, url.as_deref(), l);
+        warnings.push((
+            format!(
+                "Der Eintrag `wave` in {} zeigt nicht auf das Wave dieses Agenten ({}); `agent run` startet es mit diesem Schlüssel nicht. {}",
+                e.label(),
+                st.mcp_url,
+                how(Lang::De)
+            ),
+            format!(
+                "the `wave` entry in {} is not for this agent's Wave ({}); `agent run` will not start it with this key. {}",
+                e.label(),
+                st.mcp_url,
+                how(Lang::En)
+            ),
+        ));
+    }
+    if entry == Wired::Missing {
         warnings.push((
             format!(
                 "Der Eintrag `wave` fehlt in {}; `stonewave agent connect` trägt ihn wieder ein",
@@ -452,7 +568,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         (label("Programm", "Engine"), st.engine.clone()),
         (label("Schlüsseldatei", "Key file"), key_line),
         (label("Schlüssel bis", "Key ends"), expires_line),
-        (label("Wave-Eintrag", "Wave entry"), entry_line.to_owned()),
+        (label("Wave-Eintrag", "Wave entry"), entry_line),
         (label("Weck-Dienst", "Wake"), service_line),
         ("Wave".to_owned(), remote_line),
     ];
@@ -864,6 +980,23 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
                             e.label()
                         ),
                         format!("`wave` stays in {}: agent {other} uses it too", e.label()),
+                    ),
+                );
+            }
+            // it was made to point somewhere else since: it is not this connection's any more
+            Some(e) if matches!(engine::entry(e, ctx.dirs), Entry::At(u) if !engine::same_address(&u, &st.mcp_url)) =>
+            {
+                ui.ok(
+                    lang.pick("Eintrag im Programm", "Engine entry"),
+                    &lang.pick(
+                        format!(
+                            "`wave` in {} zeigt inzwischen auf eine andere Adresse und bleibt",
+                            e.label()
+                        ),
+                        format!(
+                            "`wave` in {} points at another address by now and stays",
+                            e.label()
+                        ),
                     ),
                 );
             }
@@ -1312,6 +1445,12 @@ pub fn plan_run(
             )
         })?
     };
+    let st = State::load(&dirs.state_file(&name)).ok();
+    for engine in started(cmd, st.as_ref()) {
+        if let Some(why) = misdirected(dirs, engine, &name, st.as_ref(), lang) {
+            return Err(why);
+        }
+    }
     let warning = (key::is_private(&key_path) == Some(false)).then(|| {
         lang.pick(
             format!(
@@ -1329,6 +1468,68 @@ pub fn plan_run(
         args: rest.to_vec(),
         key,
         warning,
+    })
+}
+
+/// The coding agents the command starts, as far as its words say; one that names none (a script, a wrapper) may start the one the
+/// agent was connected for.
+fn started(cmd: &[String], st: Option<&State>) -> Vec<Engine> {
+    let named: Vec<Engine> = cmd
+        .iter()
+        .filter_map(|word| {
+            let file = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            let stem = match file.rsplit_once('.') {
+                Some((stem, "exe" | "cmd" | "bat" | "ps1")) => stem,
+                _ => &file,
+            };
+            super::engine::ALL
+                .into_iter()
+                .find(|e| e.program() == Some(stem))
+        })
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    st.and_then(|s| Engine::parse(&s.engine))
+        .filter(|e| *e != Engine::Other)
+        .into_iter()
+        .collect()
+}
+
+/// Why `run` must not start this program: its `wave` entry would take the key to a Wave that is not the key's.
+fn misdirected(
+    dirs: &Dirs,
+    engine: Engine,
+    agent: &str,
+    st: Option<&State>,
+    lang: Lang,
+) -> Option<String> {
+    let label = engine.label();
+    let Some(st) = st else {
+        // nothing says which Wave this key is for: safe only where no other agent set the entry up
+        let other = recorded_elsewhere(dirs, engine, agent, "")?;
+        if engine::entry(engine, dirs) == Entry::Absent {
+            return None;
+        }
+        return Some(lang.pick(
+            format!("nichts gestartet: Für `{agent}` gibt es keinen Verbindungseintrag, und den Eintrag `wave` in {label} hat der Agent {other} eingerichtet; der Schlüssel könnte an das falsche Wave gehen. Verbinde `{agent}` mit `stonewave agent connect` noch einmal."),
+            format!("nothing was started: there is no connection record for `{agent}`, and the `wave` entry in {label} was set up by agent {other}, so the key could go to the wrong Wave. Connect `{agent}` again with `stonewave agent connect`."),
+        ));
+    };
+    let Wired::Elsewhere(url) = wired(dirs, engine, agent, &st.mcp_url) else {
+        return None;
+    };
+    let mine = &st.mcp_url;
+    let how = how_to_rewire(dirs, engine, agent, mine, url.as_deref(), lang);
+    Some(match url.as_deref().map(shown) {
+        Some(url) => lang.pick(
+            format!("nichts gestartet: Der Eintrag `wave` in {label} zeigt auf {url}, der Agent {agent} ist aber mit {mine} verbunden; sein Schlüssel ginge an das falsche Wave. {how}"),
+            format!("nothing was started: the `wave` entry in {label} points at {url}, but agent {agent} is connected to {mine}, so its key would go to the wrong Wave. {how}"),
+        ),
+        None => lang.pick(
+            format!("nichts gestartet: Wohin der Eintrag `wave` in {label} zeigt, lässt sich nicht lesen, und ein anderer Agent hat ihn für eine andere Wave-Adresse eingerichtet; der Schlüssel von {agent} könnte an das falsche Wave gehen. {how}"),
+            format!("nothing was started: where the `wave` entry in {label} points cannot be read, and another agent set it up for another Wave address, so the key of {agent} could go to the wrong Wave. {how}"),
+        ),
     })
 }
 
