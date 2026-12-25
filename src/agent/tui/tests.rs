@@ -4068,6 +4068,25 @@ fn check_on_a_pc_runs_doctor_and_says_it_in_german() {
 }
 
 #[test]
+fn check_says_what_is_wrong_and_what_helps_in_german_from_code_and_facts() {
+    let mut r = Rig::start(pc_snap(Some(Brief::NotConnected)));
+    let json = r#"{"host":"office-pc","passed":true,"applicable":true,"os":"windows","checks":[{"id":"disk","level":"warn","detail":"only 22528 MB free on C:","group":"machine","code":"disk_low","facts":{"free_mb":22528,"total_mb":953344,"volume":"C:","system":"windows"}},{"id":"wave_agent:ada","level":"info","detail":"x","group":"agents","unknown":true,"code":"agent_key_unknown","facts":{"agent":"ada","engine":"codex","key":"unknown","last_wake_age_s":null}}]}"#;
+    r.world.capture_map = vec![("doctor --json".into(), 0, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, E]);
+    let screen = r.screen();
+    for text in [
+        "Nur noch 22 GB von 931 GB sind frei auf C:.",
+        "→ Schaffe Platz",
+        "Agent ada",
+        "letzter Weckruf unbekannt",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("free on"), "{screen}");
+}
+
+#[test]
 fn updates_on_a_pc_says_whether_a_restart_is_needed_and_that_windows_update_looks_after_the_rest() {
     for (required, mark, verdict) in [
         (

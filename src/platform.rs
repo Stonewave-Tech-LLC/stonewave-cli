@@ -87,11 +87,11 @@ impl Os {
     }
 }
 
-/// Whether plain `doctor` (and `server check`) runs here with its own checks of a PC, instead of the calm sentence: on Windows, yes.
-/// Of the other server commands only `doctor --health`, `setup`, `agent-shell` and `revoke --device` are still [`gate`]d there, and a Mac
-/// is gated for all of them (no build and no test machine yet).
-pub fn has_pc_doctor(os: &Os) -> bool {
-    matches!(os, Os::Windows)
+/// Whether plain `doctor` (and `server check`) runs here instead of the calm sentence: on a Linux server, a Windows PC and a Mac, each
+/// with the checks of that system (`checkup.rs`). Of the other server commands only `doctor --health`, `setup`, `agent-shell` and
+/// `revoke --device` are still [`gate`]d on Windows, and a Mac is gated for all of them.
+pub fn has_doctor(os: &Os) -> bool {
+    matches!(os, Os::Linux | Os::Windows | Os::Mac)
 }
 
 /// Whether `connect` (also `connect --sign-in-only`) runs here as the connect of a PC instead of the calm sentence: on Windows, yes. It signs

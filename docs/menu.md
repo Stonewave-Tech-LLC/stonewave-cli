@@ -171,7 +171,7 @@ Esc on any of these pages is one step back; the home page is left with `q` or Es
 
 ## The server area
 
-On a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
+On a Mac the area is one page with one calm sentence (the one `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
 
 **On a Windows PC** the area is a list of six entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
 

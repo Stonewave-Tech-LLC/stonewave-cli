@@ -387,7 +387,7 @@ pub static ACTIONS: &[Action] = &[
         "Check this computer",
         &["doctor", "--json"],
         Some(crate::doctor::SCHEMA),
-        LINUX_WINDOWS,
+        ALL,
         N::None,
     )
     .free(),
@@ -1578,7 +1578,7 @@ mod tests {
         assert!(!gate_allows(&Os::Mac, &["server", "logs", "--json"]));
         assert!(gate_allows(&Os::Windows, &["server", "logs", "--json"]));
         assert!(gate_allows(&Os::Mac, &["update", "--check", "--json"]));
-        assert!(crate::platform::has_pc_doctor(&Os::Windows));
+        assert!(crate::platform::has_doctor(&Os::Windows));
     }
 
     /// The other way round: every command the help names is in the table or on the list of what is left out on purpose.
