@@ -110,7 +110,7 @@ impl Rig {
         let (fake, settings) = (self.fake.clone(), self.settings.clone());
         let health: Arc<dyn Fn() -> String + Send + Sync> =
             Arc::new(|| r#"{"ts":1,"version":"t","checks":[],"metrics":{},"units":{}}"#.to_owned());
-        thread::spawn(move || run_session(&fake, &settings, &health, &|| {}))
+        thread::spawn(move || run_session(&fake, &settings, &health, &|_| {}))
     }
     /// All frames posted so far, as parsed JSON.
     fn frames(&self) -> Vec<Value> {
@@ -349,7 +349,7 @@ fn bye_revoked_and_an_error_answer_decide_whether_to_come_back() {
     drop(feed);
     let h: Arc<dyn Fn() -> String + Send + Sync> = Arc::new(String::new);
     assert!(
-        matches!(run_session(&fake, &settings, &h, &|| {}), End::Retry(_)),
+        matches!(run_session(&fake, &settings, &h, &|_| {}), End::Retry(_)),
         "the line closes before a hello"
     );
 }
@@ -438,6 +438,7 @@ fn run_forever_keeps_trying_and_stops_when_revoked() {
         t.clone(),
         &s,
         h,
+        None,
         &|st, _| states.lock().unwrap().push(st.to_owned()),
         &AtomicBool::new(false),
     );
@@ -485,6 +486,7 @@ fn one_revoked_claim_that_is_not_repeated_does_not_stop_the_daemon_for_good() {
         t.clone(),
         &s,
         h,
+        None,
         &|st, _| states.lock().unwrap().push(st.to_owned()),
         &AtomicBool::new(false),
     );
@@ -644,7 +646,7 @@ fn the_real_curl_transport_signs_streams_and_posts() {
     };
     let h: Arc<dyn Fn() -> String + Send + Sync> =
         Arc::new(|| r#"{"ts":1,"version":"t","checks":[],"metrics":{},"units":{}}"#.to_owned());
-    let end = run_session(&t, &s, &h, &|| {});
+    let end = run_session(&t, &s, &h, &|_| {});
     assert_eq!(end, End::Revoked);
     let seen = seen.lock().unwrap().clone();
     assert!(
@@ -759,4 +761,568 @@ fn pc_settings_have_no_address_and_no_room() {
     assert_eq!(s.agent_addr, None);
     assert_eq!(s.max_channels, 0);
     assert!(Settings::default().agent_addr.is_some());
+}
+
+// ---------------------------------------------------------------- the services report
+
+/// What the made-up Wave answers to a request with a `services` frame.
+type Answer = fn() -> Result<(), TunnelError>;
+const TAKEN: Answer = || Ok(());
+const BAD_FRAME: Answer = || Err(TunnelError::Refused("bad_frame".into()));
+
+/// A relay for the whole daemon loop (`run_forever`), over more than one line: it records every request.
+struct Wave {
+    /// What each new stream reads, the first one first.
+    streams: Mutex<Vec<Receiver<Vec<u8>>>>,
+    opens: AtomicUsize,
+    posts: Mutex<Vec<(String, Instant)>>,
+    answer: Mutex<Answer>,
+    /// How long a request with a `services` frame takes.
+    slow: Duration,
+}
+
+impl Transport for Wave {
+    fn open_stream(&self) -> Result<Box<dyn BufRead + Send>, TunnelError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let mut streams = self.streams.lock().unwrap();
+        if streams.is_empty() {
+            return Err(TunnelError::Network("no more lines in this test".into()));
+        }
+        Ok(Box::new(BufReader::new(PipeRead {
+            rx: streams.remove(0),
+            left: Vec::new(),
+        })))
+    }
+    fn post(&self, _session: &str, body: &str) -> Result<(), TunnelError> {
+        self.posts
+            .lock()
+            .unwrap()
+            .push((body.to_owned(), Instant::now()));
+        if !body.contains(r#""t":"services""#) {
+            return Ok(());
+        }
+        thread::sleep(self.slow);
+        let answer = *self.answer.lock().unwrap();
+        answer()
+    }
+}
+
+/// A made-up server that is looked at: every look gets a new time; its content changes only when the test says so.
+#[derive(Default)]
+struct Server {
+    looks: AtomicUsize,
+    content: AtomicUsize,
+    /// Every look finds something else.
+    restless: AtomicBool,
+    takes_ms: AtomicUsize,
+}
+
+impl Server {
+    fn look(&self) -> Value {
+        let n = self.looks.fetch_add(1, Ordering::SeqCst) + 1;
+        thread::sleep(Duration::from_millis(
+            self.takes_ms.load(Ordering::SeqCst) as u64
+        ));
+        let content = if self.restless.load(Ordering::SeqCst) {
+            n
+        } else {
+            self.content.load(Ordering::SeqCst)
+        };
+        json!({ "schema": "stonewave.services/1", "ts": n, "items": [], "not_collected": [{ "what": "x", "reason": content.to_string(), "needs": "x" }] })
+    }
+}
+
+struct Daemon {
+    wave: Arc<Wave>,
+    server: Arc<Server>,
+    feeds: Vec<Sender<Vec<u8>>>,
+    stop: Arc<AtomicBool>,
+    refused: Arc<AtomicUsize>,
+    sshd: TcpListener,
+    settings: Settings,
+    run: Option<thread::JoinHandle<End>>,
+}
+
+fn quick() -> Settings {
+    Settings {
+        health_every: Duration::from_millis(30),
+        services_every: Duration::from_millis(20),
+        services_again: Duration::from_secs(3600),
+        batch_window: Duration::from_millis(5),
+        backoff_start: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(10),
+        ..Settings::default()
+    }
+}
+
+/// The daemon loop with `lines` lines that the test feeds; the first one has said hello.
+fn daemon(
+    lines: usize,
+    settings: Settings,
+    answer: Answer,
+    slow: Duration,
+    server: Server,
+) -> Daemon {
+    let mut d = silent_daemon(lines, settings, answer, slow, server);
+    for i in 0..lines {
+        d.say(i, hello().trim());
+    }
+    d.run = Some(d.start());
+    d
+}
+
+/// The same without any hello and not started yet.
+fn silent_daemon(
+    lines: usize,
+    settings: Settings,
+    answer: Answer,
+    slow: Duration,
+    server: Server,
+) -> Daemon {
+    let (sshd, addr) = fake_sshd();
+    let (feeds, streams): (Vec<_>, Vec<_>) = (0..lines).map(|_| channel()).unzip();
+    let wave = Arc::new(Wave {
+        streams: Mutex::new(streams),
+        opens: AtomicUsize::new(0),
+        posts: Mutex::new(Vec::new()),
+        answer: Mutex::new(answer),
+        slow,
+    });
+    Daemon {
+        wave,
+        server: Arc::new(server),
+        feeds,
+        stop: Arc::new(AtomicBool::new(false)),
+        refused: Arc::new(AtomicUsize::new(0)),
+        sshd,
+        settings: Settings {
+            agent_addr: Some(addr),
+            ..settings
+        },
+        run: None,
+    }
+}
+
+impl Daemon {
+    fn start(&self) -> thread::JoinHandle<End> {
+        let (wave, settings, stop) = (self.wave.clone(), self.settings.clone(), self.stop.clone());
+        let (server, refused) = (self.server.clone(), self.refused.clone());
+        let services = Services {
+            report: Box::new(move || Some(server.look())),
+            refused: Box::new(move || {
+                refused.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let health: Arc<dyn Fn() -> String + Send + Sync> =
+            Arc::new(|| r#"{"ts":1,"version":"t","checks":[],"metrics":{},"units":{}}"#.to_owned());
+        thread::spawn(move || {
+            run_forever(wave, &settings, health, Some(services), &|_, _| {}, &stop)
+        })
+    }
+    fn say(&self, line: usize, frame: &str) {
+        let _ = self.feeds[line].send(format!("{frame}\n").into_bytes());
+    }
+    /// The requests that carried a `services` frame, with their time.
+    fn reports(&self) -> Vec<(String, Instant)> {
+        self.wave
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(b, _)| b.contains(r#""t":"services""#))
+            .cloned()
+            .collect()
+    }
+    fn count(&self, t: &str) -> usize {
+        let t = format!(r#""t":"{t}""#);
+        let posts = self.wave.posts.lock().unwrap();
+        posts.iter().map(|(b, _)| b.matches(&t).count()).sum()
+    }
+    fn looks(&self) -> usize {
+        self.server.looks.load(Ordering::SeqCst)
+    }
+    fn opens(&self) -> usize {
+        self.wave.opens.load(Ordering::SeqCst)
+    }
+    /// Waits, and meanwhile pings every line, as Wave does: the daemon looks for a reason to end the line when a frame arrives.
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(
+                Instant::now() < end,
+                "timeout waiting for {what}; {} lines, requests: {:?}",
+                self.opens(),
+                self.wave
+                    .posts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .take(40)
+                    .collect::<Vec<_>>()
+            );
+            for i in 0..self.feeds.len() {
+                if i < self.opens() {
+                    self.say(i, r#"{"t":"ping"}"#);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    /// Lets the daemon go on for some looks and health reports.
+    fn go_on(&self) {
+        let (looks, health) = (self.looks(), self.count("health"));
+        self.until("more health reports", || self.count("health") >= health + 6);
+        // a daemon that stopped looking does not look on
+        let end = Instant::now() + Duration::from_millis(300);
+        while self.looks() < looks + 6 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    /// A channel is opened and carries bytes both ways.
+    fn a_channel_works(&self, line: usize, ch: u32) {
+        let opened = self.count("opened");
+        self.say(line, &format!(r#"{{"t":"open","ch":{ch}}}"#));
+        let (mut conn, _) = self.sshd.accept().unwrap();
+        self.until("opened", || self.count("opened") > opened);
+        let data = self.count("data");
+        conn.write_all(b"SSH-2.0-x\r\n").unwrap();
+        self.until("bytes to Wave", || self.count("data") > data);
+        self.say(line, &data_frame(ch, b"hi"));
+        let mut got = [0u8; 2];
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hi");
+    }
+    fn end(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for i in 0..self.feeds.len() {
+            self.say(i, r#"{"t":"bye","reason":"max_age"}"#);
+        }
+        self.feeds.clear();
+        self.run.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn the_services_report_goes_out_once_the_line_is_up_and_always_in_a_request_of_its_own() {
+    let server = Server::default();
+    server.restless.store(true, Ordering::SeqCst);
+    let mut d = silent_daemon(1, quick(), TAKEN, Duration::ZERO, server);
+    d.run = Some(d.start());
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(d.looks(), 0, "no line, nothing to look at yet");
+    d.say(0, hello().trim());
+    d.a_channel_works(0, 1);
+    d.until("several reports", || d.reports().len() >= 5);
+    for (body, _) in d.reports() {
+        assert_eq!(
+            body.lines().count(),
+            1,
+            "nothing else in the request: {body}"
+        );
+        assert!(body.ends_with('\n'));
+        let f: Value = serde_json::from_str(body.trim()).unwrap();
+        assert_eq!(f["t"], "services");
+        assert_eq!(f["v"]["schema"], "stonewave.services/1");
+    }
+    d.end();
+}
+
+#[test]
+fn an_unchanged_report_is_not_sent_again_and_a_changed_one_is() {
+    let d = daemon(1, quick(), TAKEN, Duration::ZERO, Server::default());
+    d.until("ten looks", || d.looks() >= 10);
+    assert_eq!(d.reports().len(), 1, "only the time of the look differs");
+    d.server.content.store(7, Ordering::SeqCst);
+    d.until("the change", || d.reports().len() == 2);
+    d.go_on();
+    assert_eq!(d.reports().len(), 2);
+    assert!(d.reports()[1].0.contains(r#""reason":"7""#));
+    d.end();
+}
+
+#[test]
+fn an_unchanged_report_is_sent_again_only_after_the_interval() {
+    let settings = Settings {
+        services_again: Duration::from_millis(400),
+        ..quick()
+    };
+    let d = daemon(1, settings, TAKEN, Duration::ZERO, Server::default());
+    d.until("three reports", || d.reports().len() >= 3);
+    let r = d.reports();
+    assert!(
+        r.windows(2)
+            .all(|w| w[1].1 - w[0].1 >= Duration::from_millis(390)),
+        "{:?}",
+        r.windows(2).map(|w| w[1].1 - w[0].1).collect::<Vec<_>>()
+    );
+    d.end();
+}
+
+#[test]
+fn a_new_line_does_not_send_an_unchanged_report_again() {
+    let d = daemon(2, quick(), TAKEN, Duration::ZERO, Server::default());
+    d.until("the report", || d.reports().len() == 1);
+    d.say(0, r#"{"t":"bye","reason":"max_age"}"#);
+    d.until("the second line", || d.opens() == 2);
+    d.go_on();
+    assert_eq!(d.reports().len(), 1, "Wave ends every line after a while");
+    d.end();
+}
+
+#[test]
+fn after_bad_frame_the_report_waits_and_the_line_and_health_go_on() {
+    let server = Server::default();
+    server.restless.store(true, Ordering::SeqCst);
+    let d = daemon(2, quick(), BAD_FRAME, Duration::ZERO, server);
+    d.until("the one report", || d.reports().len() == 1);
+    d.go_on();
+    assert_eq!(
+        d.reports().len(),
+        1,
+        "although the content changes all the time"
+    );
+    assert_eq!(d.opens(), 1, "the line is not rebuilt");
+    assert_eq!(d.refused.load(Ordering::SeqCst), 1, "said once");
+    d.a_channel_works(0, 1);
+    // not on the next line either: the day is not over
+    d.say(0, r#"{"t":"bye","reason":"max_age"}"#);
+    d.until("the second line", || d.opens() == 2);
+    d.go_on();
+    assert_eq!(d.reports().len(), 1);
+    assert_eq!(d.opens(), 2);
+    d.end();
+}
+
+#[test]
+fn no_other_failure_of_the_report_touches_the_line() {
+    let cases: [(&str, Answer, bool); 6] = [
+        (
+            "network",
+            || Err(TunnelError::Network("reset".into())),
+            true,
+        ),
+        (
+            "no_stream",
+            || Err(TunnelError::Refused("no_stream".into())),
+            true,
+        ),
+        (
+            "rate_limited",
+            || Err(TunnelError::Refused("rate_limited".into())),
+            false,
+        ),
+        (
+            "too_large",
+            || Err(TunnelError::Refused("too_large".into())),
+            false,
+        ),
+        (
+            "unknown_error",
+            || Err(TunnelError::Refused("unknown_error".into())),
+            false,
+        ),
+        (
+            "server_revoked",
+            || Err(TunnelError::Refused("server_revoked".into())),
+            false,
+        ),
+    ];
+    for (name, answer, tried_again) in cases {
+        let d = daemon(1, quick(), answer, Duration::ZERO, Server::default());
+        d.until("the report", || !d.reports().is_empty());
+        d.go_on();
+        assert_eq!(d.opens(), 1, "{name}: the line stays");
+        assert_eq!(d.refused.load(Ordering::SeqCst), 0, "{name}");
+        if tried_again {
+            d.until("another try", || d.reports().len() >= 3);
+            // once it arrives, it is not sent again
+            *d.wave.answer.lock().unwrap() = TAKEN;
+            d.go_on();
+            let n = d.reports().len();
+            d.go_on();
+            assert_eq!(d.reports().len(), n, "{name}");
+        } else {
+            assert_eq!(d.reports().len(), 1, "{name}: not asked again at once");
+            d.server.content.store(1, Ordering::SeqCst);
+            d.until("a change is tried", || d.reports().len() == 2);
+        }
+        d.a_channel_works(0, 1);
+        d.end();
+    }
+}
+
+#[test]
+fn a_slow_look_or_a_slow_request_holds_up_neither_health_nor_bytes() {
+    for (look_ms, post) in [(3000, Duration::ZERO), (0, Duration::from_secs(3))] {
+        let server = Server::default();
+        server.takes_ms.store(look_ms, Ordering::SeqCst);
+        let d = daemon(1, quick(), TAKEN, post, server);
+        d.until("the look", || d.looks() == 1);
+        if look_ms == 0 {
+            d.until("the request", || d.reports().len() == 1);
+        }
+        let started = Instant::now();
+        let health = d.count("health");
+        d.until("health goes on", || d.count("health") >= health + 6);
+        d.a_channel_works(0, 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(2000),
+            "look {look_ms} ms, request {post:?}: {:?}",
+            started.elapsed()
+        );
+        d.end();
+    }
+}
+
+#[test]
+fn a_refused_report_is_tried_again_after_the_wait_and_said_once() {
+    let server = Server::default();
+    let settings = Settings {
+        services_refused_retry: Duration::from_millis(150),
+        ..quick()
+    };
+    let d = daemon(1, settings, BAD_FRAME, Duration::ZERO, server);
+    // the content does not change: it is the wait that brings it again
+    d.until("tried again", || d.reports().len() >= 3);
+    assert_eq!(d.refused.load(Ordering::SeqCst), 1, "said once");
+    assert_eq!(d.opens(), 1, "the line is not rebuilt");
+    d.a_channel_works(0, 1);
+    d.end();
+}
+
+/// The largest report the daemon can send goes through the real curl whole, and a real `400 bad_frame` answer ends the reports and
+/// nothing else.
+#[test]
+fn the_real_curl_transport_carries_the_largest_report_and_reads_bad_frame() {
+    use crate::services::{Item, Kind, Report, Scope, State};
+    let items = (0..64)
+        .map(|n| Item {
+            kind: Kind::Caddy,
+            id: format!("systemd:{n:02}{}", "i".repeat(90)),
+            name: "n".repeat(80),
+            version: Some("1".repeat(40)),
+            state: State::Running,
+            units: (0..8).map(|u| format!("{u}{}", "u".repeat(99))).collect(),
+            ports: (65000..65016).map(|p| (p, Scope::Public)).collect(),
+        })
+        .collect();
+    let report = crate::services_frame::value(
+        1,
+        &Report {
+            items,
+            gaps: Vec::new(),
+            systemd_read: true,
+        },
+    );
+    let want = json!({ "t": "services", "v": report }).to_string() + "\n";
+    assert!(want.len() > 100 * 1024, "{}", want.len());
+
+    let listener = {
+        let _guard = port_lock();
+        TcpListener::bind("127.0.0.1:0").unwrap()
+    };
+    let port = listener.local_addr().unwrap().port();
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::default();
+    let streams = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (bodies2, streams2, stop2) = (bodies.clone(), streams.clone(), stop.clone());
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut c) = conn else { break };
+            let (bodies, streams, stop) = (bodies2.clone(), streams2.clone(), stop2.clone());
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if c.read(&mut b).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(b[0]);
+                }
+                let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let len: usize = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                // curl asks before it sends a large body
+                if text.contains("expect: 100-continue") {
+                    let _ = c.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                let mut body = vec![0u8; len];
+                if c.read_exact(&mut body).is_err() {
+                    return;
+                }
+                if text.starts_with("get /v1/relay/stream") {
+                    streams.fetch_add(1, Ordering::SeqCst);
+                    let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n{}", hello()).as_bytes());
+                    while !stop.load(Ordering::SeqCst) {
+                        if c.write_all(b"{\"t\":\"ping\"}\n").is_err() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = c.write_all(b"{\"t\":\"bye\",\"reason\":\"max_age\"}\n");
+                    return;
+                }
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let (status, answer) = if body.contains(r#""t":"services""#) {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"code":"bad_frame","message_key":"error.bad_frame"}}"#,
+                    )
+                } else {
+                    ("200 OK", r#"{"ok":true}"#)
+                };
+                bodies.lock().unwrap().push(body);
+                let _ = c.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).as_bytes());
+            });
+        }
+    });
+
+    let t = Arc::new(CurlTransport {
+        base: format!("http://127.0.0.1:{port}"),
+        server_ref: "x".into(),
+        key: ServerKey::from_seed([3; 32]),
+    });
+    let refused = Arc::new(AtomicUsize::new(0));
+    let (r2, stop3, settings) = (refused.clone(), stop.clone(), quick());
+    let run = thread::spawn(move || {
+        let services = Services {
+            report: Box::new(move || Some(report.clone())),
+            refused: Box::new(move || {
+                r2.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+        let health: Arc<dyn Fn() -> String + Send + Sync> =
+            Arc::new(|| r#"{"ts":1,"version":"t","checks":[],"metrics":{},"units":{}}"#.to_owned());
+        run_forever(t, &settings, health, Some(services), &|_, _| {}, &stop3)
+    });
+    let health = || {
+        let b = bodies.lock().unwrap();
+        b.iter().filter(|b| b.contains(r#""t":"health""#)).count()
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while refused.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < end, "no refusal seen");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let before = health();
+    while health() < before + 3 {
+        assert!(Instant::now() < end, "health stopped");
+        thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::SeqCst);
+    run.join().unwrap();
+    assert_eq!(streams.load(Ordering::SeqCst), 1, "one line all along");
+    let sent: Vec<String> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains(r#""t":"services""#))
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0] == want, "{} bytes of {}", sent[0].len(), want.len());
 }

@@ -1997,6 +1997,17 @@ mod tests {
         assert_eq!(item(&none, "systemd:stalwart.service").version, None);
     }
 
+    /// The daemon sends what a run finds as a frame Wave accepts, also from a server it can hardly read.
+    #[test]
+    fn what_a_run_finds_goes_into_the_frame_of_the_daemon() {
+        let blind = Fake::default().user();
+        let locked = docker_server().user().docker_fails("permission denied");
+        for p in [mixed(), locked, blind] {
+            let v = crate::services_frame::value(NOW, &collect(&p));
+            crate::services_frame::tests::accepts(&v).unwrap_or_else(|e| panic!("{e}: {v}"));
+        }
+    }
+
     #[test]
     fn a_run_only_reads_and_every_command_is_a_constant_of_this_file() {
         let p = mixed();

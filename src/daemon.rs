@@ -1,14 +1,15 @@
 //! The two long-running or forced commands on a connected server: `stonewave daemon` (the service) and
 //! `stonewave agent-shell` (the forced command of the agent sshd).
 //!
-//! Neither can run an arbitrary command. The daemon keeps the line to Wave (see `tunnel.rs`) and reports
-//! health; `agent-shell` (see `agent_shell.rs`) knows a fixed list of named operations (`health`, `logs`) and refuses
+//! Neither can run an arbitrary command. The daemon keeps the line to Wave (see `tunnel.rs`), reports
+//! health and, on a Linux server, which services run there (see `services_frame.rs`); `agent-shell` (see `agent_shell.rs`) knows a fixed list of named operations (`health`, `logs`) and refuses
 //! everything else.
 //!
 //! On a Windows PC the daemon runs in "PC mode" (`pc_service.rs`): the same line to Wave, but it only reports (the PC health report of
 //! `pc_health.rs`) and refuses every `open` (`tunnel::Settings::pc`); it keeps its files and its log in the private folders of the user,
 //! and it stays off for good once Wave has cut the PC off (the marker file `revoked`).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +103,8 @@ struct Mode {
     pc: Option<Layout>,
     /// How long the loop that waits for a key sleeps between two looks.
     key_wait: Duration,
+    /// What looks at the services of this machine for the report to Wave. `None` on a PC: `server services` is for Linux servers.
+    services: Option<fn() -> crate::services::Report>,
 }
 
 impl Mode {
@@ -113,6 +116,7 @@ impl Mode {
             settings: Settings::default(),
             pc: None,
             key_wait: Duration::from_secs(60),
+            services: Some(services_look),
         }
     }
 
@@ -124,8 +128,26 @@ impl Mode {
             settings: Settings::pc(),
             pc: Some(layout),
             key_wait: Duration::from_secs(60),
+            services: None,
         }
     }
+}
+
+/// What `server services` finds with the rights the daemon has.
+fn services_look() -> crate::services::Report {
+    crate::services::collect(&doctor::SYSTEM)
+}
+
+/// The `v` of a services frame made of a look, fitted to what Wave accepts; nothing for a look that is held back.
+fn services_value(
+    look: fn() -> crate::services::Report,
+    settled: &RefCell<crate::services_frame::Settled>,
+) -> Option<serde_json::Value> {
+    let r = look();
+    settled
+        .borrow_mut()
+        .passes(&r)
+        .then(|| crate::services_frame::value(now_secs(), &r))
 }
 
 /// The text of the health report of this machine.
@@ -234,7 +256,16 @@ fn serve<T: Transport>(
         }
         say!("stonewaved: {state} {detail}");
     };
-    match tunnel::run_forever(transport, &m.settings, report, &status, stop) {
+    let services = m.services.map(|look| {
+        let settled = RefCell::default();
+        tunnel::Services {
+            report: Box::new(move || services_value(look, &settled)),
+            refused: Box::new(|| {
+                say!("stonewaved: Wave does not take the services report; trying again once a day");
+            }),
+        }
+    });
+    match tunnel::run_forever(transport, &m.settings, report, services, &status, stop) {
         End::Revoked => {
             if let Some(layout) = &m.pc {
                 // stay off after a restart of the program or of the PC, until `connect` is run anew
@@ -475,11 +506,13 @@ mod tests {
         assert_eq!(pc.health_file, layout.server.join("health.json"));
         assert_eq!(pc.settings.agent_addr, None);
         assert_eq!(pc.settings.max_channels, 0);
+        assert!(pc.services.is_none(), "a PC sends no services report");
         // Linux: the fixed files and the agent sshd, as before
         let server = Mode::server();
         assert_eq!(server.tunnel_file, Path::new(TUNNEL_FILE));
         assert_eq!(server.health_file, Path::new(HEALTH_FILE));
         assert!(server.settings.agent_addr.is_some());
+        assert!(server.services.is_some());
         assert!(server.pc.is_none());
     }
 }
