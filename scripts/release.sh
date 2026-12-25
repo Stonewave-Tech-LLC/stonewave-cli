@@ -51,6 +51,20 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
     fi
 done
 
+# files built elsewhere must be the version that is released
+if [ -n "${STONEWAVE_PREBUILT:-}" ]; then
+    if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+        chmod 0755 "$out/stonewave-x86_64-linux"
+        said=$("$out/stonewave-x86_64-linux" --version | sed -n '1s/^stonewave \([^ ]*\).*/\1/p')
+        [ "$said" = "$version" ] || {
+            echo "release.sh: the prebuilt program says version $said, not $version" >&2
+            exit 1
+        }
+    else
+        echo "release.sh: not on Linux x86_64, so the version of the prebuilt programs was NOT checked" >&2
+    fi
+fi
+
 # Some sha256sum builds mark binary mode with "*"; keep one format everywhere.
 (cd "$out" && sha256sum stonewave-x86_64-linux stonewave-aarch64-linux | sed 's/ \*/  /' >SHA256SUMS)
 sha_x86_64=$(sed -n 's/ .*stonewave-x86_64-linux$//p' "$out/SHA256SUMS")

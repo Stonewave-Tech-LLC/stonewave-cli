@@ -94,7 +94,7 @@ A server gets the program from `https://stonewavetech.com/install/<version>/`, w
 
 ```bash
 STONEWAVE_PREBUILT=<folder with stonewave-x86_64-linux and stonewave-aarch64-linux> scripts/release.sh <version>
-scripts/test-server-install.sh dist/<version>/stonewave-x86_64-linux      # on Linux, without root
+scripts/test-server-install.sh dist/<version>                              # on Linux, without root: also runs the generated install.sh
 ```
 
 Upload `install.sh`, both programs and `SHA256SUMS` from `dist/<version>/`. A version folder is never changed once it is public. Read `install.sh`

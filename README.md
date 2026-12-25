@@ -369,7 +369,7 @@ nothing.
 cargo build --release                           # this machine
 scripts/release.sh 0.1.0                        # static Linux binaries (x86_64, aarch64) into dist/0.1.0/
 scripts/test-install.sh dist/0.1.0              # on a Linux machine: doctor + install.sh --dry-run checks
-scripts/test-server-install.sh <linux build>    # runs the server installer for real in a throwaway namespace (no root)
+scripts/test-server-install.sh                  # runs the server installer for real in a throwaway namespace (no root)
 ```
 
 `release.sh` builds static musl binaries with Rust's own linker (no cross toolchain needed, see
