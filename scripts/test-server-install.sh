@@ -69,7 +69,7 @@ prog() {
 # ${3:-fine}
 case "\${1:-}" in
 --version) echo "stonewave $2 (test)" ;;
-doctor) echo DOCTOR-RAN ;;
+doctor) echo "DOCTOR-RAN with \$PATH" ;;
 esac
 EOF
     chmod 0755 "$1"
@@ -168,6 +168,7 @@ check "a fresh install ends well" test $? = 0
 check "and puts the program in place" is "$work/new"
 check "readable and runnable for everyone" test "$(stat -c %a "$target")" = 755
 check "it runs doctor afterwards" said DOCTOR-RAN
+check "which finds the program on its PATH" said "DOCTOR-RAN with .*:/usr/local/bin"
 check "curl is asked for HTTPS only, without a curlrc" grep -q -- "^-q -fsSL --proto =https --tlsv1.2 " "$work/curl.args"
 check "no leftovers" clean
 

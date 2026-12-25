@@ -254,7 +254,8 @@ main() {
     cleanup
     trap - EXIT HUP INT TERM PIPE
     exec 9>&-
-    exec "$TARGET" doctor
+    # /usr/local/bin is not in this script's own PATH, and doctor would report the program as not on PATH
+    PATH=$PATH:/usr/local/bin exec "$TARGET" doctor
 }
 
 # The whole file has to be here before anything happens.
