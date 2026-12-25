@@ -39,6 +39,7 @@ fn the_wake_script_passes_its_javascript_tests() {
             "--test",
             "tests/js/fleet-watch.test.mjs",
             "tests/js/fleet-watch-more.test.mjs",
+            "tests/js/fleet-watch-address.test.mjs",
         ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()

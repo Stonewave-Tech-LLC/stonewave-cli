@@ -21,8 +21,9 @@
 //!   anyway, through the same curl as every other call. A tool has exactly the agent's rights. `whoami` is the tool `whoami`; `fleet` is the
 //!   tool `agents` (and `approvals`, when Wave offers it); `company show` is the tool `company` (and `units`). Their answers are narrower than a
 //!   person's and say so (`stonewave.whoami/2`, `stonewave.fleet/2`, `stonewave.company/2`, see `docs/json.md`).
-//! - **People-only actions** are refused before anything happens: the table in [`crate::actions`] says which ones, and this file reads that
-//!   table instead of keeping a second list. Exit code 4, `{"schema":"stonewave.error/1", "reason":"human_only", ...}` with `--json`.
+//! - **People-only actions** are refused before anything happens. One parser reads the command line for the program and for agent mode
+//!   (`line.rs`). The table in [`crate::actions`] says which actions are for people only, and this file reads that table instead
+//!   of keeping a second list. Exit code 4, `{"schema":"stonewave.error/1", "reason":"human_only", ...}` with `--json`.
 //! - **Personal agents** (an agent with an owner) are refused for now: Wave does not yet limit them to their owner's rights.
 //! - **Nothing asks**: agent mode switches `--no-input` on, so no menu opens and no question is put.
 //!
@@ -34,11 +35,11 @@ use serde_json::{Value, json};
 
 use super::dirs::Dirs;
 use super::key::{Key, read_key_file, scrub};
-use super::state::{self, State};
-use super::wave;
-use crate::actions::{ACTIONS, Action, NOT_ACTIONS, Reason, human_only_reason};
+use super::reach::{self, Reach, Said};
+use crate::actions::{ACTIONS, Action, Reason, human_only_reason};
 use crate::connect::{Account, Curl, Http, tame};
 use crate::lang::Lang;
+use crate::line::{Line, ReadOptions, Wrong};
 
 /// The environment variable `stonewave agent run` puts the key into.
 pub const KEY_VAR: &str = super::engine::KEY_VAR;
@@ -58,9 +59,6 @@ const MAX_LINK: usize = 400;
 /// These ids are the only place agent mode looks at besides the table; the table marks the same ids `agent_self` and a test ties the two lists.
 /// (In the table they are people-only because they read with a person's sign-in; they are not released for agents, only answered differently.)
 pub const OWN_KEY_READS: &[&str] = &["account.whoami", "account.company", "agents.fleet"];
-
-/// What stands before the command and is harmless without one: the plain start page, help and the version.
-const SAFE_BARE_FLAGS: &[&str] = &["--plain", "-h", "--help", "-V", "--version", "--no-anim"];
 
 // ------------------------------------------------------------------ which agent
 
@@ -196,7 +194,12 @@ impl Entered {
 
 /// The real thing for `main`: looks at the environment and the machine, answers what is agent mode's to answer. `None`: not in agent mode, or
 /// a command that goes on as it is (agent mode has then switched `--no-input` on).
-pub fn main_gate(raw: &[String], ex: &Explicit, lang: Lang) -> Option<ExitCode> {
+pub(crate) fn main_gate(
+    raw: &[String],
+    line: &Result<Line, Wrong>,
+    ex: &Explicit,
+    lang: Lang,
+) -> Option<ExitCode> {
     let get = |k: &str| std::env::var(k).ok();
     let src = match select(ex, &get, lang) {
         Ok(Some(s)) => s,
@@ -220,7 +223,7 @@ pub fn main_gate(raw: &[String], ex: &Explicit, lang: Lang) -> Option<ExitCode> 
         http_for: &http_for,
         lang,
     };
-    match enter(raw, &src, &m) {
+    match enter(raw, line, &src, &m) {
         Entered::Continue => None,
         Entered::Done { code, out, err } => {
             print!("{out}");
@@ -230,150 +233,7 @@ pub fn main_gate(raw: &[String], ex: &Explicit, lang: Lang) -> Option<ExitCode> 
     }
 }
 
-// ------------------------------------------------------------------ the table, read for agents
-
-/// One row of the table, as agent mode needs it.
-struct Row {
-    action: &'static Action,
-    /// The words of the command (`server updates` is `server-updates`, as the program rewrites it).
-    words: Vec<String>,
-    /// The options that choose between two actions of the same words (`--health`, `--check`); `--json` and `--plain` do not.
-    modes: Vec<String>,
-}
-
-fn canonical(argv: &[String]) -> Option<Vec<String>> {
-    crate::expand_server(argv.to_vec(), Lang::En).ok()
-}
-
-fn rows() -> Vec<Row> {
-    ACTIONS
-        .iter()
-        .filter(|a| !a.argv.is_empty())
-        .filter_map(|a| {
-            let argv: Vec<String> = a.argv.iter().map(|s| (*s).to_owned()).collect();
-            let c = canonical(&argv)?;
-            Some(Row {
-                action: a,
-                words: c.iter().filter(|w| !w.starts_with('-')).cloned().collect(),
-                modes: c
-                    .iter()
-                    .filter(|w| w.starts_with('-') && !matches!(w.as_str(), "--json" | "--plain"))
-                    .cloned()
-                    .collect(),
-            })
-        })
-        .collect()
-}
-
-/// What agent mode makes of a command line.
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    /// Nothing but the plain start page, help or the version.
-    Bare,
-    /// These actions of the table (several when two have the same command, as `connect` on a server and on a PC).
-    Actions(Vec<&'static str>),
-    /// Not in the table: refused (an unknown or unlisted command is never released by accident).
-    Unlisted,
-    /// The words are not a command line the program accepts (its own parser answers with exit 2); nothing runs.
-    Malformed,
-}
-
-/// The words of a command line that name the command: everything that is not an option, and not behind the bare `--` of `agent run`.
-fn classify(raw: &[String]) -> Verdict {
-    // behind `agent run --`, the words belong to the program that is started
-    let own: Vec<String> = {
-        let words_before: Vec<&str> = raw
-            .iter()
-            .take_while(|a| a.as_str() != "--")
-            .filter(|a| !a.starts_with('-'))
-            .map(String::as_str)
-            .collect();
-        if words_before.starts_with(&["agent", "run"]) {
-            raw.iter()
-                .take_while(|a| a.as_str() != "--")
-                .cloned()
-                .collect()
-        } else {
-            raw.to_vec()
-        }
-    };
-    let Some(canon) = canonical(&own) else {
-        return Verdict::Malformed;
-    };
-    let flags: Vec<&str> = canon
-        .iter()
-        .filter(|w| w.starts_with('-'))
-        .map(String::as_str)
-        .collect();
-    // `help` is a word the parser takes as the help flag, and the next word is still the command (`help connect` is `connect`)
-    let words: Vec<&str> = canon
-        .iter()
-        .filter(|w| !w.starts_with('-') && w.as_str() != "help")
-        .map(String::as_str)
-        .collect();
-    if words.is_empty() {
-        // no command: the plain start page, help, the version. Any other option would let the program fall back to `connect`.
-        return if flags.iter().all(|f| SAFE_BARE_FLAGS.contains(f)) {
-            Verdict::Bare
-        } else {
-            Verdict::Unlisted
-        };
-    }
-    if words.iter().any(|w| NOT_ACTIONS.contains(w)) {
-        return Verdict::Unlisted;
-    }
-    // `stonewave agent` alone is the help of the agent commands
-    if words == ["agent"] {
-        return Verdict::Bare;
-    }
-    let table = rows();
-    // the commands whose words stand in the line, longest first: `agent connect` is not also `connect`
-    let mut groups: Vec<&Vec<String>> = Vec::new();
-    for r in &table {
-        if !r.words.is_empty() && contains_run(&words, &r.words) && !groups.contains(&&r.words) {
-            groups.push(&r.words);
-        }
-    }
-    let inner = |g: &Vec<String>| {
-        groups
-            .iter()
-            .any(|o| o.len() > g.len() && o.windows(g.len()).any(|win| win == g.as_slice()))
-    };
-    let groups: Vec<&Vec<String>> = groups.iter().copied().filter(|g| !inner(g)).collect();
-    let mut hit: Vec<&'static str> = Vec::new();
-    for g in groups {
-        let same: Vec<&Row> = table.iter().filter(|o| &o.words == g).collect();
-        let fits = |o: &&&Row| o.modes.iter().all(|m| flags.contains(&m.as_str()));
-        let best = same.iter().filter(fits).map(|o| o.modes.len()).max();
-        match best {
-            // the most specific rows whose options are all there
-            Some(n) => hit.extend(
-                same.iter()
-                    .filter(fits)
-                    .filter(|o| o.modes.len() == n)
-                    .map(|o| o.action.id),
-            ),
-            // no row fits: every one of them counts (the strictest reading)
-            None => hit.extend(same.iter().map(|o| o.action.id)),
-        }
-    }
-    // the command is the first word: a table word further along that is only the value of an option cannot make another command free
-    let first_ok = table.iter().any(|r| {
-        hit.contains(&r.action.id) && r.words.first().map(String::as_str) == Some(words[0])
-    });
-    if hit.is_empty() || !first_ok {
-        return Verdict::Unlisted;
-    }
-    Verdict::Actions(hit)
-}
-
-/// Whether `run` stands in `words` as consecutive words.
-fn contains_run(words: &[&str], run: &[String]) -> bool {
-    !run.is_empty()
-        && words
-            .windows(run.len())
-            .any(|w| w.iter().zip(run).all(|(a, b)| *a == b.as_str()))
-}
+// ------------------------------------------------------------------ the gate
 
 fn action(id: &str) -> &'static Action {
     ACTIONS
@@ -382,40 +242,42 @@ fn action(id: &str) -> &'static Action {
         .expect("an id of the table")
 }
 
-// ------------------------------------------------------------------ the gate
-
-/// Decides what happens to a command line in agent mode: refused (people only), answered here with the agent's own key, or let through.
-pub fn enter(raw: &[String], src: &Source, m: &Machine<'_>) -> Entered {
+/// Decides what happens to a split command line in agent mode: refused (people only), answered here with the agent's own key, or let
+/// through. `line` comes from the parser the program itself uses; `raw` only says whether the answer is wanted as JSON.
+pub(crate) fn enter(
+    raw: &[String],
+    line: &Result<Line, Wrong>,
+    src: &Source,
+    m: &Machine<'_>,
+) -> Entered {
     let json = raw
         .iter()
         .take_while(|a| a.as_str() != "--")
         .any(|a| a == "--json");
     let how = src.how();
-    match classify(raw) {
-        Verdict::Bare => Entered::Continue,
-        Verdict::Malformed => Entered::Continue,
-        Verdict::Unlisted => refuse_people_only(None, "not_released", &how, json, m.lang),
-        Verdict::Actions(ids) => {
-            let human: Vec<&Action> = ids
-                .iter()
-                .map(|i| action(i))
-                .filter(|a| a.human_only)
-                .collect();
-            let own_key = !ids.is_empty() && ids.iter().all(|i| OWN_KEY_READS.contains(i));
-            if own_key {
-                return serve(ids[0], raw, src, json, m);
-            }
-            match human.first() {
-                Some(a) => refuse_people_only(
-                    Some(a.id),
-                    human_only_reason(a.id).map_or("not_released", Reason::id),
-                    &how,
-                    json,
-                    m.lang,
-                ),
-                None => Entered::Continue,
-            }
-        }
+    let names = match line {
+        Ok(l) => l.runs(),
+        Err(w) => w.names,
+    };
+    // nothing the table lists, or nothing that could be read: never released by accident
+    let Some(ids) = names else {
+        return refuse_people_only(None, "not_released", &how, json, m.lang);
+    };
+    if let [id] = ids
+        && OWN_KEY_READS.contains(id)
+        && let Some(opts) = line.as_ref().ok().and_then(Line::read_options)
+    {
+        return serve(id, &opts, src, m);
+    }
+    match ids.iter().map(|i| action(i)).find(|a| a.human_only) {
+        Some(a) => refuse_people_only(
+            Some(a.id),
+            human_only_reason(a.id).map_or("not_released", Reason::id),
+            &how,
+            json,
+            m.lang,
+        ),
+        None => Entered::Continue,
     }
 }
 
@@ -453,47 +315,16 @@ fn refuse_people_only(id: Option<&str>, group: &str, how: &str, json: bool, lang
 
 // ------------------------------------------------------------------ the reads
 
-/// The options of `whoami` and `fleet` in agent mode.
-struct ReadOpts {
-    wave: Option<String>,
-}
-
-fn read_opts(raw: &[String], lang: Lang) -> Result<ReadOpts, String> {
-    let mut o = ReadOpts { wave: None };
-    let mut it = raw.iter();
-    while let Some(a) = it.next() {
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
-            _ => (a.as_str(), None),
-        };
-        match flag {
-            "--json" => {}
-            "--wave" => {
-                o.wave = Some(inline.or_else(|| it.next().cloned()).ok_or_else(|| {
-                    lang.pick("--wave braucht einen Wert", "--wave needs a value")
-                        .to_owned()
-                })?);
-            }
-            f if f.starts_with('-') => {
-                return Err(lang.pick(
-                    format!("unbekannte Option {f} (im Agenten-Modus gibt es --json und --wave)"),
-                    format!("unknown option {f} (in agent mode there are --json and --wave)"),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(o)
-}
-
-fn serve(id: &str, raw: &[String], src: &Source, json: bool, m: &Machine<'_>) -> Entered {
+fn serve(id: &str, opts: &ReadOptions, src: &Source, m: &Machine<'_>) -> Entered {
     let lang = m.lang;
-    let opts = match read_opts(raw, lang) {
-        Ok(o) => o,
-        Err(e) => {
-            return Entered::err(2, format!("stonewave: {e}\n"));
-        }
-    };
+    let json = opts.json;
+    if let Some(f) = opts.not_for_agents {
+        let e = lang.pick(
+            format!("unbekannte Option {f} (im Agenten-Modus gibt es --json und --wave)"),
+            format!("unknown option {f} (in agent mode there are --json and --wave)"),
+        );
+        return Entered::err(2, format!("stonewave: {e}\n"));
+    }
     let reach = match resolve(src, opts.wave.as_deref(), m) {
         Ok(r) => r,
         Err(p) => return Entered::err(1, format!("stonewave: {}\n", p.text(lang))),
@@ -899,12 +730,6 @@ impl Problem {
     }
 }
 
-struct Reach {
-    key: Key,
-    wave: Account,
-    mcp_url: String,
-}
-
 /// The agent id inside a key: `wak_<agent id>_<secret>`.
 pub(super) fn key_agent_id(key: &Key) -> Option<&str> {
     let body = key.expose().strip_prefix(super::key::KEY_PREFIX)?;
@@ -922,7 +747,7 @@ fn env_name_ok(v: &str) -> bool {
 
 /// The key, and where Wave is. The key is only ever the agent's own: from its key file, or from the environment.
 fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Reach, Problem> {
-    let (key, state): (Key, Option<State>) = match src {
+    let (key, agent): (Key, Option<String>) = match src {
         Source::Named(name) => {
             // the name Wave shows counts too, when only one connected agent has it
             let name = &m
@@ -957,7 +782,7 @@ fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Rea
                     ),
                 )
             })?;
-            (key, State::load(&dirs.state_file(name)).ok())
+            (key, Some(name.clone()))
         }
         Source::KeyEnv(var) => {
             if !env_name_ok(var) {
@@ -970,46 +795,14 @@ fn resolve(src: &Source, wave_flag: Option<&str>, m: &Machine<'_>) -> Result<Rea
         }
         Source::Ambient => (from_env(KEY_VAR, m)?, None),
     };
-    // where Wave is: the address `agent connect` recorded for this agent (checked then), else `--wave`, else STONEWAVE_WAVE_URL
-    let state = state.or_else(|| {
-        let dirs = m.dirs?;
-        let id = key_agent_id(&key)?;
-        state::list(&dirs.config)
-            .into_iter()
-            .find_map(|(_, p)| State::load(&p).ok().filter(|s| s.agent_id == id))
-    });
-    let bad_address = |e: &dyn std::fmt::Display| {
-        Problem::new(
-            format!("die Wave-Adresse ist nicht brauchbar: {e}"),
-            format!("the Wave address is not usable: {e}"),
-        )
+    // where Wave is, and with that where this key may go: see `reach.rs`
+    let env = (m.get)("STONEWAVE_WAVE_URL");
+    let said = Said {
+        flag: wave_flag,
+        env: env.as_deref(),
     };
-    let (wave, mcp_url) = match (wave_flag, &state) {
-        (Some(w), _) => {
-            let a = Account::parse_as("Wave", w).map_err(|e| bad_address(&e))?;
-            let u = wave::mcp_address(&a, None).map_err(|e| bad_address(&e))?;
-            (a, u)
-        }
-        (None, Some(st)) => {
-            let a = Account::parse_as("Wave", &st.wave_url).map_err(|e| bad_address(&e))?;
-            let u = wave::mcp_address(&a, Some(&st.mcp_url)).map_err(|e| bad_address(&e))?;
-            (a, u)
-        }
-        (None, None) => {
-            let w = (m.get)("STONEWAVE_WAVE_URL")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    Problem::new(
-                        "Ich finde nicht, wo Wave ist: für diesen Schlüssel gibt es hier keine Verbindungsdatei. Nimm --wave <url> oder STONEWAVE_WAVE_URL.",
-                        "I cannot tell where Wave is: there is no connection record for this key here. Use --wave <url> or STONEWAVE_WAVE_URL.",
-                    )
-                })?;
-            let a = Account::parse_as("Wave", &w).map_err(|e| bad_address(&e))?;
-            let u = wave::mcp_address(&a, None).map_err(|e| bad_address(&e))?;
-            (a, u)
-        }
-    };
-    Ok(Reach { key, wave, mcp_url })
+    reach::reach(m.dirs, key, agent.as_deref(), said)
+        .map_err(|why| Problem::new(why.text(Lang::De), why.text(Lang::En)))
 }
 
 fn no_home() -> Problem {
@@ -1110,9 +903,10 @@ impl Mcp<'_> {
             "params": { "name": tool, "arguments": {} },
         })
         .to_string();
+        let bearer = self.key.for_request(self.url).ok_or(McpFail::Network)?;
         let r = self
             .http
-            .send("POST", self.url, Some(self.key.expose()), Some(&body))
+            .send("POST", self.url, Some(bearer), Some(&body))
             .map_err(|_| McpFail::Network)?;
         let parsed: Option<Value> = serde_json::from_str(&r.body).ok();
         match r.status {

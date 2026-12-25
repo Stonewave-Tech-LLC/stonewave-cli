@@ -68,8 +68,14 @@ pub const FINISH_WAIT_S: u64 = 40;
 /// The longest one `--finish` then waits for Wave to make the key; the confirmed sign-in is kept for the next try.
 const FINISH_MINT_WAIT: Duration = Duration::from_secs(15);
 
-/// `agent connect --finish`: everything the sign-in needs was kept by `--start`.
-pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Result<Outcome> {
+/// `agent connect --finish`: everything the sign-in needs was kept by `--start`. `wave_flag` and `account_env` are what was said
+/// this time (`--wave` or `STONEWAVE_WAVE_URL`, and `STONEWAVE_ACCOUNT_URL`): they may name the kept addresses again, no others.
+pub fn finish(
+    ctx: &Ctx<'_>,
+    ui: &mut dyn Ui,
+    wave_flag: Option<String>,
+    account_env: Option<String>,
+) -> Result<Outcome> {
     let lang = ctx.lang;
     let path = pending::file(&ctx.dirs.config);
     let nothing = lang.pick("Es wurde nichts geändert.", "Nothing was changed.");
@@ -99,6 +105,47 @@ pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Resu
             );
         }
     };
+    let differs = |what: &str, said: Option<&str>, kept: Option<&str>| {
+        let (Some(said), Some(kept)) = (said, kept) else {
+            return false;
+        };
+        let parsed = |raw: &str| Account::parse_as(what, raw).ok();
+        !parsed(said)
+            .zip(parsed(kept))
+            .is_some_and(|(a, b)| a.same_as(&b))
+    };
+    let other = [
+        (
+            "--wave / STONEWAVE_WAVE_URL",
+            differs("Wave", wave_flag.as_deref(), p.wave.as_deref()),
+            p.wave.as_deref(),
+        ),
+        (
+            "STONEWAVE_ACCOUNT_URL",
+            differs("account", account_env.as_deref(), Some(&p.account)),
+            Some(p.account.as_str()),
+        ),
+    ];
+    if let Some((by, _, Some(kept))) = other.into_iter().find(|(_, differs, _)| *differs) {
+        let kept = crate::connect::tame(kept, 120);
+        return stop(
+            ui,
+            lang.pick(
+                "Eine andere Adresse als beim Start",
+                "Another address than at the start",
+            ),
+            &lang.pick(
+                format!(
+                    "`--start` hat {kept} gemerkt. Lass {by} weg und starte `--finish` noch einmal."
+                ),
+                format!("`--start` kept {kept}. Leave {by} out and run `--finish` again."),
+            ),
+            lang.pick(
+                "Es wurde nichts gesendet und nichts geändert.",
+                "Nothing was sent and nothing was changed.",
+            ),
+        );
+    }
     let o = ConnectOpts {
         engine: Some(p.engine),
         company: None,
@@ -106,7 +153,7 @@ pub fn finish(ctx: &Ctx<'_>, ui: &mut dyn Ui, wave_flag: Option<String>) -> Resu
         no_station: true,
         yes: false,
         account,
-        wave: wave_flag.or(p.wave),
+        wave: p.wave.or(wave_flag),
         no_browser: true,
         link: None,
         env: real_env,
@@ -748,9 +795,36 @@ pub fn connect_step(
     }
 
     // ---- where is Wave?
-    let wave_addr = match (&wave_flag, grant.wave_url.as_deref()) {
+    let named = grant
+        .wave_url
+        .as_deref()
+        .map(|u| Account::parse_as("Wave", u));
+    let wave_addr = match (&wave_flag, named) {
+        (Some(a), Some(Ok(theirs))) if !a.same_as(&theirs) => {
+            return stop(
+                ui,
+                lang.pick(
+                    "Die angegebene Adresse von Wave ist eine andere als die des Kontos",
+                    "The Wave address given is not the one of the account",
+                ),
+                &lang.pick(
+                    format!(
+                        "Das Konto nennt {}. Lass --wave und STONEWAVE_WAVE_URL weg.",
+                        theirs.base()
+                    ),
+                    format!(
+                        "The account names {}. Leave --wave and STONEWAVE_WAVE_URL out.",
+                        theirs.base()
+                    ),
+                ),
+                lang.pick(
+                    "Es wurde nichts an Wave gesendet, kein Schlüssel gemacht und nichts geändert.",
+                    "Nothing was sent to Wave, no key was made and nothing was changed.",
+                ),
+            );
+        }
         (Some(a), _) => a.clone(),
-        (None, Some(u)) => match Account::parse_as("Wave", u) {
+        (None, Some(theirs)) => match theirs {
             Ok(a) => a,
             Err(e) => {
                 return stop(
@@ -1464,9 +1538,7 @@ fn names<'a>(key: &'a str, company: &'a str) -> impl Iterator<Item = String> + '
 /// another connection is never taken; a connection (Wave address, company, key) keeps the name it has.
 fn local_name(dirs: &Dirs, wave: &Account, minted: &wave::Minted) -> String {
     let key = &minted.agent.key;
-    let same_wave = |url: &str| {
-        Account::parse_as("Wave", url).is_ok_and(|a| a.base().eq_ignore_ascii_case(wave.base()))
-    };
+    let same_wave = |url: &str| Account::parse_as("Wave", url).is_ok_and(|a| a.same_as(wave));
     let mine: Vec<String> = state::list(&dirs.config)
         .into_iter()
         .filter(|(_, p)| {

@@ -1812,7 +1812,11 @@ fn agent_row(
         lang: Lang::En,
     };
     let wave = env.probe.env("STONEWAVE_WAVE_URL");
-    let report = manage::report(&ctx, &st, wave.as_deref());
+    let said = agent::reach::Said {
+        flag: None,
+        env: wave.as_deref(),
+    };
+    let report = manage::report(&ctx, &st, said);
     let j = &report.json;
     let key = &j["local"]["key_file"];
     let service = &j["local"]["service"];

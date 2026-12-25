@@ -314,7 +314,7 @@ fn connect_status_rotate_disconnect_with_the_real_curl_against_a_stub() {
 
     // ---- status through the real transport
     let before = stub.log().len();
-    let text = manage::status_json(&ctx, None, None);
+    let text = manage::status_json(&ctx, None, Default::default());
     assert!(!text.contains("wak_"));
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["remote"]["reachable"], true, "{text}");
@@ -327,7 +327,7 @@ fn connect_status_rotate_disconnect_with_the_real_curl_against_a_stub() {
 
     // ---- rotate
     let mut ui = TestUi::new(&[]);
-    let out = manage::rotate(&ctx, &mut ui, None, None).unwrap();
+    let out = manage::rotate(&ctx, &mut ui, None, Default::default()).unwrap();
     assert!(matches!(out, Outcome::Done), "{}", ui.text());
     assert_eq!(std::fs::read_to_string(&key_file).unwrap(), KEY2);
     // the expiry is the one of the binding, and rotate says so
@@ -346,7 +346,8 @@ fn connect_status_rotate_disconnect_with_the_real_curl_against_a_stub() {
         .unwrap();
     assert_eq!(rot.auth, format!("Bearer {KEY1}"));
     assert_eq!(rot.body, "{}");
-    let v: Value = serde_json::from_str(&manage::status_json(&ctx, None, None)).unwrap();
+    let v: Value =
+        serde_json::from_str(&manage::status_json(&ctx, None, Default::default())).unwrap();
     assert_eq!(v["remote"]["reachable"], true, "the new key works");
 
     // ---- disconnect
@@ -356,7 +357,7 @@ fn connect_status_rotate_disconnect_with_the_real_curl_against_a_stub() {
         &mut ui,
         &DisconnectOpts {
             agent: None,
-            wave: None,
+            said: Default::default(),
             yes: true,
             keep_remote: false,
         },

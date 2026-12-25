@@ -42,7 +42,7 @@ Optionen:
                         bei --finish außerdem 3 noch nicht, 4 abgelehnt, 5 abgelaufen
   --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind (Kurzname oder angezeigter Name)
   --account <url>       connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); https, http nur für diesen Computer
-  --wave <url>          Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst sagt es das Konto); https, http nur für diesen Computer
+  --wave <url>          Adresse der Wave-API, wenn das Konto keine nennt (oder STONEWAVE_WAVE_URL); https, http nur für diesen Computer
   --no-anim             nur die Endzustände
   -h, --help            diese Hilfe
 
@@ -91,7 +91,7 @@ Options:
                         with --finish also 3 not yet, 4 declined, 5 ran out
   --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here (short or shown name)
   --account <url>       connect: address of the account (or STONEWAVE_ACCOUNT_URL); https, http only for this machine
-  --wave <url>          address of Wave's API (or STONEWAVE_WAVE_URL; else the account tells); https, http only for this machine
+  --wave <url>          address of Wave's API where the account names none (or STONEWAVE_WAVE_URL); https, http only for this machine
   --no-anim             final states only
   -h, --help            this help
 
@@ -159,7 +159,15 @@ fn slug_ok(s: &str) -> bool {
 }
 
 /// The words after `stonewave agent`, or what is wrong with them in words of `lang` (German unless `--lang en`; exit code 2 either way).
+#[cfg(test)]
 pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
+    let (mut a, used) = read(raw, lang)?;
+    check(&mut a, &used, lang)?;
+    Ok(a)
+}
+
+/// The words and options, and which of the options were given. Whether they go together is [`check`]'s.
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<(Args, Vec<&'static str>), String> {
     let mut a = Args {
         sub: Sub::Help,
         engine: None,
@@ -211,7 +219,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         match flag.as_str() {
             "-h" | "--help" | "help" => {
                 a.sub = Sub::Help;
-                return Ok(a);
+                return Ok((a, used));
             }
             "--engine" => {
                 let v = value("--engine")?;
@@ -362,7 +370,14 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     }
     if !sub_set {
         a.sub = Sub::Help;
-        return Ok(a);
+    }
+    Ok((a, used))
+}
+
+/// Whether the options fit the command.
+pub(crate) fn check(a: &mut Args, used: &[&'static str], lang: Lang) -> Result<(), String> {
+    if a.sub == Sub::Help {
+        return Ok(());
     }
     let allowed: &[&str] = match a.sub {
         Sub::Connect => &[
@@ -387,7 +402,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         Sub::Call => &["--agent", "--file"],
         Sub::Help => &[],
     };
-    for u in used {
+    for &u in used {
         if !allowed.contains(&u) {
             return Err(lang.pick(
                 format!("{u} geht nicht mit `{}`", sub_name(a.sub)),
@@ -465,7 +480,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             )
             .into());
     }
-    Ok(a)
+    Ok(())
 }
 
 fn one_source(lang: Lang) -> String {
