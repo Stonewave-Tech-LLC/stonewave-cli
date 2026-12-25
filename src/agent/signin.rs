@@ -304,21 +304,40 @@ fn parse_company(v: &Value) -> Result<CompanyView, Fail> {
 
 pub struct Opts {
     pub account: Account,
+    /// The account was named (`--account` or `STONEWAVE_ACCOUNT_URL`): a kept sign-in of another one is then not used.
+    pub account_said: bool,
     /// `--wave` or `STONEWAVE_WAVE_URL`, parsed.
     pub wave: Option<Account>,
     pub no_browser: bool,
     pub env: fn(&str) -> Option<String>,
 }
 
-/// Where Wave is: `--wave` or `STONEWAVE_WAVE_URL`, else what the account says. There is no built-in address: a guess could send the token to the wrong place.
+/// Where Wave is: what the account says; where it says nothing, `--wave` or `STONEWAVE_WAVE_URL`. Those never move a sign-in away from
+/// the address the account names. There is no built-in address: a guess could send the token to the wrong place.
 fn wave_address(o: &Opts, grant: Option<&str>, lang: Lang) -> Result<Account, String> {
-    if let Some(w) = &o.wave {
-        return Ok(w.clone());
+    let named = grant.map(|from| Account::parse_as("Wave", from));
+    match (&o.wave, named) {
+        (Some(w), Some(Ok(theirs))) if !w.same_as(&theirs) => Err(lang.pick(
+            format!("Nichts gesendet: Das Konto nennt für Wave {}. Lass --wave und STONEWAVE_WAVE_URL weg.", theirs.base()),
+            format!("Nothing was sent: the account names {} for Wave. Leave --wave and STONEWAVE_WAVE_URL out.", theirs.base()),
+        )),
+        (Some(w), _) => Ok(w.clone()),
+        (None, Some(Ok(theirs))) => Ok(theirs),
+        (None, Some(Err(_))) => Err(lang.pick("Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar. Gib sie mit --wave an.", "The address of Wave that the account sent is not usable. Give it with --wave.").to_owned()),
+        (None, None) => Err(lang.pick("Das Konto hat nicht gesagt, wo Wave ist. Gib die Adresse mit --wave an (oder setze STONEWAVE_WAVE_URL).", "The account did not say where Wave is. Give the address with --wave (or set STONEWAVE_WAVE_URL).").into()),
     }
-    let Some(from) = grant else {
-        return Err(lang.pick("Das Konto hat nicht gesagt, wo Wave ist. Gib die Adresse mit --wave an (oder setze STONEWAVE_WAVE_URL).", "The account did not say where Wave is. Give the address with --wave (or set STONEWAVE_WAVE_URL).").into());
-    };
-    Account::parse_as("Wave", from).map_err(|_| lang.pick("Die Adresse von Wave, die das Konto geschickt hat, ist nicht brauchbar. Gib sie mit --wave an.", "The address of Wave that the account sent is not usable. Give it with --wave.").to_owned())
+}
+
+/// Why the kept sign-in is not used: it belongs to another account than the one that was named.
+fn other_account(o: &Opts, kept: &str, lang: Lang) -> Option<String> {
+    let theirs = o.account_said && !Account::parse(kept).is_ok_and(|kept| kept.same_as(&o.account));
+    theirs.then(|| {
+        let kept = tame(kept, 120);
+        lang.pick(
+            format!("Nichts gesendet: Deine Anmeldung gehört zum Konto {kept}. Lass --account und STONEWAVE_ACCOUNT_URL weg."),
+            format!("Nothing was sent: your sign-in belongs to the account {kept}. Leave --account and STONEWAVE_ACCOUNT_URL out."),
+        )
+    })
 }
 
 /// One plain sentence (German unless `--lang en`) for whatever the account refused or did wrong while signing in; never a raw code.
@@ -561,7 +580,12 @@ pub fn login(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault, o: &Opts) -> ter
 }
 
 /// `stonewave logout`: the local entries are deleted and the account is asked to end the sign-in.
-pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result<Outcome> {
+pub fn logout(
+    ctx: &Ctx<'_>,
+    ui: &mut dyn Ui,
+    vault: &dyn Vault,
+    o: &Opts,
+) -> term::Result<Outcome> {
     let lang = ctx.lang;
     let signed_out = lang.pick("Abgemeldet", "Signed out");
     let session = match load(vault) {
@@ -593,6 +617,9 @@ pub fn logout(ctx: &Ctx<'_>, ui: &mut dyn Ui, vault: &dyn Vault) -> term::Result
             );
         }
     };
+    if let Some(why) = other_account(o, &session.info.account, lang) {
+        return stop(ui, lang.pick("Noch angemeldet", "Still signed in"), &why);
+    }
     if let Err(e) = forget(vault) {
         return stop(
             ui,
@@ -734,10 +761,19 @@ impl Reader<'_> {
     fn session(&self, ui: Option<&mut dyn Ui>) -> Result<(Session, Option<&dyn Vault>), String> {
         let lang = self.ctx.lang;
         match load(self.vault) {
-            Ok(Some(mut s)) => {
-                // a flag or STONEWAVE_WAVE_URL beats the kept address, for this run
-                if let Some(w) = &self.opts.wave {
-                    s.info.wave = w.base().to_owned();
+            Ok(Some(s)) => {
+                if let Some(why) = other_account(self.opts, &s.info.account, lang) {
+                    return Err(why);
+                }
+                // the kept sign-in goes to the address it was made for: a flag or STONEWAVE_WAVE_URL cannot name another one
+                if let Some(w) = &self.opts.wave
+                    && !Account::parse_as("Wave", &s.info.wave).is_ok_and(|kept| kept.same_as(w))
+                {
+                    let kept = tame(&s.info.wave, 120);
+                    return Err(lang.pick(
+                        format!("Nichts gesendet: Deine Anmeldung gehört zu {kept}. Lass --wave und STONEWAVE_WAVE_URL weg."),
+                        format!("Nothing was sent: your sign-in belongs to {kept}. Leave --wave and STONEWAVE_WAVE_URL out."),
+                    ));
                 }
                 if s.info.expired(timefmt::now_secs()) {
                     return Err(lang
@@ -1113,12 +1149,13 @@ pub(crate) fn run(args: Args, lang: Lang) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let named = args
+        .account
+        .clone()
+        .or_else(|| env_url("STONEWAVE_ACCOUNT_URL"));
+    let account_said = named.is_some();
     let account = {
-        let raw = args
-            .account
-            .clone()
-            .or_else(|| env_url("STONEWAVE_ACCOUNT_URL"))
-            .unwrap_or_else(|| connect::DEFAULT_ACCOUNT.to_owned());
+        let raw = named.unwrap_or_else(|| connect::DEFAULT_ACCOUNT.to_owned());
         match Account::parse(&raw) {
             Ok(a) => a,
             Err(e) => {
@@ -1158,6 +1195,7 @@ pub(crate) fn run(args: Args, lang: Lang) -> ExitCode {
     let vault = Keychain::system();
     let opts = Opts {
         account,
+        account_said,
         wave,
         no_browser: args.no_browser,
         env: super::connect_flow::real_env,
@@ -1165,7 +1203,7 @@ pub(crate) fn run(args: Args, lang: Lang) -> ExitCode {
     match args.cmd {
         Cmd::Login | Cmd::Logout => with_screen(lang, |ui| match args.cmd {
             Cmd::Login => login(&ctx, ui, &vault, &opts),
-            _ => logout(&ctx, ui, &vault),
+            _ => logout(&ctx, ui, &vault, &opts),
         }),
         Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet | Cmd::Account => {
             let reader = Reader {

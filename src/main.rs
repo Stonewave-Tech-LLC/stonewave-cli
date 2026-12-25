@@ -974,7 +974,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // split once: what agent mode checks is the value that runs
+    // one parser for the command line, shared with agent mode
     let line = line::split(raw.clone(), lang);
     if let Some(code) = agent::agent_mode::main_gate(&raw, &line, &explicit, lang) {
         return code;
@@ -1160,6 +1160,17 @@ fn run_main(args: Args, lang: Lang) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if !args.sign_in_only && !account.may_use_relay(&relay) {
+                drop(term);
+                eprintln!(
+                    "stonewave: {}",
+                    lang.pick(
+                        "Das Konto von Stonewave geht nur mit dem Relay von Stonewave. Lass --relay und STONEWAVE_RELAY_URL weg.",
+                        "The Stonewave account goes with the Stonewave relay only. Leave --relay and STONEWAVE_RELAY_URL out."
+                    )
+                );
+                return ExitCode::from(2);
+            }
             // Registering a server changes it. That needs root, and it is kinder to say so before the person signs in.
             // A PC has no root: it enrols for the current user (`flow::Machine::pc`), so there is nothing to ask for.
             if !args.sign_in_only

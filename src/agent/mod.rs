@@ -28,6 +28,7 @@ pub mod key;
 pub mod manage;
 pub mod menu;
 pub mod pending;
+pub mod reach;
 pub mod report;
 pub mod sessions;
 pub mod signin;
@@ -162,11 +163,17 @@ pub(crate) fn run_agent(args: cli::Args, lang: Lang) -> ExitCode {
         timing: Timing::default(),
         lang,
     };
-    let wave = args.wave.clone().or_else(|| env_url("STONEWAVE_WAVE_URL"));
+    let env_wave = env_url("STONEWAVE_WAVE_URL");
+    // what was said about Wave's address: a kept key goes only where `agent connect` recorded it (see `reach.rs`)
+    let said = reach::Said {
+        flag: args.wave.as_deref(),
+        env: env_wave.as_deref(),
+    };
+    let wave = args.wave.clone().or_else(|| env_wave.clone());
 
     match args.sub {
         cli::Sub::Run => return run(&ctx, &args),
-        cli::Sub::Inbox => return answer(talk::inbox(&ctx, args.agent.as_deref())),
+        cli::Sub::Inbox => return answer(talk::inbox(&ctx, args.agent.as_deref(), said)),
         cli::Sub::Call => {
             let json = talk::arguments(
                 args.tool_args.as_deref(),
@@ -180,14 +187,12 @@ pub(crate) fn run_agent(args: cli::Args, lang: Lang) -> ExitCode {
                     args.agent.as_deref(),
                     args.tool.as_deref(),
                     json.as_deref(),
+                    said,
                 )
             }));
         }
         cli::Sub::Status if args.json => {
-            println!(
-                "{}",
-                manage::status_json(&ctx, args.agent.as_deref(), wave.as_deref())
-            );
+            println!("{}", manage::status_json(&ctx, args.agent.as_deref(), said));
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -217,7 +222,7 @@ pub(crate) fn run_agent(args: cli::Args, lang: Lang) -> ExitCode {
         };
         let mut ui = report::JsonUi::new(report::Quiet);
         let result = if args.finish {
-            connect_flow::finish(&ctx, &mut ui, wave)
+            connect_flow::finish(&ctx, &mut ui, wave, env_url("STONEWAVE_ACCOUNT_URL"))
         } else {
             let o = connect_opts(&args, account, wave);
             connect_flow::connect_step(&ctx, &mut ui, &o, connect_flow::Step::Start)
@@ -251,7 +256,9 @@ pub(crate) fn run_agent(args: cli::Args, lang: Lang) -> ExitCode {
     let result = {
         let mut ui = ui::TermUi::new(&mut term, lang);
         match args.sub {
-            cli::Sub::Connect if args.finish => connect_flow::finish(&ctx, &mut ui, wave),
+            cli::Sub::Connect if args.finish => {
+                connect_flow::finish(&ctx, &mut ui, wave, env_url("STONEWAVE_ACCOUNT_URL"))
+            }
             cli::Sub::Connect => {
                 let o = connect_opts(&args, account, wave);
                 if args.start {
@@ -260,18 +267,14 @@ pub(crate) fn run_agent(args: cli::Args, lang: Lang) -> ExitCode {
                     connect_flow::connect(&ctx, &mut ui, &o)
                 }
             }
-            cli::Sub::Status => {
-                manage::status(&ctx, &mut ui, args.agent.as_deref(), wave.as_deref())
-            }
-            cli::Sub::Rotate => {
-                manage::rotate(&ctx, &mut ui, args.agent.as_deref(), wave.as_deref())
-            }
+            cli::Sub::Status => manage::status(&ctx, &mut ui, args.agent.as_deref(), said),
+            cli::Sub::Rotate => manage::rotate(&ctx, &mut ui, args.agent.as_deref(), said),
             cli::Sub::Disconnect => manage::disconnect(
                 &ctx,
                 &mut ui,
                 &manage::DisconnectOpts {
                     agent: args.agent.as_deref(),
-                    wave: wave.as_deref(),
+                    said,
                     yes: args.yes,
                     keep_remote: args.keep_remote,
                 },
@@ -350,7 +353,20 @@ fn answer(r: Result<talk::Answer, String>) -> ExitCode {
 /// `agent run -- <command>`: the key goes into the environment of that one process.
 fn run(ctx: &Ctx<'_>, args: &cli::Args) -> ExitCode {
     let lang = ctx.lang;
-    let plan = match manage::plan_run(ctx.dirs, ctx.exec, args.agent.as_deref(), &args.cmd, lang) {
+    let env_wave = env_url("STONEWAVE_WAVE_URL");
+    let said = reach::Said {
+        flag: args.wave.as_deref(),
+        env: env_wave.as_deref(),
+    };
+    let plan = match manage::plan_run(
+        ctx.dirs,
+        ctx.exec,
+        args.agent.as_deref(),
+        &args.cmd,
+        said,
+        env_url("WAVE_MCP_URL").as_deref(),
+        lang,
+    ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("stonewave agent: {}", key::scrub(&e));

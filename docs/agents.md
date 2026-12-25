@@ -101,7 +101,7 @@ only when a person told you to.
 ## What only a person may do
 
 The table in `src/actions.rs` is the one list. A new action is for people only unless someone releases it on purpose. In agent mode the CLI
-checks, before anything happens, the command the program is about to run. A command that is not in the table is refused too, and so is a command line
+reads the command line with the same parser as the program itself. A command that is not in the table is refused, and so is a command line
 the program cannot read.
 
 The groups, in plain words:
@@ -372,8 +372,10 @@ Any other fault Wave reports is exit `1` with `"error": "wave_error"`. A key Wav
 
 ### Where Wave is
 
-`--wave URL` wins. Otherwise the address `agent connect` recorded for this agent. Otherwise `STONEWAVE_WAVE_URL`. The recorded address wins over the
-environment, so a variable cannot send your key somewhere else.
+A key that `agent connect` stored goes to the address recorded then, and to no other. `--wave URL` or `STONEWAVE_WAVE_URL` may name that address
+again; when one of them names another, one sentence says so and nothing is sent. An agent without a usable record on this computer sends nothing:
+connect it again. `agent run` checks `WAVE_MCP_URL`, which the program it starts inherits, in the same way. A key that was never connected here (a variable filled from a secret store) has no record: `--wave URL`, else `STONEWAVE_WAVE_URL`,
+says where Wave is.
 
 ## What the CLI will not do
 

@@ -68,6 +68,12 @@ pub fn stonewave_with(account: &str, wave: &str) -> Command {
     c
 }
 
+/// Says nothing about Wave's address (an empty variable counts as not said), for a test whose made-up computer has a connection
+/// record: that record then says where Wave is, and there is no built-in address a command could fall back to.
+pub fn wave_not_said(c: &mut Command) -> &mut Command {
+    c.env("STONEWAVE_WAVE_URL", "")
+}
+
 /// The folders of a made-up computer, removed again when dropped.
 pub struct Alone(std::path::PathBuf);
 

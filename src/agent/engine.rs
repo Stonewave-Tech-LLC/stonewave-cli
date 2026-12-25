@@ -448,8 +448,7 @@ fn toml_entry(text: &str) -> Entry {
 
 /// The same MCP address, give or take how it is written.
 pub fn same_address(a: &str, b: &str) -> bool {
-    let plain = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
-    plain(a) == plain(b)
+    crate::connect::same_url(a, b)
 }
 
 #[cfg(test)]

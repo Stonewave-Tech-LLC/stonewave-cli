@@ -19,7 +19,11 @@ pub const KEY_PREFIX: &str = "wak_";
 
 /// An agent key (`wak_...`).
 #[derive(Clone, PartialEq, Eq)]
-pub struct Key(String);
+pub struct Key {
+    secret: String,
+    /// The one address (`scheme://host[:port]`) a request may take the key to; none until `reach.rs` says which.
+    home: Option<String>,
+}
 
 impl Key {
     /// Shape check only: `wak_` and then letters, digits, `_`, `-`.
@@ -27,15 +31,32 @@ impl Key {
         let s = s.trim();
         let body = s.strip_prefix(KEY_PREFIX)?;
         if (8..=400).contains(&body.len()) && body.bytes().all(is_key_byte) {
-            Some(Key(s.to_owned()))
+            Some(Key {
+                secret: s.to_owned(),
+                home: None,
+            })
         } else {
             None
         }
     }
 
-    /// The secret text. Only for the key file, curl's stdin and a child's environment.
+    /// The secret text. Only for the key file, a child's environment and comparing; a request takes it from [`Key::for_request`].
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.secret
+    }
+
+    /// The secret for a request to `url`, the one way a key gets onto a request. None unless the key is bound to that address.
+    pub fn for_request(&self, url: &str) -> Option<&str> {
+        let home = self.home.as_deref()?;
+        url.strip_prefix(home)?
+            .starts_with('/')
+            .then_some(self.secret.as_str())
+    }
+
+    /// The same key, for requests to `base` only. Only `reach.rs` calls this, with the address recorded for the agent.
+    pub(crate) fn bound_to(mut self, base: &str) -> Key {
+        self.home = Some(base.to_owned());
+        self
     }
 
     #[cfg(test)]

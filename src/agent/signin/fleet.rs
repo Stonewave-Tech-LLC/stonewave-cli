@@ -343,10 +343,11 @@ fn on_this_machine<R>(dirs: &crate::agent::dirs::Dirs, f: impl FnOnce(&Ctx<'_>) 
 /// The fleet for the menu: the kept sign-in of this computer, the same two reads as `stonewave fleet`. Never asks for a sign-in (the menu
 /// only reads where somebody is signed in), so there is nothing to type here.
 pub fn read_fleet(dirs: &crate::agent::dirs::Dirs) -> Result<FleetView, FleetErr> {
-    let account = env_url("STONEWAVE_ACCOUNT_URL")
-        .unwrap_or_else(|| crate::connect::DEFAULT_ACCOUNT.to_owned());
-    let account = Account::parse(&account)
-        .map_err(|e| FleetErr::Other(format!("Die Konto-Adresse geht nicht: {e}")))?;
+    let named = env_url("STONEWAVE_ACCOUNT_URL");
+    let account_said = named.is_some();
+    let account =
+        Account::parse(&named.unwrap_or_else(|| crate::connect::DEFAULT_ACCOUNT.to_owned()))
+            .map_err(|e| FleetErr::Other(format!("Die Konto-Adresse geht nicht: {e}")))?;
     let wave = match env_url("STONEWAVE_WAVE_URL") {
         None => None,
         Some(w) => Some(
@@ -356,6 +357,7 @@ pub fn read_fleet(dirs: &crate::agent::dirs::Dirs) -> Result<FleetView, FleetErr
     };
     let opts = Opts {
         account,
+        account_said,
         wave,
         no_browser: true,
         env: crate::agent::connect_flow::real_env,

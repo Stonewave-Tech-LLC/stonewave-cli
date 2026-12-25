@@ -498,7 +498,6 @@ fn people_only_commands_stay_refused_however_the_line_is_put_together() {
         "--workdir",
         "--other",
     ];
-    const VALUES: &[&str] = &["status", "doctor", "check", "agents", "help"];
     const SWITCHES: &[&str] = &[
         "--json",
         "--plain",
@@ -513,8 +512,16 @@ fn people_only_commands_stay_refused_however_the_line_is_put_together() {
     ];
     let mut options: Vec<Vec<String>> = vec![vec![]];
     options.extend(SWITCHES.iter().map(|s| w(&[s])));
-    for flag in WITH_VALUE {
-        for value in VALUES {
+    // a value is a value, whatever it reads like: each option gets five words of the table, and over all options every word of it
+    let mut vocabulary: Vec<&str> = ACTIONS
+        .iter()
+        .flat_map(|a| a.argv.iter().copied())
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    vocabulary.sort_unstable();
+    vocabulary.dedup();
+    for (i, flag) in WITH_VALUE.iter().enumerate() {
+        for value in vocabulary.iter().cycle().skip(i * 5).take(5) {
             options.push(w(&[flag, value]));
             options.push(vec![format!("{flag}={value}")]);
         }
@@ -1145,17 +1152,15 @@ fn without_a_connection_record_wave_comes_from_the_flag_or_the_environment_only(
     let (code, _, _) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
     assert_eq!(code, 0);
     assert_eq!(rig.http.seen()[0].url, "http://127.0.0.1:9/mcp");
-    // but the address the agent was connected with wins over the environment: the key is not sent anywhere else
-    let rig = Rig::new(vec![reply(
-        200,
-        &tool_answer(&me_payload(Some(Value::Null))),
-    )])
-    .with_state("bot")
-    .with_env(KEY_VAR, KEY)
-    .with_env("STONEWAVE_WAVE_URL", "https://elsewhere.test");
-    let (code, _, _) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
-    assert_eq!(code, 0);
-    assert_eq!(rig.http.seen()[0].url, MCP);
+    // with a record, the environment cannot name another address: nothing is sent, and the sentence says why
+    let rig = Rig::new(vec![])
+        .with_state("bot")
+        .with_env(KEY_VAR, KEY)
+        .with_env("STONEWAVE_WAVE_URL", "https://elsewhere.test");
+    let (code, out, err) = done(rig.run(&["whoami"], &Source::Ambient, Lang::En));
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("nothing was sent"), "{err}");
+    assert!(rig.http.seen().is_empty());
     // an address that is not https and not this machine is refused
     let rig = Rig::new(vec![]).with_env(KEY_VAR, KEY);
     let (code, _, err) = done(rig.run(

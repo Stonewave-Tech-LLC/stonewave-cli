@@ -379,6 +379,7 @@ impl Rig {
     fn opts(&self) -> Opts {
         Opts {
             account: Account::parse("https://account.test").unwrap(),
+            account_said: false,
             wave: Some(Account::parse("https://wave.test").unwrap()),
             no_browser: true,
             env: |_| None,
@@ -391,7 +392,9 @@ impl Rig {
     }
 
     fn logout(&self, ui: &mut TestUi) -> Outcome {
-        self.with(|ctx| logout(ctx, ui, &self.vault)).unwrap()
+        let opts = self.opts();
+        self.with(|ctx| logout(ctx, ui, &self.vault, &opts))
+            .unwrap()
     }
 
     fn whoami(&self) -> Result<Me, String> {
@@ -1085,7 +1088,97 @@ fn without_a_wave_address_from_anywhere_the_sign_in_refuses_and_stores_nothing()
 }
 
 #[test]
-fn the_address_the_account_sends_is_used_and_a_flag_beats_it() {
+fn a_kept_sign_in_is_used_at_its_own_address_only() {
+    let rig = Rig::signed_in(World::new());
+    let kept = rig.vault.get(INFO).unwrap().unwrap();
+    let mut o = rig.opts();
+    o.wave = Some(Account::parse("https://elsewhere.test").unwrap());
+    let said = |e: String| assert!(e.contains("Nichts gesendet"), "{e}");
+    rig.with(|ctx| {
+        let reader = Reader {
+            ctx,
+            vault: &rig.vault,
+            opts: &o,
+        };
+        said(reader.whoami(None).unwrap_err());
+        said(reader.company(None).unwrap_err());
+        said(reader.fleet(None).unwrap_err().sentence_in(Lang::De));
+        said(account_result(reader.account(None), false, Lang::De).unwrap_err());
+    });
+    assert!(
+        rig.world.requests().is_empty(),
+        "{:?}",
+        rig.world.requests()
+    );
+    assert_eq!(rig.vault.get(INFO).unwrap().unwrap(), kept);
+}
+
+#[test]
+fn a_kept_sign_in_is_not_used_when_another_account_is_named() {
+    let rig = Rig::signed_in(World::new());
+    let kept = rig.vault.get(INFO).unwrap().unwrap();
+    let mut o = rig.opts();
+    o.account = Account::parse("https://elsewhere.test").unwrap();
+    o.account_said = true;
+    let said = |e: String| {
+        assert!(
+            e.contains("Nichts gesendet") && e.contains("account.test"),
+            "{e}"
+        );
+    };
+    let mut ui = TestUi::new(&[]);
+    rig.with(|ctx| {
+        let reader = Reader {
+            ctx,
+            vault: &rig.vault,
+            opts: &o,
+        };
+        said(reader.whoami(None).unwrap_err());
+        said(reader.company(None).unwrap_err());
+        said(reader.fleet(None).unwrap_err().sentence_in(Lang::De));
+        said(account_result(reader.account(None), false, Lang::De).unwrap_err());
+        let out = logout(ctx, &mut ui, &rig.vault, &o).unwrap();
+        assert_eq!(out, Outcome::Failed);
+    });
+    assert!(ui.text().contains("Nichts gesendet"), "{}", ui.text());
+    assert!(
+        rig.world.requests().is_empty(),
+        "{:?}",
+        rig.world.requests()
+    );
+    assert_eq!(rig.vault.get(INFO).unwrap().unwrap(), kept);
+    // the same account, written another way, is the same account
+    o.account = Account::parse("https://Account.test.:443").unwrap();
+    let again = rig.with(|ctx| {
+        Reader {
+            ctx,
+            vault: &rig.vault,
+            opts: &o,
+        }
+        .whoami(None)
+    });
+    assert!(again.is_ok(), "{again:?}");
+}
+
+#[test]
+fn a_sign_in_goes_to_the_address_the_account_names_and_no_other() {
+    let rig = Rig::new(World::new());
+    let mut o = rig.opts();
+    o.wave = Some(Account::parse("https://elsewhere.test").unwrap());
+    let mut ui = TestUi::new(&[]);
+    let out = rig.with(|ctx| login(ctx, &mut ui, &rig.vault, &o)).unwrap();
+    assert_eq!(out, Outcome::Failed, "{}", ui.text());
+    assert!(ui.has(Kind::Note, "Nichts gesendet"), "{}", ui.text());
+    assert!(rig.vault.names().is_empty());
+    assert!(
+        !rig.world.requests().iter().any(|r| r.contains("elsewhere")),
+        "{:?}",
+        rig.world.requests()
+    );
+}
+
+#[test]
+fn the_address_the_account_sends_is_used_without_a_flag() {
     let mut w = World::new();
     w.wave_url = true;
     let rig = Rig::new(w);

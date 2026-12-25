@@ -394,7 +394,7 @@ With `sudo stonewave connect` that sign-in is the first step of the whole connec
 
 1. make the server's own Ed25519 key (it stays on the server, `/var/lib/stonewave/server.key`),
 2. register its public half with Wave at the relay (`--relay <url>` or `STONEWAVE_RELAY_URL`; https only, http only for this
-   machine), proving with a signature that the key is ours and for this sign-in only,
+   machine; the account of Stonewave goes with the relay of Stonewave only), proving with a signature that the key is ours and for this sign-in only,
 3. run the base setup (below), which starts the daemon,
 4. the daemon holds one **outbound** HTTPS line to Wave, reports health once a minute and hands byte streams to the agent SSH
    on `127.0.0.1:2222`. A new server starts with no rights for the agent. See [docs/relay-protocol.md](docs/relay-protocol.md).
@@ -457,7 +457,8 @@ renewal token when Wave says it ran out, otherwise `stonewave login` again). It 
 Manager, macOS Keychain, the Secret Service on Linux; see [SECURITY.md](SECURITY.md)), never in a file, an environment variable, a log or any output.
 Where there is no keychain nothing is kept: `login` says so, and `whoami` and `company show` sign you in for that one call (on a terminal).
 `STONEWAVE_KEYCHAIN=off` does the same on purpose. What Wave refuses (not signed in any more, not a member) is one German sentence on stderr and exit code 1,
-never a code. `--account <url>` and `--wave <url>` (or `STONEWAVE_ACCOUNT_URL`, `STONEWAVE_WAVE_URL`) point to another account or Wave.
+never a code. `--account <url>` (or `STONEWAVE_ACCOUNT_URL`) points to another account; `--wave <url>` (or `STONEWAVE_WAVE_URL`) says where Wave is
+when the account does not. A kept sign-in is used at its own addresses only: naming another account or Wave is refused.
 
 `fleet` reads two routes of Wave, both with `GET` only: the agents (name, kind `wave`, `own` or `hosted`, the presence Wave computed, the last session, what it works on right now) and the open approvals (how many, their titles and the link into Wave). The CLI shows the presence as Wave delivers it. **Approvals are never decided here**: the link leads into Wave, where the card is. In the menu the page **Flotte** shows the same and reads it again every few seconds; Enter on an approval shows its link and opens it in the browser when it is Wave's own. A Wave server that does not have these routes yet answers with one sentence (`Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.`), never a code. There is no emergency stop in the CLI yet.
 
@@ -538,8 +539,8 @@ run out. The key lives next to it: use a folder that no repository, sync tool or
 defaults to `other` here and no wake service is set up: a sandbox is woken by its own platform, not by this program. Set
 `XDG_CONFIG_HOME` to a folder that survives between runs. A sandbox that only has `root` needs `--allow-root` on each command.
 
-**Addresses.** `--account <url>` / `STONEWAVE_ACCOUNT_URL` for the account; `--wave <url>` / `STONEWAVE_WAVE_URL` for Wave's API,
-else the account tells it. Both need https (http only for this machine). If no Wave address is known, `connect` stops before the key
+**Addresses.** `--account <url>` / `STONEWAVE_ACCOUNT_URL` for the account. Wave's API is the one the account names; `--wave <url>` /
+`STONEWAVE_WAVE_URL` say it where the account does not. The key goes to the address recorded then, and to no other. Both need https (http only for this machine). If no Wave address is known, `connect` stops before the key
 is asked for. While Wave is still setting up a new agent, `connect` waits (every 5 seconds, up to 10 minutes) and honours a
 `Retry-After`.
 
@@ -585,7 +586,7 @@ $env:WAVE_AGENT_KEY_FILE = 'C:\path\to\agent.key'
 node fleet-watch.mjs --check
 ```
 
-If `WAVE_AGENT_KEY` is nonempty, it takes precedence over the key file; unset it to use the file. HTTPS is required except for localhost. After a successful check, run `node fleet-watch.mjs` to poll and listen in the foreground if no service is already using that state; stop it with Ctrl+C. For a separate, one-time read use `node fleet-watch.mjs --once --from-start --state "./manual-state.json"` (choose a separate writable file for each agent). Without `--from-start`, a fresh state skips older items, including on the first `--once`. By default the script keeps its cursor in `~/.fleet-watch/<hash>.json` (one file per Wave address and agent ID, also under the user's home directory on Windows).
+A key that `agent connect` stored goes only to the address recorded then: the script looks for the record beside the key file, else in the folder `agent connect` writes to, and stops with a setup error when `WAVE_MCP_URL` names another address. If `WAVE_AGENT_KEY` is nonempty, it takes precedence over the key file; unset it to use the file. HTTPS is required except for localhost. After a successful check, run `node fleet-watch.mjs` to poll and listen in the foreground if no service is already using that state; stop it with Ctrl+C. For a separate, one-time read use `node fleet-watch.mjs --once --from-start --state "./manual-state.json"` (choose a separate writable file for each agent). Without `--from-start`, a fresh state skips older items, including on the first `--once`. By default the script keeps its cursor in `~/.fleet-watch/<hash>.json` (one file per Wave address and agent ID, also under the user's home directory on Windows).
 
 For troubleshooting, run `node fleet-watch.mjs --check` with the same environment and state path as the service: it reports setup, inbox access, live-line availability and state (including an access-based writability check, cursor and outage flag), without printing messages or keys or changing state; exit 0 means the checks passed (a disabled stream is fine), 1 means a check failed (including a missing live endpoint when enabled, although polling can still work), and 2 means invalid setup. Use a separate `--state` path for manual `--once` reads while the wake service runs: each state file has one writer, and parallel watchers can repeat entries; after a crash between printing and saving, an entry may also be repeated rather than lost.
 

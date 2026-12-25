@@ -141,7 +141,12 @@ fn rpc(
     args: Value,
 ) -> Result<Value, WaveErr> {
     let body = json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool, "arguments": args } }).to_string();
-    let r = match http.send("POST", mcp, Some(key.expose()), Some(&body)) {
+    let Some(bearer) = key.for_request(mcp) else {
+        return Err(WaveErr::Other(
+            "this key is not for that address; nothing was sent".into(),
+        ));
+    };
+    let r = match http.send("POST", mcp, Some(bearer), Some(&body)) {
         Ok(r) => r,
         Err(ConnectError::Network(m)) => {
             return Err(WaveErr::Later(
@@ -1191,10 +1196,12 @@ impl<'a> Station<'a> {
         .ok_or(
             "Claude Code (`claude`) is not on the PATH; install it or give its path with --claude",
         )?;
-        let env = clean_env(
-            (self.deps.env)(),
-            &[(KEY_VAR.to_owned(), self.key.expose().to_owned())],
-        );
+        // the run gets the key only with the address it belongs to in its settings
+        let key = self
+            .key
+            .for_request(&self.cfg.mcp_url)
+            .ok_or("this key is not for the address of this station; nothing was started")?;
+        let env = clean_env((self.deps.env)(), &[(KEY_VAR.to_owned(), key.to_owned())]);
         Ok(RunReq {
             program,
             args: claude::build_args(prompt, &self.paths.mcp, &self.cfg.settings, resume),
