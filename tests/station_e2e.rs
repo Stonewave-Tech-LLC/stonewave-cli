@@ -98,7 +98,7 @@ fn handle(mut stream: TcpStream, seen: Seen, inbox: Arc<Mutex<Vec<serde_json::Va
             }
         }
         "rooms" => {
-            serde_json::json!({ "items": [{ "id": "room-1", "name": "Team room" }, { "id": "room-2", "name": "Sales" }] })
+            serde_json::json!({ "items": [{ "id": "room-1", "name": "Team room", "can_write": true }, { "id": "room-2", "name": "Sales", "can_write": true }] })
         }
         _ => serde_json::json!({ "ok": true }),
     };
@@ -335,7 +335,7 @@ fn a_dry_run_that_would_be_refused_says_so_and_ends_with_an_error_and_makes_noth
 }
 
 #[test]
-fn without_rooms_the_station_does_not_start() {
+fn without_rooms_the_station_serves_every_room_it_may_write_in() {
     let home = Home::new();
     let work = home.0.join("wave-agents").join("demo");
     let record = home.0.join("record.txt");
@@ -364,10 +364,8 @@ fn without_rooms_the_station_does_not_start() {
         .arg("--once");
     let o = c.output().unwrap();
     let t = text(&o);
-    assert_eq!(o.status.code(), Some(2), "{t}");
-    // German by default
-    assert!(t.contains("nenne die Räume"), "{t}");
-    assert!(wave.seen.lock().unwrap().is_empty());
+    assert!(o.status.success(), "{t}");
+    assert!(t.contains("Team room") && t.contains("Sales"), "{t}");
 }
 
 #[test]

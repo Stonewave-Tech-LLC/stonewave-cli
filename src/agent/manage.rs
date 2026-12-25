@@ -1,19 +1,23 @@
 //! `stonewave agent status | rotate | disconnect | run`: everything after the connect.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use super::Ctx;
 use super::dirs::Dirs;
-use super::engine::{self, Engine, Unregistered};
+use super::engine::{self, Engine, Entry, Unregistered};
 use super::key::{self, Acl, Key, ReadError, read_key_file, scrub};
+use super::reach::{self, Said};
+use super::sessions::Sessions;
 use super::state::{self, State};
 use super::station;
+use super::station_run::{self, StationState};
 use super::timefmt;
+use super::tui::profile::{self, Profile};
 use super::ui::Ui;
 use super::wave::{self, WaveError};
-use crate::connect::Account;
 use crate::flow::Outcome;
 use crate::lang::Lang;
 use crate::term::Result;
@@ -32,19 +36,7 @@ pub fn pick_agent(
     lang: Lang,
 ) -> std::result::Result<String, String> {
     if let Some(w) = wanted {
-        if !crate::connect::is_agent_slug(w) {
-            return Err(lang.pick(
-                format!(
-                    "`{}` ist kein Agentenname (Kleinbuchstaben, Ziffern und Bindestriche)",
-                    scrub(w)
-                ),
-                format!(
-                    "`{}` is not an agent name (lower case letters, digits and dashes)",
-                    scrub(w)
-                ),
-            ));
-        }
-        return Ok(w.to_owned());
+        return named_agent(dirs, w, lang);
     }
     let names: Vec<String> = if by_key {
         state::list_keys(&dirs.config)
@@ -72,8 +64,67 @@ pub fn pick_agent(
     }
 }
 
-fn wave_of(st: &State, flag: Option<&str>) -> std::result::Result<Account, String> {
-    Account::parse_as("Wave", flag.unwrap_or(&st.wave_url)).map_err(|e| e.to_string())
+/// `--agent` takes the short name (`demo-bot`) or the name Wave shows (`Demo Bot`). The short name of an agent on this computer wins;
+/// a shown name counts only when exactly one connected agent has it. A short name nothing is known about is taken as it is (an agent whose
+/// key is only in the environment).
+fn named_agent(dirs: &Dirs, wanted: &str, lang: Lang) -> std::result::Result<String, String> {
+    let short = crate::connect::is_agent_slug(wanted);
+    if short && (dirs.key_file(wanted).exists() || dirs.state_file(wanted).exists()) {
+        return Ok(wanted.to_owned());
+    }
+    let connected: Vec<(String, String)> = state::list(&dirs.config)
+        .into_iter()
+        .filter_map(|(key, path)| Some((key, State::load(&path).ok()?.agent_name)))
+        .collect();
+    let lower = wanted.trim().to_lowercase();
+    let same: Vec<&str> = connected
+        .iter()
+        .filter(|(_, name)| name.trim().to_lowercase() == lower)
+        .map(|(key, _)| key.as_str())
+        .collect();
+    match same.as_slice() {
+        [one] => Ok((*one).to_owned()),
+        [] if short => Ok(wanted.to_owned()),
+        [] => {
+            let known: Vec<String> = connected
+                .iter()
+                .map(|(key, name)| format!("{} ({key})", scrub(name)))
+                .collect();
+            let known = known.join(", ");
+            Err(lang.pick(
+                format!(
+                    "`{}` ist weder der Kurzname noch der angezeigte Name eines Agenten, der hier verbunden ist{}",
+                    scrub(wanted),
+                    if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (verbunden: {known})")
+                    }
+                ),
+                format!(
+                    "`{}` is neither the short name nor the shown name of an agent connected here{}",
+                    scrub(wanted),
+                    if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (connected: {known})")
+                    }
+                ),
+            ))
+        }
+        many => Err(lang.pick(
+            format!(
+                "mehrere Agenten heißen `{}` ({}); nimm den Kurznamen",
+                scrub(wanted),
+                many.join(", ")
+            ),
+            format!(
+                "several agents are called `{}` ({}); use the short name",
+                scrub(wanted),
+                many.join(", ")
+            ),
+        )),
+    }
 }
 
 fn load_state(dirs: &Dirs, agent: &str, lang: Lang) -> std::result::Result<State, String> {
@@ -104,7 +155,102 @@ fn load_state(dirs: &Dirs, agent: &str, lang: Lang) -> std::result::Result<State
             ),
         ));
     }
-    State::load(&path)
+    State::load(&path).map_err(|e| {
+        lang.pick(
+            format!("{e}. Ohne lesbaren Eintrag wird nichts gesendet; verbinde den Agenten mit `stonewave agent connect` neu"),
+            format!("{e}. Without a readable record nothing is sent; connect the agent again with `stonewave agent connect`"),
+        )
+    })
+}
+
+// ------------------------------------------------------------------ the one `wave` entry
+
+/// Another connected agent that set up the `wave` entry of this program for another MCP address than `mcp_url`.
+pub(super) fn recorded_elsewhere(
+    dirs: &Dirs,
+    engine: Engine,
+    agent: &str,
+    mcp_url: &str,
+) -> Option<String> {
+    let file = (engine == Engine::Codex).then(|| super::dirs::text(&dirs.codex_config()));
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            let entry = other.mcp_entry?;
+            (entry.kind == engine.name()
+                && entry.file == file
+                && !engine::same_address(&other.mcp_url, mcp_url))
+            .then_some(name)
+        })
+}
+
+/// Another connected agent whose Wave is at this MCP address.
+pub(super) fn connected_at(dirs: &Dirs, agent: &str, mcp_url: &str) -> Option<String> {
+    state::list(&dirs.config)
+        .into_iter()
+        .filter(|(name, _)| name != agent)
+        .find_map(|(name, path)| {
+            let other = State::load(&path).ok()?;
+            engine::same_address(&other.mcp_url, mcp_url).then_some(name)
+        })
+}
+
+/// Where the program's `wave` entry would send the key of an agent whose Wave is at `mcp_url`.
+#[derive(Debug, PartialEq, Eq)]
+enum Wired {
+    Here,
+    /// To another address (none: it cannot be read, but another agent here set the entry up for one).
+    Elsewhere(Option<String>),
+    Missing,
+    Unknown,
+}
+
+fn wired(dirs: &Dirs, engine: Engine, agent: &str, mcp_url: &str) -> Wired {
+    let another = || recorded_elsewhere(dirs, engine, agent, mcp_url).is_some();
+    match engine::entry(engine, dirs) {
+        Entry::At(url) if engine::same_address(&url, mcp_url) => Wired::Here,
+        Entry::At(url) => Wired::Elsewhere(Some(url)),
+        Entry::Absent => Wired::Missing,
+        Entry::Unreadable | Entry::Unknown if another() => Wired::Elsewhere(None),
+        Entry::Unreadable => Wired::Here,
+        Entry::Unknown => Wired::Unknown,
+    }
+}
+
+/// An address out of the engine's file, fit for one line of the screen.
+fn shown(url: &str) -> String {
+    scrub(
+        &url.chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect::<String>(),
+    )
+}
+
+/// What to do about an entry that points at `url`, not at the Wave of this agent (which is at `mcp_url`).
+fn how_to_rewire(
+    dirs: &Dirs,
+    engine: Engine,
+    agent: &str,
+    mcp_url: &str,
+    url: Option<&str>,
+    lang: Lang,
+) -> String {
+    let other = url
+        .and_then(|u| connected_at(dirs, agent, u))
+        .or_else(|| recorded_elsewhere(dirs, engine, agent, mcp_url));
+    match other {
+        Some(other) => lang.pick(
+            format!("`stonewave agent call` und `inbox` gehen mit `--agent {agent}`. Wird die Verbindung {other} nicht mehr gebraucht: `stonewave agent disconnect --agent {other}`, dann `stonewave agent connect` noch einmal."),
+            format!("`stonewave agent call` and `inbox` work with `--agent {agent}`. If the connection {other} is no longer needed: `stonewave agent disconnect --agent {other}`, then `stonewave agent connect` again."),
+        ),
+        None => lang.pick(
+            "`stonewave agent connect` richtet den Eintrag neu ein.".to_owned(),
+            "`stonewave agent connect` sets the entry up again.".to_owned(),
+        ),
+    }
 }
 
 // ------------------------------------------------------------------ status
@@ -146,11 +292,13 @@ pub struct Report {
     pub json: Value,
     pub lines: Vec<(String, String)>,
     pub warnings: Vec<String>,
+    /// Wave answered and does not take this key (revoked or expired).
+    pub refused: bool,
 }
 
 /// Collects everything `status` shows. Never fails: what cannot be found is reported as missing or unknown. The lines and `warnings` are in
 /// the language of `ctx`; the JSON is the same in both (its warnings are English).
-pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report {
+pub fn report(ctx: &Ctx<'_>, st: &State, said: Said<'_>) -> Report {
     let dirs = ctx.dirs;
     let lang = ctx.lang;
     let key_path = dirs.key_file(&st.agent);
@@ -189,16 +337,25 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         ),
     };
     let engine = Engine::parse(&st.engine);
-    let entry = engine.and_then(|e| engine::entry_present(e, dirs));
-    let entry_text = match entry {
-        Some(true) => "present",
-        Some(false) => "missing",
-        None => "unknown",
-    };
-    let entry_line = match entry {
-        Some(true) => lang.pick("da", "present"),
-        Some(false) => lang.pick("fehlt", "missing"),
-        None => lang.pick("unbekannt", "unknown"),
+    let entry = engine
+        .filter(|e| *e != Engine::Other)
+        .map_or(Wired::Unknown, |e| wired(dirs, e, &st.agent, &st.mcp_url));
+    let (entry_text, entry_line) = match &entry {
+        Wired::Here => ("present", lang.pick("da", "present").to_owned()),
+        Wired::Elsewhere(url) => {
+            let to = url
+                .as_deref()
+                .map_or_else(String::new, |u| format!(": {}", shown(u)));
+            (
+                "other_address",
+                lang.pick(
+                    format!("zeigt nicht auf das Wave dieses Agenten{to}"),
+                    format!("not for this agent's Wave{to}"),
+                ),
+            )
+        }
+        Wired::Missing => ("missing", lang.pick("fehlt", "missing").to_owned()),
+        Wired::Unknown => ("unknown", lang.pick("unbekannt", "unknown").to_owned()),
     };
     let (service_line, mut service_json) = service_text(st, ctx.exec, lang);
     let mut service_line = service_line.to_owned();
@@ -237,12 +394,17 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
 
     // Wave itself
     let mut remote_json = json!({"reachable": false, "error": null, "status": null});
+    let mut refused = false;
     let remote_line: String;
     let mut expires = st.key_expires_at.clone();
-    match (&key, wave_of(st, wave_override)) {
-        (Ok(k), Ok(w)) => {
-            let http = (ctx.http_for)(&w);
-            match wave::status(&*http, &w, k) {
+    let bound = key
+        .as_ref()
+        .ok()
+        .map(|k| reach::reach(Some(dirs), k.clone(), Some(&st.agent), said));
+    match bound {
+        Some(Ok(to)) => {
+            let http = (ctx.http_for)(&to.wave);
+            match wave::status(&*http, &to.wave, &to.key) {
                 Ok(r) => {
                     expires = r.key_expires_at.clone();
                     let session = r
@@ -271,7 +433,8 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
                     });
                 }
                 Err(e) => {
-                    remote_line = if e.is_unauthorized() {
+                    refused = e.is_unauthorized();
+                    remote_line = if refused {
                         warnings.push((
                             "Wave nimmt diesen Schlüssel nicht mehr an (widerrufen oder abgelaufen); `stonewave agent connect` macht einen neuen".to_owned(),
                             "Wave no longer accepts this key (revoked or expired); `stonewave agent connect` makes a new one".to_owned(),
@@ -289,7 +452,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
                 }
             }
         }
-        (Err(_), _) => {
+        None => {
             remote_line = lang
                 .pick(
                     "nicht gefragt (kein lesbarer Schlüssel)",
@@ -297,8 +460,9 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
                 )
                 .to_owned();
         }
-        (_, Err(e)) => {
-            remote_line = lang.pick(format!("nicht gefragt ({e})"), format!("not asked ({e})"));
+        Some(Err(why)) => {
+            remote_line = why.text(lang);
+            remote_json = json!({"reachable": false, "error": why.text(Lang::En), "status": null});
         }
     }
     let days = timefmt::days_until(&expires, timefmt::now_secs());
@@ -333,7 +497,24 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         }
         None => timefmt::date_of(&expires),
     };
-    if entry == Some(false) {
+    if let (Wired::Elsewhere(url), Some(e)) = (&entry, engine) {
+        let how = |l| how_to_rewire(dirs, e, &st.agent, &st.mcp_url, url.as_deref(), l);
+        warnings.push((
+            format!(
+                "Der Eintrag `wave` in {} zeigt nicht auf das Wave dieses Agenten ({}); `agent run` startet es mit diesem Schlüssel nicht. {}",
+                e.label(),
+                st.mcp_url,
+                how(Lang::De)
+            ),
+            format!(
+                "the `wave` entry in {} is not for this agent's Wave ({}); `agent run` will not start it with this key. {}",
+                e.label(),
+                st.mcp_url,
+                how(Lang::En)
+            ),
+        ));
+    }
+    if entry == Wired::Missing {
         warnings.push((
             format!(
                 "Der Eintrag `wave` fehlt in {}; `stonewave agent connect` trägt ihn wieder ein",
@@ -393,7 +574,7 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         (label("Programm", "Engine"), st.engine.clone()),
         (label("Schlüsseldatei", "Key file"), key_line),
         (label("Schlüssel bis", "Key ends"), expires_line),
-        (label("Wave-Eintrag", "Wave entry"), entry_line.to_owned()),
+        (label("Wave-Eintrag", "Wave entry"), entry_line),
         (label("Weck-Dienst", "Wake"), service_line),
         ("Wave".to_owned(), remote_line),
     ];
@@ -401,11 +582,12 @@ pub fn report(ctx: &Ctx<'_>, st: &State, wave_override: Option<&str>) -> Report 
         json,
         lines,
         warnings: shown_warnings,
+        refused,
     }
 }
 
 /// "1 Tag", "5 Tagen" (after "in").
-pub(super) fn days_de(d: i64) -> String {
+pub(crate) fn days_de(d: i64) -> String {
     if d == 1 {
         "1 Tag".to_owned()
     } else {
@@ -417,7 +599,7 @@ pub fn status(
     ctx: &Ctx<'_>,
     ui: &mut dyn Ui,
     agent: Option<&str>,
-    wave: Option<&str>,
+    said: Said<'_>,
 ) -> Result<Outcome> {
     let lang = ctx.lang;
     let name = match pick_agent(ctx.dirs, agent, false, lang) {
@@ -440,7 +622,7 @@ pub fn status(
             return Ok(Outcome::Done);
         }
     };
-    let r = report(ctx, &st, wave);
+    let r = report(ctx, &st, said);
     ui.heading(&format!(
         "{} {}",
         lang.pick("Wave-Agent", "Wave agent"),
@@ -457,7 +639,7 @@ pub fn status(
 }
 
 /// `status --json`: one object on one line. No secrets.
-pub fn status_json(ctx: &Ctx<'_>, agent: Option<&str>, wave: Option<&str>) -> String {
+pub fn status_json(ctx: &Ctx<'_>, agent: Option<&str>, said: Said<'_>) -> String {
     let none = |why: String| {
         json!({"schema": SCHEMA, "stonewave": crate::VERSION, "connected": false, "reason": scrub(&why)}).to_string()
     };
@@ -467,7 +649,7 @@ pub fn status_json(ctx: &Ctx<'_>, agent: Option<&str>, wave: Option<&str>) -> St
         Err(m) => return none(m),
     };
     match load_state(ctx.dirs, &name, Lang::En) {
-        Ok(st) => report(ctx, &st, wave).json.to_string(),
+        Ok(st) => report(ctx, &st, said).json.to_string(),
         Err(m) => none(m),
     }
 }
@@ -478,7 +660,7 @@ pub fn rotate(
     ctx: &Ctx<'_>,
     ui: &mut dyn Ui,
     agent: Option<&str>,
-    wave: Option<&str>,
+    said: Said<'_>,
 ) -> Result<Outcome> {
     let lang = ctx.lang;
     let cannot = lang.pick("Rotieren geht nicht", "Cannot rotate");
@@ -505,9 +687,9 @@ pub fn rotate(
             );
         }
     };
-    let w = match wave_of(&st, wave) {
-        Ok(w) => w,
-        Err(m) => return fail(ui, cannot, &m),
+    let to = match reach::reach(Some(ctx.dirs), old, Some(&name), said) {
+        Ok(to) => to,
+        Err(why) => return fail(ui, cannot, &why.text(lang)),
     };
     // Wave revokes the old key with this call, so the new one must be writable: look first
     // the folder is 0700 again whatever it was, and the new file will be 0600
@@ -527,8 +709,8 @@ pub fn rotate(
             ),
         );
     }
-    let http = (ctx.http_for)(&w);
-    let (new, expires) = match wave::rotate(&*http, &w, &old) {
+    let http = (ctx.http_for)(&to.wave);
+    let (new, expires) = match wave::rotate(&*http, &to.wave, &to.key) {
         Ok(x) => x,
         Err(e) => {
             let extra = if e.is_unauthorized() {
@@ -642,7 +824,8 @@ fn fail(ui: &mut dyn Ui, what: &str, detail: &str) -> Result<Outcome> {
 
 pub struct DisconnectOpts<'a> {
     pub agent: Option<&'a str>,
-    pub wave: Option<&'a str>,
+    /// What was said about Wave's address besides the record.
+    pub said: Said<'a>,
     pub yes: bool,
     pub keep_remote: bool,
 }
@@ -658,6 +841,26 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
         Ok(s) => s,
         Err(m) => return fail(ui, cannot, &m),
     };
+    // a running station would lose its key and files under its feet. Its lock is held until the end, so none starts meanwhile.
+    let files = station_run::paths(ctx.dirs, &name);
+    let running = lang.pick(
+        "Eine Station dieses Agenten läuft noch. Beende sie zuerst (Strg-C, oder stoppe ihren Dienst) und trenne dann noch einmal. Nichts wurde geändert.",
+        "A station of this agent is still running. Stop it first (Ctrl-C, or stop its service), then disconnect again. Nothing was changed.",
+    );
+    if station_run::station_running(&files.lock) {
+        return fail(ui, cannot, running);
+    }
+    let _lock = if ctx.dirs.state.is_dir() {
+        match station_run::Lock::acquire(&files.lock) {
+            Ok(l) => Some(l),
+            Err(m) => return fail(ui, cannot, &m),
+        }
+    } else {
+        None
+    };
+    if let Some(pid) = station_run::previous_wake_running(&files.child) {
+        return fail(ui, cannot, &format!("{running} (PID {pid})"));
+    }
     ui.heading(&lang.pick(
         format!("{} von {} trennen?", st.agent_name, st.company),
         format!("Disconnect {} from {}?", st.agent_name, st.company),
@@ -669,8 +872,8 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
         )
     } else {
         lang.pick(
-            "Zuerst widerruft Wave den Schlüssel, dann werden die Dateien, der Eintrag `wave` und der Weck-Dienst gelöscht, die `agent connect` angelegt hat.",
-            "Wave revokes the key first, then the files, the `wave` entry and the wake service made by `agent connect` are removed.",
+            "Zuerst widerruft Wave den Schlüssel, dann werden die Dateien, der Eintrag `wave` und der Weck-Dienst gelöscht, die `agent connect` angelegt hat, und die Dateien der Station dieses Agenten.",
+            "Wave revokes the key first, then the files, the `wave` entry and the wake service made by `agent connect` are removed, and the files of this agent's station.",
         )
     });
     if !o.yes {
@@ -718,13 +921,19 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
                 );
             }
             Ok(k) => {
-                let w = match wave_of(&st, o.wave) {
-                    Ok(w) => w,
-                    Err(m) => return fail(ui, cannot_tell, &m),
+                let to = match reach::reach(Some(ctx.dirs), k, Some(&name), o.said) {
+                    Ok(to) => to,
+                    Err(why) => {
+                        let hint = lang.pick(
+                            "Nichts wurde gelöscht. Mit --keep-remote räumst du nur hier auf.",
+                            "Nothing was removed. Use --keep-remote to clean up here only.",
+                        );
+                        return fail(ui, cannot_tell, &format!("{} {hint}", why.text(lang)));
+                    }
                 };
-                let http = (ctx.http_for)(&w);
+                let http = (ctx.http_for)(&to.wave);
                 let revoked = lang.pick("Schlüssel in Wave widerrufen", "Key revoked in Wave");
-                match wave::revoke(&*http, &w, &k) {
+                match wave::revoke(&*http, &to.wave, &to.key) {
                     Ok(n) => ui.ok(
                         revoked,
                         &lang.pick(format!("{n} Schlüssel"), format!("{n} key(s)")),
@@ -762,8 +971,48 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
 
     // ---- exactly what was recorded
     let mut problems = 0;
+    // the entry `wave` is one per program: it stays while another agent on this computer uses it
+    let also_uses = st.mcp_entry.as_ref().and_then(|entry| {
+        state::list(&ctx.dirs.config)
+            .into_iter()
+            .filter(|(n, _)| *n != name)
+            .find_map(|(n, p)| {
+                let other = State::load(&p).ok()?.mcp_entry?;
+                (other.kind == entry.kind).then_some(n)
+            })
+    });
     if let Some(entry) = &st.mcp_entry {
         match Engine::parse(&entry.kind) {
+            Some(e) if also_uses.is_some() => {
+                let other = also_uses.as_deref().unwrap_or_default();
+                ui.ok(
+                    lang.pick("Eintrag im Programm", "Engine entry"),
+                    &lang.pick(
+                        format!(
+                            "`wave` bleibt in {}: auch der Agent {other} nutzt ihn",
+                            e.label()
+                        ),
+                        format!("`wave` stays in {}: agent {other} uses it too", e.label()),
+                    ),
+                );
+            }
+            // it was made to point somewhere else since: it is not this connection's any more
+            Some(e) if matches!(engine::entry(e, ctx.dirs), Entry::At(u) if !engine::same_address(&u, &st.mcp_url)) =>
+            {
+                ui.ok(
+                    lang.pick("Eintrag im Programm", "Engine entry"),
+                    &lang.pick(
+                        format!(
+                            "`wave` in {} zeigt inzwischen auf eine andere Adresse und bleibt",
+                            e.label()
+                        ),
+                        format!(
+                            "`wave` in {} points at another address by now and stays",
+                            e.label()
+                        ),
+                    ),
+                );
+            }
             Some(e) => {
                 let program = e.program().and_then(|p| ctx.exec.which(p));
                 match engine::unregister(e, ctx.exec, program.as_deref(), ctx.dirs) {
@@ -884,6 +1133,38 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
         ui.flush()?;
         return Ok(Outcome::Failed);
     }
+    // what a station kept about this agent. Where it worked is read before those files go.
+    let left = StationLeft::find(ctx.dirs, &name, &files);
+    let station_files = [
+        files.state.clone(),
+        files.sessions.clone(),
+        files.mcp.clone(),
+        files.runs_log.clone(),
+        files.paused.clone(),
+        files.child.clone(),
+        ctx.dirs.state.join(format!("{name}.station.log")),
+        Profile::path(ctx.dirs, &name),
+    ];
+    let mut removed = false;
+    for f in &station_files {
+        match key::remove_if_there(f) {
+            Ok(was_there) => removed |= was_there,
+            Err(e) => {
+                ui.fail(&lang.pick(
+                    format!("{} ließ sich nicht entfernen: {e}", f.display()),
+                    format!("Could not remove {}: {e}", f.display()),
+                ));
+                ui.flush()?;
+                return Ok(Outcome::Failed);
+            }
+        }
+    }
+    if removed {
+        ui.ok(
+            lang.pick("Dateien der Station", "Station files"),
+            lang.pick("entfernt", "removed"),
+        );
+    }
     if let Err(e) = key::remove_if_there(&ctx.dirs.state_file(&name)) {
         ui.fail(&lang.pick(
             format!("Die Zustandsdatei ließ sich nicht entfernen: {e}"),
@@ -894,8 +1175,247 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
     }
     ui.blank();
     ui.heading(lang.pick("Getrennt", "Disconnected"));
+    for (other, folder) in &left.shared {
+        ui.note(&lang.pick(
+            format!(
+                "Behalten: {} nutzt auch der Agent {other}.",
+                folder.display()
+            ),
+            format!("Kept: {} is also used by agent {other}.", folder.display()),
+        ));
+    }
+    let all_well = offer_to_remove(ui, o.yes, lang, &left.empty)?;
+    name_kept(
+        ui,
+        lang.pick(
+            "Bleibt liegen, mit allem, was darin ist (der Arbeitsordner):",
+            "Stays, with everything in it (the working folder):",
+        ),
+        &left.stays,
+    );
+    name_kept(
+        ui,
+        lang.pick(
+            "Die Sitzungen von Claude Code dazu bleiben liegen (was gesprochen wurde):",
+            "Claude Code's session history for it stays (what was said):",
+        ),
+        &left.history,
+    );
     ui.flush()?;
-    Ok(Outcome::Done)
+    Ok(if all_well {
+        Outcome::Done
+    } else {
+        Outcome::Failed
+    })
+}
+
+/// Names what `disconnect` does not touch, so the person can remove it themselves.
+fn name_kept(ui: &mut dyn Ui, what: &str, folders: &[PathBuf]) {
+    if folders.is_empty() {
+        return;
+    }
+    ui.blank();
+    ui.note(what);
+    for f in folders {
+        ui.note(&super::dirs::text(f));
+    }
+}
+
+/// Offers the empty folders the station made (deepest first). They stay unless the person says yes; with `--yes`, or with nobody to ask, they
+/// are only named. `remove_dir` refuses a folder with anything in it, so nothing that was written meanwhile can go with them.
+fn offer_to_remove(ui: &mut dyn Ui, yes: bool, lang: Lang, empty: &[PathBuf]) -> Result<bool> {
+    if empty.is_empty() {
+        return Ok(true);
+    }
+    name_kept(
+        ui,
+        lang.pick(
+            "Leere Ordner, die die Station angelegt hat:",
+            "Empty folders the station made:",
+        ),
+        empty,
+    );
+    if yes || !ui.can_ask() || !ui.ask(lang.pick("Diese auch löschen?", "Delete these too?"))? {
+        ui.note(lang.pick(
+            "Behalten. Du kannst sie selbst löschen.",
+            "Kept. You can delete them yourself.",
+        ));
+        return Ok(true);
+    }
+    let mut all_well = true;
+    for f in empty {
+        match std::fs::remove_dir(f) {
+            Ok(()) => ui.ok(lang.pick("Gelöscht", "Deleted"), &super::dirs::text(f)),
+            Err(e) => {
+                all_well = false;
+                ui.fail(&lang.pick(
+                    format!("{} ließ sich nicht entfernen: {e}", f.display()),
+                    format!("Could not remove {}: {e}", f.display()),
+                ));
+            }
+        }
+    }
+    Ok(all_well)
+}
+
+/// What a station of an agent leaves outside this program's own files.
+#[derive(Debug, Default)]
+struct StationLeft {
+    /// Folders the station made that hold nothing but each other, deepest first: all that may be removed.
+    empty: Vec<PathBuf>,
+    /// Working folders of this agent alone that stay.
+    stays: Vec<PathBuf>,
+    /// Claude Code's session history of the room folders inside them: only named.
+    history: Vec<PathBuf>,
+    /// Folders another agent uses too: `(that agent, the folder)`.
+    shared: Vec<(String, PathBuf)>,
+}
+
+/// The working folders a station of `agent` uses or has used: the ones it noted, the one the menu set up, and the usual one.
+fn workdirs_of(dirs: &Dirs, agent: &str, state_file: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = StationState::load(state_file)
+        .workdirs
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    all.extend(Profile::load(dirs, agent).map(|p| PathBuf::from(p.workdir)));
+    all.push(dirs.home.join("wave-agents").join(agent));
+    all
+}
+
+/// The name Claude Code gives the history folder of a working directory: everything that is not a letter or a digit becomes `-`.
+fn history_name(cwd: &str) -> String {
+    cwd.encode_utf16()
+        .map(|u| match char::from_u32(u32::from(u)) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect()
+}
+
+impl StationLeft {
+    fn find(dirs: &Dirs, agent: &str, files: &station_run::Paths) -> StationLeft {
+        // the folders of the other agents on this computer: what is theirs too is never offered
+        let mut others: Vec<String> = state::list_keys(&dirs.config);
+        others.extend(state::list(&dirs.config).into_iter().map(|x| x.0));
+        others.extend(profile::list(dirs).into_iter().map(|p| p.agent));
+        // an agent whose key comes from the environment may have left nothing but what its station noted
+        if let Ok(rd) = std::fs::read_dir(&dirs.state) {
+            others.extend(rd.flatten().filter_map(|e| {
+                let file = e.file_name().into_string().ok()?;
+                let agent = file.strip_suffix(".station.json")?;
+                crate::connect::is_agent_slug(agent).then(|| agent.to_owned())
+            }));
+        }
+        others.sort();
+        others.dedup();
+        others.retain(|o| o != agent);
+        let theirs: Vec<(String, PathBuf)> = others
+            .iter()
+            .flat_map(|o| {
+                workdirs_of(dirs, o, &station_run::paths(dirs, o).state)
+                    .into_iter()
+                    .map(move |w| (o.clone(), w))
+            })
+            .collect();
+
+        let mut left = StationLeft::default();
+        let rooms = Sessions::load(&files.sessions).rooms;
+        let made: Vec<PathBuf> = StationState::load(&files.state)
+            .made
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for work in workdirs_of(dirs, agent, &files.state) {
+            // only a place a station would work in: never the home folder, a root or a folder with keys or logins
+            if seen.contains(&work) || station_run::check_workdir_place(&work, dirs, None).is_err()
+            {
+                continue;
+            }
+            seen.push(work.clone());
+            // a link is never taken for a folder of the station
+            let exists = real_folder(&work);
+            let here = station_run::real(&work);
+            let overlaps = |w: &Path| {
+                let w = station_run::real(w);
+                station_run::starts_with_place(&w, &here)
+                    || station_run::starts_with_place(&here, &w)
+            };
+            if let Some((other, _)) = theirs.iter().find(|(_, w)| overlaps(w)) {
+                if exists {
+                    left.shared.push((other.clone(), work));
+                }
+                continue;
+            }
+            // the rooms the station has used here
+            let around = work.join("rooms");
+            let mut ids: BTreeSet<String> = rooms.keys().cloned().collect();
+            ids.extend(
+                made.iter()
+                    .filter(|m| m.parent() == Some(around.as_path()))
+                    .filter_map(|m| m.file_name()?.to_str().map(str::to_owned)),
+            );
+            ids.retain(|id| profile::plain_id(id));
+            for id in &ids {
+                let room = around.join(id);
+                // Claude Code names the folder after the place as the system says it (links followed)
+                let real = std::fs::canonicalize(&room).ok().map(|p| {
+                    let t = super::dirs::text(&p);
+                    PathBuf::from(t.strip_prefix(r"\\?\").unwrap_or(&t))
+                });
+                for place in std::iter::once(room).chain(real) {
+                    let history = dirs
+                        .claude_home
+                        .join("projects")
+                        .join(history_name(&super::dirs::text(&place)));
+                    if history.is_dir() && !left.history.contains(&history) {
+                        left.history.push(history);
+                    }
+                }
+            }
+            if !exists {
+                continue;
+            }
+            left.empty.extend(empty_made(&work, &made));
+            if !left.empty.contains(&work) {
+                left.stays.push(work);
+            }
+        }
+        left
+    }
+}
+
+/// A folder that is really one: not a link, not a junction.
+fn real_folder(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// Of the folders the station made in `work` (or `work` itself), those that hold nothing but each other, deepest first. A folder reached
+/// through a link does not count.
+fn empty_made(work: &Path, made: &[PathBuf]) -> Vec<PathBuf> {
+    let plain = |dir: &Path| {
+        let Ok(rest) = dir.strip_prefix(work) else {
+            return false;
+        };
+        let mut at = work.to_path_buf();
+        real_folder(&at)
+            && rest.components().all(|c| {
+                at.push(c);
+                matches!(c, std::path::Component::Normal(_)) && real_folder(&at)
+            })
+    };
+    let mut candidates: Vec<&PathBuf> = made.iter().filter(|d| plain(d)).collect();
+    candidates.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut empty: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        let nothing_else = std::fs::read_dir(dir)
+            .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| empty.contains(&e.path()))));
+        if nothing_else && !empty.contains(dir) {
+            empty.push(dir.clone());
+        }
+    }
+    empty
 }
 
 // ------------------------------------------------------------------ run
@@ -914,6 +1434,8 @@ pub fn plan_run(
     exec: &dyn super::exec::Exec,
     agent: Option<&str>,
     cmd: &[String],
+    said: Said<'_>,
+    mcp_env: Option<&str>,
     lang: Lang,
 ) -> std::result::Result<RunPlan, String> {
     let name = pick_agent(dirs, agent, true, lang)?;
@@ -938,6 +1460,26 @@ pub fn plan_run(
             )
         })?
     };
+    // the program gets the key only where the address it belongs to is recorded
+    let bound = reach::reach(Some(dirs), key, Some(&name), said).map_err(|why| why.text(lang))?;
+    // the program inherits WAVE_MCP_URL, and whatever reads it would take the key there
+    if let Some(url) = mcp_env.filter(|v| !v.is_empty())
+        && !crate::connect::url_goes_to(url, &bound.wave)
+    {
+        let why = reach::Refused::Differs {
+            by: "WAVE_MCP_URL",
+            said: url.to_owned(),
+            recorded: bound.wave.base().to_owned(),
+        };
+        return Err(why.text(lang));
+    }
+    let key = bound.key;
+    let st = State::load(&dirs.state_file(&name)).map_err(|e| scrub(&e))?;
+    for engine in started(cmd, Some(&st)) {
+        if let Some(why) = misdirected(dirs, engine, &name, &st, lang) {
+            return Err(why);
+        }
+    }
     let warning = (key::is_private(&key_path) == Some(false)).then(|| {
         lang.pick(
             format!(
@@ -955,6 +1497,51 @@ pub fn plan_run(
         args: rest.to_vec(),
         key,
         warning,
+    })
+}
+
+/// The coding agents the command starts, as far as its words say; one that names none (a script, a wrapper) may start the one the
+/// agent was connected for.
+fn started(cmd: &[String], st: Option<&State>) -> Vec<Engine> {
+    let named: Vec<Engine> = cmd
+        .iter()
+        .filter_map(|word| {
+            let file = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            let stem = match file.rsplit_once('.') {
+                Some((stem, "exe" | "cmd" | "bat" | "ps1")) => stem,
+                _ => &file,
+            };
+            super::engine::ALL
+                .into_iter()
+                .find(|e| e.program() == Some(stem))
+        })
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    st.and_then(|s| Engine::parse(&s.engine))
+        .filter(|e| *e != Engine::Other)
+        .into_iter()
+        .collect()
+}
+
+/// Why `run` must not start this program: its `wave` entry would take the key to a Wave that is not the key's.
+fn misdirected(dirs: &Dirs, engine: Engine, agent: &str, st: &State, lang: Lang) -> Option<String> {
+    let label = engine.label();
+    let Wired::Elsewhere(url) = wired(dirs, engine, agent, &st.mcp_url) else {
+        return None;
+    };
+    let mine = &st.mcp_url;
+    let how = how_to_rewire(dirs, engine, agent, mine, url.as_deref(), lang);
+    Some(match url.as_deref().map(shown) {
+        Some(url) => lang.pick(
+            format!("nichts gestartet: Der Eintrag `wave` in {label} zeigt auf {url}, der Agent {agent} ist aber mit {mine} verbunden; sein Schlüssel ginge an das falsche Wave. {how}"),
+            format!("nothing was started: the `wave` entry in {label} points at {url}, but agent {agent} is connected to {mine}, so its key would go to the wrong Wave. {how}"),
+        ),
+        None => lang.pick(
+            format!("nichts gestartet: Wohin der Eintrag `wave` in {label} zeigt, lässt sich nicht lesen, und ein anderer Agent hat ihn für eine andere Wave-Adresse eingerichtet; der Schlüssel von {agent} könnte an das falsche Wave gehen. {how}"),
+            format!("nothing was started: where the `wave` entry in {label} points cannot be read, and another agent set it up for another Wave address, so the key of {agent} could go to the wrong Wave. {how}"),
+        ),
     })
 }
 
@@ -991,6 +1578,39 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_is_also_found_by_the_name_wave_shows() {
+        let t = TempDir::new("pickname");
+        let dirs = Dirs::under(t.path());
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        let named = |key: &str, name: &str| {
+            let mut s = sample(key);
+            s.agent_name = name.into();
+            s.save(&dirs.state_file(key)).unwrap();
+        };
+        named("demo-bot", "Demo Bot");
+        let pick = |w: &str| pick_agent(&dirs, Some(w), true, Lang::En);
+        assert_eq!(pick("Demo Bot").unwrap(), "demo-bot");
+        assert_eq!(pick("demo bot").unwrap(), "demo-bot");
+        assert_eq!(pick("demo-bot").unwrap(), "demo-bot");
+        // an agent this computer knows nothing about (its key is only in the environment)
+        assert_eq!(pick("other").unwrap(), "other");
+        let e = pick("Nobody Here").unwrap_err();
+        assert!(e.contains("Demo Bot (demo-bot)"), "{e}");
+        named("demo-two", "Demo Bot");
+        let e = pick("Demo Bot").unwrap_err();
+        assert!(e.contains("demo-bot, demo-two"), "{e}");
+    }
+
+    #[test]
+    fn with_one_connected_agent_the_station_needs_no_flag() {
+        let t = TempDir::new("pickone");
+        let dirs = Dirs::under(t.path());
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        std::fs::write(dirs.key_file("demo-bot"), "made up").unwrap();
+        assert_eq!(pick_agent(&dirs, None, true, Lang::En).unwrap(), "demo-bot");
+    }
+
+    #[test]
     fn run_plan_reads_the_key_and_resolves_the_program() {
         let t = TempDir::new("plan");
         let dirs = Dirs::under(t.path());
@@ -998,27 +1618,72 @@ mod tests {
         let fake = Fake::new(&["claude"]);
         let cmd = vec!["claude".to_owned(), "--resume".to_owned()];
         assert!(
-            plan_run(&dirs, &fake, None, &cmd, Lang::En)
+            plan_run(&dirs, &fake, None, &cmd, Default::default(), None, Lang::En)
                 .unwrap_err()
                 .contains("no agent")
         );
         let key = "wak_0a1b2c3d-0000-4000-8000-000000000001_s3cretS3cretS3cret";
         std::fs::write(dirs.key_file("agent-a"), format!("{key}\n")).unwrap();
-        let plan = plan_run(&dirs, &fake, None, &cmd, Lang::En).unwrap();
+        // a key file alone does not say where its Wave is: nothing is started with it
+        let e = plan_run(&dirs, &fake, None, &cmd, Default::default(), None, Lang::En).unwrap_err();
+        assert!(e.contains("no connection record"), "{e}");
+        sample("agent-a").save(&dirs.state_file("agent-a")).unwrap();
+        let plan = plan_run(&dirs, &fake, None, &cmd, Default::default(), None, Lang::En).unwrap();
         assert_eq!(plan.key.expose(), key);
         assert_eq!(plan.args, vec!["--resume"]);
         assert_eq!(plan.program, std::path::PathBuf::from("/fake/bin/claude"));
+        // what was said about Wave's address, or is inherited by the program, may only name the recorded one
+        let recorded = sample("agent-a").wave_url;
+        let own = format!("{recorded}/mcp");
+        let ask = |said: Said<'_>, mcp: Option<&str>| {
+            plan_run(&dirs, &fake, None, &cmd, said, mcp, Lang::En)
+        };
+        let env = |env| Said { flag: None, env };
+        assert!(ask(env(Some(recorded.as_str())), Some(own.as_str())).is_ok());
+        for (said, mcp, by) in [
+            (
+                env(Some("https://elsewhere.test")),
+                None,
+                "STONEWAVE_WAVE_URL",
+            ),
+            (
+                env(None),
+                Some("https://elsewhere.test/mcp"),
+                "WAVE_MCP_URL",
+            ),
+            (env(None), Some("nonsense"), "WAVE_MCP_URL"),
+        ] {
+            let e = ask(said, mcp).unwrap_err();
+            assert!(e.starts_with("nothing was sent") && e.contains(by), "{e}");
+        }
         assert!(
-            plan_run(&dirs, &fake, None, &[], Lang::En)
+            plan_run(&dirs, &fake, None, &[], Default::default(), None, Lang::En)
                 .unwrap_err()
                 .contains("no command")
         );
         assert!(
-            plan_run(&dirs, &fake, None, &["nope".to_owned()], Lang::En)
-                .unwrap_err()
-                .contains("not found")
+            plan_run(
+                &dirs,
+                &fake,
+                None,
+                &["nope".to_owned()],
+                Default::default(),
+                None,
+                Lang::En
+            )
+            .unwrap_err()
+            .contains("not found")
         );
-        let e = plan_run(&dirs, &fake, Some("agent-zzz"), &cmd, Lang::En).unwrap_err();
+        let e = plan_run(
+            &dirs,
+            &fake,
+            Some("agent-zzz"),
+            &cmd,
+            Default::default(),
+            None,
+            Lang::En,
+        )
+        .unwrap_err();
         assert!(e.contains("key file is missing"), "{e}");
         assert!(!format!("{:?}", plan.key).contains("s3cret"));
     }

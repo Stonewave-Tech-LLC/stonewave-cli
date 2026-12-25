@@ -8,6 +8,7 @@ mod agent_shell;
 mod apply;
 mod b64;
 mod banner;
+mod checkup;
 mod connect;
 mod daemon;
 mod doctor;
@@ -15,6 +16,7 @@ mod flow;
 mod health;
 mod health_checks;
 mod lang;
+mod line;
 mod logs;
 mod no_input;
 mod operations;
@@ -140,7 +142,7 @@ const HELP_DE: &str = "\
 Aufruf: stonewave [Befehl] [Optionen]
 
 Befehle:
-  doctor         Prüft, ob sich dieser Server verbinden lässt (echt, nur lesen). Auf einem Windows-PC zeigt es die Prüfungen dieses Rechners (Windows-Version, CPU, curl, Verbindung zu Stonewave, Festplatte, verbunden ja/nein, Hintergrundaufgabe)
+  doctor         Prüft diesen Computer (echt, nur lesen; Linux, Windows, Mac) in vier Gruppen: Rechner (Festplatte, Neustart, Uhr), Verbindung (Konto, Wave), Agenten (installiert, angemeldet, mit Wave verbunden, Schlüssel, letzter Weckruf) und dieses Programm
                  doctor --health: Ist dieser Server gesund? (ausgefallene Dienste, Updates, Festplatte, RAID, SMART, Ports; nur lesen, ohne KI-Modell)
   agents         Die Coding-Agenten auf diesem Computer (das Menü öffnet sich auf dieser Seite); `stonewave` allein im Terminal öffnet die Startseite mit allen Bereichen
   server         Andere Namen für die Server-Befehle: check (doctor), health (doctor --health), services, status, setup, revoke; gleiche Optionen, gleiche Exit-Codes
@@ -193,8 +195,8 @@ Optionen:
 
 Exit-Codes von connect, doctor, status und server …: 0 in Ordnung, 1 ein Befund oder ein Fehler, 2 ein falscher Befehl,
   4 nicht für diese Maschine: Auf einem Windows-PC, einem Mac oder jedem System, das nicht Linux ist, sagen diese Befehle das in einer Zeile und prüfen nichts
-  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). Ausnahme: Auf einem Windows-PC läuft `doctor` (auch `server check`, auch mit --json) mit eigenen Prüfungen und den Exit-Codes 0 und 1;
-  Auch `connect` (und `connect --sign-in-only`), `status` und `daemon` laufen auf einem Windows-PC, als Anmeldung, Zustand und Hintergrundteil des PCs (`status` zeigt dort Verbindung, Hintergrundaufgabe und letzten Bericht dieses PCs). Auch `revoke` läuft dort: Es trennt den PC von Wave in einem Schritt, ohne Administratorrechte und ohne Internet (die Hintergrundaufgabe wird beendet und entfernt, der Schlüssel bleibt; `stonewave connect` verbindet den PC wieder). Ebenso `server logs` und `server updates` (die eigenen Log-Dateien des PCs, und ob ein Neustart nötig ist; Windows Update selbst wird nicht gelesen). `doctor --health`, `setup`, `agent-shell` und `revoke --device` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle.
+  (mit --json: \"applicable\": false, \"reason\": \"not_linux\"). Ausnahme: `doctor` (auch `server check`, auch mit --json) läuft auch auf einem Windows-PC und einem Mac, mit eigenen Prüfungen und den Exit-Codes 0 und 1;
+  Auch `connect` (und `connect --sign-in-only`), `status` und `daemon` laufen auf einem Windows-PC, als Anmeldung, Zustand und Hintergrundteil des PCs (`status` zeigt dort Verbindung, Hintergrundaufgabe und letzten Bericht dieses PCs). Auch `revoke` läuft dort: Es trennt den PC von Wave in einem Schritt, ohne Administratorrechte und ohne Internet (die Hintergrundaufgabe wird beendet und entfernt, der Schlüssel bleibt; `stonewave connect` verbindet den PC wieder). Ebenso `server logs` und `server updates` (die eigenen Log-Dateien des PCs, und ob ein Neustart nötig ist; Windows Update selbst wird nicht gelesen). `doctor --health`, `setup`, `agent-shell` und `revoke --device` sagen dort weiter Exit-Code 4, und ein Mac sagt es für alle außer `doctor`.
   `connect --demo` und `status --demo` sind davon nicht betroffen: Sie zeigen nur erfundene Bilder und laufen überall.
   `stonewave update` nutzt 3 für \"abgelehnt\".
 
@@ -210,7 +212,7 @@ const HELP_EN: &str = "\
 Usage: stonewave [command] [options]
 
 Commands:
-  doctor         Check whether this server can be connected (real, read only). On a Windows PC it shows the checks of this computer (Windows version, CPU, curl, connection to Stonewave, disk, connected or not, background task)
+  doctor         Check this computer (real, read only; Linux, Windows, Mac) in four groups: the machine (disk, restart, clock), the connection (account, Wave), agents (installed, signed in, connected to Wave, key, last wake-up) and this program
                  doctor --health: is this server healthy? (failed units, updates, disk, RAID, SMART, ports; read only, no model)
   agents         The coding agents on this computer (the menu opens on that page); `stonewave` alone on a terminal opens the start page with all areas
   server         Other names for the server commands: check (doctor), health (doctor --health), services, status, setup, revoke; same options, same exit codes
@@ -263,8 +265,8 @@ Options:
 
 Exit codes of connect, doctor, status and server …: 0 fine, 1 a finding or an error, 2 a wrong command line,
   4 not for this machine: on a Windows PC, a Mac or any system that is not Linux these commands say so in one line and check nothing
-  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). Exception: on a Windows PC `doctor` (also `server check`, also with --json) runs with checks of its own and exit codes 0 and 1;
-  `connect` (and `connect --sign-in-only`), `status` and `daemon` run on a Windows PC too, as the sign-in, state and background part of the PC (`status` shows the line, the background task and the last report of this PC there). `revoke` runs there too: it disconnects the PC from Wave in one step, without administrator rights and without internet (the background task is ended and removed, the key stays; `stonewave connect` connects the PC again). So do `server logs` and `server updates` (the own log files of the PC, and whether a restart is needed; Windows Update itself is not read). `doctor --health`, `setup`, `agent-shell` and `revoke --device` still say exit code 4 there, and a Mac says it for all of them.
+  (with --json: \"applicable\": false, \"reason\": \"not_linux\"). Exception: `doctor` (also `server check`, also with --json) also runs on a Windows PC and a Mac, with checks of its own and exit codes 0 and 1;
+  `connect` (and `connect --sign-in-only`), `status` and `daemon` run on a Windows PC too, as the sign-in, state and background part of the PC (`status` shows the line, the background task and the last report of this PC there). `revoke` runs there too: it disconnects the PC from Wave in one step, without administrator rights and without internet (the background task is ended and removed, the key stays; `stonewave connect` connects the PC again). So do `server logs` and `server updates` (the own log files of the PC, and whether a restart is needed; Windows Update itself is not read). `doctor --health`, `setup`, `agent-shell` and `revoke --device` still say exit code 4 there, and a Mac says it for all of them but `doctor`.
   `connect --demo` and `status --demo` are not affected: they only show made-up screens and run anywhere.
   `stonewave update` uses 3 for \"refused\".
 
@@ -286,7 +288,15 @@ fn try_help(lang: Lang) -> &'static str {
 }
 
 /// The command line, or what is wrong with it in words of `lang` (German unless `--lang en`; exit code 2 either way).
+#[cfg(test)]
 fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, String> {
+    let args = read(raw, lang)?;
+    check(&args, lang)?;
+    Ok(args)
+}
+
+/// The words and options of a command line: which command, with what. Whether they go together is [`check`]'s.
+fn read(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, String> {
     let mut args = Args {
         command: Command::Connect,
         term: term::Options::default(),
@@ -432,6 +442,11 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             }
         }
     }
+    Ok(args)
+}
+
+/// Whether the options fit the command.
+fn check(args: &Args, lang: Lang) -> Result<(), String> {
     if args.json
         && !matches!(
             args.command,
@@ -587,7 +602,7 @@ fn parse(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Stri
             )
             .into());
     }
-    Ok(args)
+    Ok(())
 }
 
 /// `stonewave server check|health|updates|logs|services|status|setup|revoke` are other names for `doctor`, `doctor --health`, `status`, `setup` and `revoke`:
@@ -654,8 +669,8 @@ fn expand_module(raw: Vec<String>, lang: Lang) -> Result<Vec<String>, String> {
 
 /// The platform check of the commands that look at a Linux server: `doctor`, `status`, `setup`, `revoke`, `server updates` (and
 /// `server logs`, which asks after its own checks of the command line). `None` on Linux and for the commands that are for any machine.
-/// Plain `doctor`, `connect` and `daemon` are also let through on a Windows PC: they have a PC mode there (`pc_doctor.rs`, `flow.rs`,
-/// `daemon.rs`).
+/// Plain `doctor` is also let through on a Windows PC and on a Mac (`checkup.rs`); `connect` and `daemon` also on a Windows PC: they have
+/// a PC mode there (`flow.rs`, `daemon.rs`).
 fn server_gate(args: &Args, lang: Lang) -> Option<ExitCode> {
     server_gate_in(
         &platform::Os::current(),
@@ -675,8 +690,8 @@ fn server_gate_in(
 ) -> Option<u8> {
     let schema = match args.command {
         Command::Doctor if args.health => Some(health_checks::SCHEMA),
-        // plain `doctor` (and `server check`, which is the same command) has its own checks on a Windows PC
-        Command::Doctor if platform::has_pc_doctor(os) => return None,
+        // plain `doctor` (and `server check`, which is the same command) has checks of its own on a Windows PC and on a Mac
+        Command::Doctor if platform::has_doctor(os) => return None,
         // `connect` (also `--sign-in-only`) enrols a Windows PC (`flow.rs`, PC mode); on a Mac it is still for a Linux server only.
         // `connect --demo` is for any machine
         Command::Connect if platform::has_pc_connect(os) => return None,
@@ -959,71 +974,49 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(code) = agent::agent_mode::main_gate(&raw, &explicit, lang) {
+    // one parser for the command line, shared with agent mode
+    let line = line::split(raw.clone(), lang);
+    if let Some(code) = agent::agent_mode::main_gate(&raw, &line, &explicit, lang) {
         return code;
     }
-    // `stonewave agent ...` has its own words and options
-    let raw = match expand_server(raw, lang) {
-        Ok(r) => r,
+    line::run(line, lang)
+}
+
+/// The menu of coding agents, or its plain page.
+fn run_menu(req: MenuRequest, lang: Lang) -> ExitCode {
+    use crossterm::tty::IsTty;
+    let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
+    // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu). `--no-input` means the same
+    if req.plain || no_input::on() {
+        return if req.agents {
+            agent::menu::main(false, lang)
+        } else {
+            agent::menu::start_main(lang)
+        };
+    }
+    if on_terminal && !no_input::on() {
+        // the home page, the search and the help speak the language asked for; the pages below the home page are German
+        return agent::tui::main(req.agents, lang);
+    }
+    if req.agents {
+        return agent::menu::main(false, lang);
+    }
+    // a bare `stonewave` with nobody at a terminal used to fall through to `connect`. On a PC that is no server command: the plain start
+    // page is what a person who pipes it wants (exit 0), like `--plain`
+    if platform::Os::current() != platform::Os::Linux {
+        return agent::menu::start_main(lang);
+    }
+    match read(Vec::new(), lang) {
+        Ok(args) => run_main(args, lang),
         Err(e) => {
             eprintln!("stonewave: {e}\n{}", try_help(lang));
-            return ExitCode::from(2);
-        }
-    };
-    // `stonewave actions`: the list of everything this program does, for agents and scripts
-    if raw.first().map(String::as_str) == Some("actions") {
-        return actions::main(&raw[1..], lang);
-    }
-    // `stonewave admin ...`: the interim signer for agent certificates, and the commands that make a server trust it (own words and options)
-    if raw.first().map(String::as_str) == Some("admin") {
-        return admin::main(&raw[1..], lang);
-    }
-    if raw.first().map(String::as_str) == Some("agent") {
-        return agent::main(&raw[1..], lang);
-    }
-    // `stonewave update` has its own words and options
-    if raw.first().map(String::as_str) == Some("update") {
-        return update::main(&raw[1..], lang);
-    }
-    // sign in, sign out, who am I, my company: `login`, `logout`, `whoami`, `company show`
-    if matches!(
-        raw.first().map(String::as_str),
-        Some("login" | "logout" | "whoami" | "company" | "fleet" | "account")
-    ) {
-        return agent::signin::main(&raw, lang);
-    }
-    // the menu of coding agents: `stonewave` on a terminal, or `stonewave agents`
-    if let Some(req) = menu_request(&raw) {
-        use crossterm::tty::IsTty;
-        let on_terminal = std::io::stdin().is_tty() && std::io::stdout().is_tty();
-        // `--plain`: one plain screen, nobody is asked anything (scripts and agents never meet a menu). `--no-input` means the same
-        if req.plain || no_input::on() {
-            return if req.agents {
-                agent::menu::main(false, lang)
-            } else {
-                agent::menu::start_main(lang)
-            };
-        }
-        if on_terminal && !no_input::on() {
-            // the home page, the search and the help speak the language asked for; the pages below the home page are German
-            return agent::tui::main(req.agents, lang);
-        }
-        if req.agents {
-            return agent::menu::main(false, lang);
-        }
-        // a bare `stonewave` with nobody at a terminal used to fall through to `connect`. On a PC that is no server command: the plain start
-        // page is what a person who pipes it wants (exit 0), like `--plain`
-        if platform::Os::current() != platform::Os::Linux {
-            return agent::menu::start_main(lang);
+            ExitCode::from(2)
         }
     }
-    let args = match parse(raw, lang) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("stonewave: {e}\n{}", try_help(lang));
-            return ExitCode::from(2);
-        }
-    };
+}
+
+/// The commands of [`read`].
+fn run_main(args: Args, lang: Lang) -> ExitCode {
     // not a Linux server: one calm line and exit code 4, before any check runs (a wrong command line above stays exit 2)
     if let Some(code) = server_gate(&args, lang) {
         return code;
@@ -1071,10 +1064,11 @@ fn main() -> ExitCode {
         }
         Command::Doctor if args.json => {
             let host = flow::Host::detect(args.host, args.os, args.user);
-            let kind = doctor::Kind::of(&platform::Os::current());
-            let checks = doctor::run_defs(&doctor::SYSTEM, kind.defs());
-            println!("{}", kind.json(&host.name, &checks));
-            return if doctor::passed(&checks) {
+            let machine = checkup::Machine::detect();
+            let env = machine.env();
+            let items = checkup::collect(&env);
+            println!("{}", checkup::to_json(&host.name, &env.os, &items));
+            return if checkup::passed(&items) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -1166,6 +1160,17 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if !args.sign_in_only && !account.may_use_relay(&relay) {
+                drop(term);
+                eprintln!(
+                    "stonewave: {}",
+                    lang.pick(
+                        "Das Konto von Stonewave geht nur mit dem Relay von Stonewave. Lass --relay und STONEWAVE_RELAY_URL weg.",
+                        "The Stonewave account goes with the Stonewave relay only. Leave --relay and STONEWAVE_RELAY_URL out."
+                    )
+                );
+                return ExitCode::from(2);
+            }
             // Registering a server changes it. That needs root, and it is kinder to say so before the person signs in.
             // A PC has no root: it enrols for the current user (`flow::Machine::pc`), so there is nothing to ask for.
             if !args.sign_in_only
@@ -1236,12 +1241,7 @@ fn main() -> ExitCode {
             lang,
         ),
         Command::Banner => flow::banner_only(&mut term, lang),
-        Command::Doctor => flow::doctor(
-            &mut term,
-            &host,
-            lang,
-            doctor::Kind::of(&platform::Os::current()),
-        ),
+        Command::Doctor => flow::doctor(&mut term, &host, lang),
         Command::Help
         | Command::Version
         | Command::Daemon
@@ -1453,15 +1453,20 @@ mod tests {
     }
 
     #[test]
-    fn plain_doctor_is_not_gated_on_a_windows_pc() {
-        let win = platform::Os::Windows;
-        for args in [
-            &["doctor"][..],
-            &["doctor", "--json"],
-            &["server", "check"],
-            &["server", "check", "--json"],
+    fn plain_doctor_is_not_gated_on_linux_windows_and_a_mac() {
+        for os in [
+            platform::Os::Linux,
+            platform::Os::Windows,
+            platform::Os::Mac,
         ] {
-            assert_eq!(gate_of(&win, args), (None, String::new()), "{args:?}");
+            for args in [
+                &["doctor"][..],
+                &["doctor", "--json"],
+                &["server", "check"],
+                &["server", "check", "--json"],
+            ] {
+                assert_eq!(gate_of(&os, args), (None, String::new()), "{os:?} {args:?}");
+            }
         }
     }
 
@@ -1872,10 +1877,7 @@ mod tests {
     #[test]
     fn a_mac_stays_gated_for_every_server_command_and_linux_for_none() {
         for args in [
-            &["doctor"][..],
-            &["doctor", "--json"],
-            &["server", "check"],
-            &["doctor", "--health"],
+            &["doctor", "--health"][..],
             &["status"],
             &["connect"],
             &["server", "updates"],

@@ -1,7 +1,7 @@
 //! The commands against scripted answers: what they ask, what they write, what they say.
 
 use std::cell::Cell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -15,7 +15,9 @@ use super::key::testdir::TempDir;
 use super::manage::{self, DisconnectOpts};
 use super::report::{Clock, JsonUi};
 use super::state::{self, State};
+use super::station_run;
 use super::testkit::{FakeHttp, FakePace, Shared, TestUi, reply};
+use super::tui::profile::Profile;
 use super::ui::Kind;
 use super::{Ctx, Timing};
 use super::{cli, talk};
@@ -470,7 +472,7 @@ fn no_wave_address_anywhere_stops_before_the_key_is_asked_for() {
 }
 
 #[test]
-fn flag_wins_over_the_address_the_account_sent() {
+fn another_address_than_the_one_the_account_names_gets_nothing() {
     let rig = Rig::new(
         Os::Linux,
         account_ok(json!({"wave_url": "https://other.test"})),
@@ -482,11 +484,30 @@ fn flag_wins_over_the_address_the_account_sent() {
     o.wave = Some("https://wave.test".into());
     assert!(matches!(
         rig.connect(&Fake::new(&["grok"]), &mut ui, &o),
+        Outcome::Failed
+    ));
+    assert!(rig.wave.seen().is_empty(), "{}", ui.text());
+    assert!(ui.text().contains("https://other.test"), "{}", ui.text());
+}
+
+#[test]
+fn the_flag_may_name_the_address_of_the_account_again() {
+    let rig = Rig::new(
+        Os::Linux,
+        account_ok(json!({"wave_url": "https://wave.test"})),
+        vec![reply(201, &minted(false))],
+    );
+    let mut ui = TestUi::new(&[]);
+    let mut o = opts(Some(Engine::Grok));
+    o.no_station = true;
+    o.wave = Some("https://Wave.test/".into());
+    assert!(matches!(
+        rig.connect(&Fake::new(&["grok"]), &mut ui, &o),
         Outcome::Done
     ));
     assert_eq!(
         rig.wave.seen()[0].url,
-        "https://wave.test/v1/agent-connect/mint"
+        "https://Wave.test/v1/agent-connect/mint"
     );
 }
 
@@ -820,7 +841,9 @@ fn status_json_has_a_stable_shape_and_no_secrets() {
     let rig = Rig::new(Os::Linux, vec![], vec![reply(200, &status_body())]);
     connected(&rig, true);
     let exec = Fake::new(&[]);
-    let text = rig.run(&exec, |ctx| manage::status_json(ctx, None, None));
+    let text = rig.run(&exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert!(
         !text.contains("wak_") && !text.contains(SECRET_PART),
         "{text}"
@@ -852,7 +875,9 @@ fn status_json_has_a_stable_shape_and_no_secrets() {
     assert_eq!(rig.wave.seen()[0].bearer.as_deref(), Some(KEY));
     // not connected: still a JSON object
     let empty = Rig::new(Os::Linux, vec![], vec![]);
-    let text = empty.run(&exec, |ctx| manage::status_json(ctx, None, None));
+    let text = empty.run(&exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["connected"], false);
 }
@@ -887,15 +912,19 @@ fn status_says_when_the_running_wake_service_cannot_read_the_inbox() {
     );
     let exec = Fake::new(&[]);
     let service = |exec: &Fake| {
-        let text = rig.run(exec, |ctx| manage::status_json(ctx, None, None));
+        let text = rig.run(exec, |ctx| {
+            manage::status_json(ctx, None, Default::default())
+        });
         let v: Value = serde_json::from_str(&text).unwrap();
         (v["local"]["service"].clone(), v["warnings"].to_string())
     };
 
     std::fs::write(&state, r#"{"next_seq":1,"outage":true}"#).unwrap();
     let mut ui = TestUi::new(&[]);
-    rig.run(&exec, |ctx| manage::status(ctx, &mut ui, None, None))
-        .unwrap();
+    rig.run(&exec, |ctx| {
+        manage::status(ctx, &mut ui, None, Default::default())
+    })
+    .unwrap();
     assert!(
         ui.has(Kind::Kv, "the last read of the inbox failed (key refused)"),
         "{}",
@@ -934,14 +963,18 @@ fn status_without_network_still_reports_the_local_part_and_warns_before_expiry()
     let exec = Fake::new(&[]);
     let mut ui = TestUi::new(&[]);
     let out = rig
-        .run(&exec, |ctx| manage::status(ctx, &mut ui, None, None))
+        .run(&exec, |ctx| {
+            manage::status(ctx, &mut ui, None, Default::default())
+        })
         .unwrap();
     assert!(matches!(out, Outcome::Done));
     assert!(ui.has(Kind::Kv, "not reachable"), "{}", ui.text());
     assert!(ui.has(Kind::Warn, "runs out in 10 days"), "{}", ui.text());
     assert!(ui.has(Kind::Kv, "not installed"));
     assert_no_key(&ui);
-    let text = rig.run(&exec, |ctx| manage::status_json(ctx, None, None));
+    let text = rig.run(&exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["remote"]["reachable"], false);
     assert_eq!(v["key_days_left"], 10);
@@ -973,12 +1006,12 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     let exec = Fake::new(&[]);
     let mut de = TestUi::new(&[]);
     rig.run_in(Lang::De, &exec, |ctx| {
-        manage::status(ctx, &mut de, None, None)
+        manage::status(ctx, &mut de, None, Default::default())
     })
     .unwrap();
     let mut en = TestUi::new(&[]);
     rig.run_in(Lang::En, &exec, |ctx| {
-        manage::status(ctx, &mut en, None, None)
+        manage::status(ctx, &mut en, None, Default::default())
     })
     .unwrap();
     for w in [
@@ -1015,8 +1048,12 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     }
     assert_no_key(&de);
     // the JSON: the same text in both languages
-    let json_de = rig.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
-    let json_en = rig.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    let json_de = rig.run_in(Lang::De, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
+    let json_en = rig.run_in(Lang::En, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert_eq!(json_de, json_en);
     let v: Value = serde_json::from_str(&json_de).unwrap();
     assert!(
@@ -1036,12 +1073,16 @@ fn the_status_screen_is_german_by_default_english_on_request_and_the_json_does_n
     let none = Rig::new(Os::Linux, vec![], vec![]);
     let mut de = TestUi::new(&[]);
     none.run_in(Lang::De, &exec, |ctx| {
-        manage::status(ctx, &mut de, None, None)
+        manage::status(ctx, &mut de, None, Default::default())
     })
     .unwrap();
     assert!(de.has(Kind::Note, "Nicht verbunden"), "{}", de.text());
-    let a = none.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
-    let b = none.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    let a = none.run_in(Lang::De, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
+    let b = none.run_in(Lang::En, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert_eq!(a, b);
 }
 
@@ -1053,7 +1094,7 @@ fn rotate_and_disconnect_speak_german_by_default() {
     let exec = Fake::new(&[]);
     let mut ui = TestUi::new(&[]);
     rig.run_in(Lang::De, &exec, |ctx| {
-        manage::rotate(ctx, &mut ui, None, None)
+        manage::rotate(ctx, &mut ui, None, Default::default())
     })
     .unwrap();
     assert!(ui.has(Kind::Ok, "Schlüssel ersetzt"), "{}", ui.text());
@@ -1074,7 +1115,7 @@ fn rotate_and_disconnect_speak_german_by_default() {
                 &mut ui,
                 &DisconnectOpts {
                     agent: None,
-                    wave: None,
+                    said: Default::default(),
                     yes: true,
                     keep_remote: false,
                 },
@@ -1099,7 +1140,9 @@ fn rotate_replaces_the_key_file_restarts_the_service_and_keeps_state_current() {
     let exec = Fake::new(&[]);
     let mut ui = TestUi::new(&[]);
     let out = rig
-        .run(&exec, |ctx| manage::rotate(ctx, &mut ui, None, None))
+        .run(&exec, |ctx| {
+            manage::rotate(ctx, &mut ui, None, Default::default())
+        })
         .unwrap();
     assert!(matches!(out, Outcome::Done), "{}", ui.text());
     assert_eq!(
@@ -1142,7 +1185,7 @@ fn rotate_writes_0600_and_0700_even_when_the_old_ones_were_loosened() {
     let mut ui = TestUi::new(&[]);
     let out = rig
         .run(&Fake::new(&[]), |ctx| {
-            manage::rotate(ctx, &mut ui, None, None)
+            manage::rotate(ctx, &mut ui, None, Default::default())
         })
         .unwrap();
     assert!(matches!(out, Outcome::Done), "{}", ui.text());
@@ -1162,7 +1205,7 @@ fn rotate_with_a_dead_key_changes_nothing() {
     let mut ui = TestUi::new(&[]);
     let out = rig
         .run(&Fake::new(&[]), |ctx| {
-            manage::rotate(ctx, &mut ui, None, None)
+            manage::rotate(ctx, &mut ui, None, Default::default())
         })
         .unwrap();
     assert!(matches!(out, Outcome::Failed));
@@ -1177,13 +1220,303 @@ fn disconnect(rig: &Rig, exec: &Fake, ui: &mut TestUi, yes: bool, keep_remote: b
             ui,
             &DisconnectOpts {
                 agent: None,
-                wave: None,
+                said: Default::default(),
                 yes,
                 keep_remote,
             },
         )
     })
     .unwrap()
+}
+
+/// What a station of `agent-demo` leaves behind: its files, a working folder it made with one room, and Claude Code's history of that room.
+struct StationLeftovers {
+    files: Vec<PathBuf>,
+    others: PathBuf,
+    work: PathBuf,
+    history: PathBuf,
+}
+
+/// Writes what the station of `agent` noted: the folders it worked in and the ones it made.
+fn station_noted(rig: &Rig, agent: &str, workdirs: &[&Path], made: &[&Path]) {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    let text = |all: &[&Path]| all.iter().map(|p| super::dirs::text(p)).collect();
+    station_run::StationState {
+        workdirs: text(workdirs),
+        made: text(made),
+        ..Default::default()
+    }
+    .save(&station_run::paths(&rig.dirs, agent).state)
+    .unwrap();
+}
+
+fn station_leftovers(rig: &Rig) -> StationLeftovers {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    let p = station_run::paths(&rig.dirs, "agent-demo");
+    let files = vec![
+        p.state,
+        p.sessions,
+        p.mcp,
+        p.runs_log,
+        p.paused,
+        rig.dirs.state.join("agent-demo.station.log"),
+        Profile::path(&rig.dirs, "agent-demo"),
+    ];
+    for f in &files {
+        std::fs::write(f, "{}").unwrap();
+    }
+    let mut sessions = super::sessions::Sessions::default();
+    sessions.put("r-1", Default::default());
+    sessions.save(&files[1]).unwrap();
+    let others = station_run::paths(&rig.dirs, "agent-demo2").runs_log;
+    std::fs::write(&others, "another agent's").unwrap();
+    let work = rig.dirs.home.join("wave-agents").join("agent-demo");
+    let room = work.join("rooms").join("r-1");
+    std::fs::create_dir_all(&room).unwrap();
+    station_noted(
+        rig,
+        "agent-demo",
+        &[&work],
+        &[&work, &work.join("rooms"), &room],
+    );
+    let name: String = super::dirs::text(&room)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = rig.dirs.claude_home.join("projects").join(name);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(history.join("s.jsonl"), "said").unwrap();
+    StationLeftovers {
+        files,
+        others,
+        work,
+        history,
+    }
+}
+
+/// `disconnect` of `agent-demo` with a yes to every question: the rig, and what was said and asked.
+fn disconnect_saying_yes(rig: &Rig) -> TestUi {
+    let mut ui = TestUi::new(&[true, true, true]);
+    let out = disconnect_named(rig, &mut ui);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    ui
+}
+
+fn demo_rig() -> (Rig, StationLeftovers) {
+    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    (rig, left)
+}
+
+#[test]
+fn disconnect_removes_the_station_files_and_only_names_the_folders_without_a_yes() {
+    for yes in [true, false] {
+        let (rig, left) = demo_rig();
+        let mut ui = if yes {
+            TestUi::new(&[])
+        } else {
+            // yes to disconnecting, no to the folders
+            TestUi::new(&[true, false])
+        };
+        let out = disconnect(&rig, &Fake::new(&[]), &mut ui, yes, false);
+        assert!(matches!(out, Outcome::Done), "{}", ui.text());
+        for f in &left.files {
+            assert!(!f.exists(), "{}", f.display());
+        }
+        assert!(left.others.exists(), "another agent's file stays");
+        assert!(left.work.join("rooms").join("r-1").exists());
+        assert!(left.history.exists());
+        let text = ui.text();
+        assert!(
+            text.contains(&super::dirs::text(&left.work))
+                && text.contains(&super::dirs::text(&left.history)),
+            "{text}"
+        );
+        assert_eq!(ui.asked.len(), if yes { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn disconnect_removes_the_empty_folders_the_station_made_after_a_yes_and_no_history() {
+    let (rig, left) = demo_rig();
+    let ui = disconnect_saying_yes(&rig);
+    assert!(!left.work.exists(), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 2);
+    // the history is Claude Code's, not the station's: only named
+    assert!(left.history.join("s.jsonl").exists());
+    assert!(ui.text().contains(&super::dirs::text(&left.history)));
+}
+
+#[test]
+fn disconnect_never_removes_a_folder_that_was_there_before_or_a_file_in_it() {
+    let (rig, _) = demo_rig();
+    // `station run --workdir Documents`: the station made only what is under `rooms`
+    let docs = rig.dirs.home.join("Documents");
+    let rooms = docs.join("rooms");
+    let (empty, written) = (rooms.join("r-1"), rooms.join("r-2"));
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&written).unwrap();
+    std::fs::write(docs.join("letter.txt"), "mine").unwrap();
+    std::fs::write(written.join("notes.md"), "written by the agent").unwrap();
+    station_noted(&rig, "agent-demo", &[&docs], &[&rooms, &empty, &written]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(!empty.exists(), "{}", ui.text());
+    assert!(docs.join("letter.txt").exists() && written.join("notes.md").exists());
+    assert!(
+        ui.text().contains(&super::dirs::text(&docs)),
+        "{}",
+        ui.text()
+    );
+
+    // nothing but the station's own empty folders inside: they go, the person's folder stays
+    let (rig, _) = demo_rig();
+    let docs = rig.dirs.home.join("Documents");
+    let room = docs.join("rooms").join("r-1");
+    std::fs::create_dir_all(&room).unwrap();
+    station_noted(&rig, "agent-demo", &[&docs], &[&docs.join("rooms"), &room]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        docs.exists() && !docs.join("rooms").exists(),
+        "{}",
+        ui.text()
+    );
+}
+
+#[test]
+fn disconnect_keeps_a_folder_the_station_made_once_something_else_is_in_it() {
+    let (rig, left) = demo_rig();
+    let rooms = left.work.join("rooms");
+    let empty = rooms.join("r-2");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(rooms.join("r-1").join("mine.txt"), "added later").unwrap();
+    station_noted(
+        &rig,
+        "agent-demo",
+        &[&left.work],
+        &[&left.work, &rooms, &rooms.join("r-1"), &empty],
+    );
+    let ui = disconnect_saying_yes(&rig);
+    assert!(rooms.join("r-1").join("mine.txt").exists(), "{}", ui.text());
+    assert!(!empty.exists(), "{}", ui.text());
+}
+
+#[test]
+fn disconnect_only_says_where_a_working_folder_is_when_nothing_was_noted_as_made() {
+    let (rig, left) = demo_rig();
+    // the state of an earlier version
+    station_noted(&rig, "agent-demo", &[&left.work], &[]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        left.work.join("rooms").join("r-1").exists(),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.text().contains(&super::dirs::text(&left.work)));
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+#[test]
+fn disconnect_leaves_the_folder_of_a_second_agent_inside_alone() {
+    let (rig, left) = demo_rig();
+    let inner = left.work.join("rooms").join("r-1").join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    station_noted(&rig, "agent-other", &[&inner], &[&inner]);
+    state::sample("agent-other")
+        .save(&rig.dirs.state_file("agent-other"))
+        .unwrap();
+    let ui = disconnect_saying_yes(&rig);
+    assert!(inner.exists(), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+    assert!(ui.text().contains("agent-other"));
+}
+
+#[test]
+fn disconnect_counts_an_agent_that_has_only_a_station_file_as_a_user_of_a_folder() {
+    let (rig, left) = demo_rig();
+    // run with `--key-env`: no key file, no connection, no profile
+    station_noted(&rig, "agent-env", &[&left.work], &[]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        left.work.join("rooms").join("r-1").exists(),
+        "{}",
+        ui.text()
+    );
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+/// A symlink to a folder (on Windows a junction, which needs no rights).
+fn link_folder(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn disconnect_never_follows_or_removes_a_link_inside() {
+    let (rig, left) = demo_rig();
+    let rooms = left.work.join("rooms");
+    let (outside, empty_outside) = (rig.dirs.home.join("outside"), rig.dirs.home.join("bare"));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&empty_outside).unwrap();
+    std::fs::write(outside.join("theirs.txt"), "not ours").unwrap();
+    // one link where the station once made a room folder, one that something else put there
+    let (was_a_room, foreign) = (rooms.join("r-2"), rooms.join("r-1").join("elsewhere"));
+    link_folder(&was_a_room, &empty_outside);
+    link_folder(&foreign, &outside);
+    station_noted(
+        &rig,
+        "agent-demo",
+        &[&left.work],
+        &[&left.work, &rooms, &rooms.join("r-1"), &was_a_room],
+    );
+    let ui = disconnect_saying_yes(&rig);
+    assert!(outside.join("theirs.txt").exists(), "{}", ui.text());
+    assert!(empty_outside.exists());
+    assert!(std::fs::symlink_metadata(&was_a_room).is_ok());
+    assert!(std::fs::symlink_metadata(&foreign).is_ok());
+}
+
+fn disconnect_named(rig: &Rig, ui: &mut TestUi) -> Outcome {
+    rig.run(&Fake::new(&[]), |ctx| {
+        manage::disconnect(
+            ctx,
+            ui,
+            &DisconnectOpts {
+                agent: Some("agent-demo"),
+                said: Default::default(),
+                yes: false,
+                keep_remote: false,
+            },
+        )
+    })
+    .unwrap()
+}
+
+#[test]
+fn disconnect_changes_nothing_while_the_station_runs() {
+    let rig = Rig::new(Os::Linux, vec![], vec![]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    let lock = station_run::Lock::acquire(&station_run::paths(&rig.dirs, "agent-demo").lock)
+        .expect("the lock");
+    let mut ui = TestUi::new(&[]);
+    let out = disconnect(&rig, &Fake::new(&[]), &mut ui, true, false);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(ui.text().contains("still running"), "{}", ui.text());
+    assert!(rig.wave.seen().is_empty());
+    assert!(rig.dirs.key_file("agent-demo").exists());
+    assert!(left.files.iter().all(|f| f.exists()));
+    drop(lock);
 }
 
 #[test]
@@ -1252,7 +1585,7 @@ fn disconnect_keeps_the_shared_script_while_another_agent_uses_it() {
                 &mut ui,
                 &DisconnectOpts {
                     agent: Some("agent-demo"),
-                    wave: None,
+                    said: Default::default(),
                     yes: true,
                     keep_remote: false,
                 },
@@ -1388,7 +1721,7 @@ fn a_step_that_cannot_be_undone_keeps_the_state_file_for_another_try() {
                 &mut ui,
                 &DisconnectOpts {
                     agent: None,
-                    wave: None,
+                    said: Default::default(),
                     yes: true,
                     keep_remote: false,
                 },
@@ -1996,8 +2329,12 @@ fn the_json_of_the_agent_commands_is_the_same_in_both_languages_connect_has_none
         rig.connect_in(Lang::De, &exec, &mut ui, &o),
         Outcome::Done
     ));
-    let de = rig.run_in(Lang::De, &exec, |ctx| manage::status_json(ctx, None, None));
-    let en = rig.run_in(Lang::En, &exec, |ctx| manage::status_json(ctx, None, None));
+    let de = rig.run_in(Lang::De, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
+    let en = rig.run_in(Lang::En, &exec, |ctx| {
+        manage::status_json(ctx, None, Default::default())
+    });
     assert_eq!(de, en);
 }
 
@@ -2066,7 +2403,41 @@ fn start_step(rig: &Rig, ui: &mut TestUi) -> Outcome {
 
 fn finish_step(rig: &Rig, ui: &mut TestUi) -> Outcome {
     let exec = Fake::new(&[]);
-    rig.run(&exec, |ctx| finish(ctx, ui, None).unwrap())
+    rig.run(&exec, |ctx| finish(ctx, ui, None, None).unwrap())
+}
+
+#[test]
+fn finish_keeps_the_addresses_of_the_start() {
+    let rig = Rig::new(Os::Linux, vec![reply(200, STARTED)], vec![]);
+    let exec = Fake::new(&[]);
+    let mut ui = TestUi::new(&[]);
+    let mut o = opts(None);
+    o.wave = Some("https://wave.test".into());
+    rig.run(&exec, |ctx| {
+        connect_step(ctx, &mut ui, &o, Step::Start).unwrap()
+    });
+    let path = super::pending::file(&rig.dirs.config);
+    let kept = std::fs::read_to_string(&path).unwrap();
+    let asked = rig.account.seen().len();
+    for (wave, account) in [
+        (Some("https://elsewhere.test"), None),
+        (None, Some("https://elsewhere.test")),
+    ] {
+        let mut ui = TestUi::new(&[]);
+        let out = rig.run(&exec, |ctx| {
+            finish(
+                ctx,
+                &mut ui,
+                wave.map(str::to_owned),
+                account.map(str::to_owned),
+            )
+            .unwrap()
+        });
+        assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+    }
+    assert_eq!(rig.account.seen().len(), asked);
+    assert!(rig.wave.seen().is_empty());
 }
 
 #[test]
@@ -2220,7 +2591,13 @@ fn call_prints_every_part_without_keys_or_hidden_characters() {
     let exec = Fake::new(&[]);
     let a = rig
         .run(&exec, |ctx| {
-            talk::call(ctx, None, Some("post"), Some(r#"{"body":"x"}"#))
+            talk::call(
+                ctx,
+                None,
+                Some("post"),
+                Some(r#"{"body":"x"}"#),
+                Default::default(),
+            )
         })
         .unwrap();
     assert!(!a.refused);
@@ -2242,6 +2619,71 @@ fn call_prints_every_part_without_keys_or_hidden_characters() {
 }
 
 #[test]
+fn call_takes_its_json_from_standard_input_or_a_file_as_utf8() {
+    let sent = r#"{"body":"Grüße aus Köln, \"ohne\" Maskieren"}"#;
+    let marked = format!("\u{feff}{sent}\r\n");
+    let t = TempDir::new("call");
+    let file = t.path().join("Angaben ü.json");
+    std::fs::write(&file, &marked).unwrap();
+    let stdin = |bytes: &[u8]| talk::arguments(Some("-"), None, &mut &bytes[..], Lang::En);
+    let from_file =
+        |path: &Path| talk::arguments(None, Some(path), &mut std::io::empty(), Lang::En);
+    for got in [stdin(marked.as_bytes()), from_file(&file)] {
+        let json = got.unwrap().unwrap();
+        assert!(!json.starts_with('\u{feff}'));
+        let rig = talking(vec![tool_reply(&["ok"], false)]);
+        rig.run(&Fake::new(&[]), |ctx| {
+            talk::call(ctx, None, Some("post"), Some(&json), Default::default())
+        })
+        .unwrap();
+        let body: Value = serde_json::from_str(rig.wave.seen()[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["params"]["arguments"]["body"],
+            "Grüße aus Köln, \"ohne\" Maskieren"
+        );
+    }
+    // inline JSON is taken as it is, and no arguments stay none
+    let inline = talk::arguments(Some("{}"), None, &mut std::io::empty(), Lang::En);
+    assert_eq!(inline.unwrap().as_deref(), Some("{}"));
+    let none = talk::arguments(None, None, &mut std::io::empty(), Lang::En);
+    assert_eq!(none.unwrap(), None);
+}
+
+#[test]
+fn call_says_what_is_wrong_with_its_source_without_the_content() {
+    let t = TempDir::new("callbad");
+    let from_file =
+        |path: &Path| talk::arguments(None, Some(path), &mut std::io::empty(), Lang::En);
+    let e = from_file(&t.path().join("missing.json")).unwrap_err();
+    assert!(e.contains("missing.json"), "{e}");
+    assert!(
+        from_file(t.path())
+            .unwrap_err()
+            .contains("this is not a file")
+    );
+    // UTF-16, as Windows PowerShell writes it by default
+    let wide = t.path().join("wide.json");
+    std::fs::write(&wide, [0xFF, 0xFE, b'{', 0, b'}', 0]).unwrap();
+    assert!(from_file(&wide).unwrap_err().contains("not UTF-8"));
+    let big = vec![b' '; 1024 * 1024 + 1];
+    let e = talk::arguments(Some("-"), None, &mut &big[..], Lang::En).unwrap_err();
+    assert!(e.contains("1 MiB"), "{e}");
+    // what is read is checked like inline JSON, and not said back
+    let bad = t.path().join("bad.json");
+    std::fs::write(&bad, "{\"body\": SECRET").unwrap();
+    let json = from_file(&bad).unwrap();
+    let rig = talking(vec![]);
+    let e = rig
+        .run(&Fake::new(&[]), |ctx| {
+            talk::call(ctx, None, Some("post"), json.as_deref(), Default::default())
+        })
+        .err()
+        .expect("refused");
+    assert!(e.contains("JSON") && !e.contains("SECRET"), "{e}");
+    assert!(rig.wave.seen().is_empty());
+}
+
+#[test]
 fn call_refuses_arguments_that_are_no_object_and_reports_a_refusal() {
     let exec = Fake::new(&[]);
     let rig = talking(vec![tool_reply(
@@ -2249,18 +2691,24 @@ fn call_refuses_arguments_that_are_no_object_and_reports_a_refusal() {
         true,
     )]);
     for bad in ["[1]", "nonsense", "\"x\""] {
-        let r = rig.run(&exec, |ctx| talk::call(ctx, None, Some("post"), Some(bad)));
+        let r = rig.run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), Some(bad), Default::default())
+        });
         assert!(r.is_err(), "{bad}");
     }
     assert!(rig.wave.seen().is_empty());
     let a = rig
-        .run(&exec, |ctx| talk::call(ctx, None, Some("post"), None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), None, Default::default())
+        })
         .unwrap();
     assert!(a.refused && a.text.contains("forbidden"));
 
     let rig = talking(vec![reply(401, "{}")]);
     let e = rig
-        .run(&exec, |ctx| talk::call(ctx, None, Some("post"), None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("post"), None, Default::default())
+        })
         .err()
         .unwrap();
     assert!(e.contains("does not accept"), "{e}");
@@ -2274,7 +2722,9 @@ fn call_without_a_tool_lists_them() {
     )]);
     let exec = Fake::new(&[]);
     let a = rig
-        .run(&exec, |ctx| talk::call(ctx, None, None, None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, None, None, Default::default())
+        })
         .unwrap();
     assert_eq!(a.text, "{\"name\":\"post\"}\n{\"name\":\"inbox\"}");
 }
@@ -2287,7 +2737,9 @@ fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
         tool_reply(&[r#"{"items":[{"body":"@Sam hello"}]}"#], false),
     ]);
     let exec = Fake::new(&[]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(a.text.contains("@Sam hello"), "{}", a.text);
     assert!(a.text.contains("seen_until '{\"seq\":12}'"), "{}", a.text);
     let w = rig.wave.seen();
@@ -2300,7 +2752,9 @@ fn inbox_reads_from_waves_bookmark_and_says_how_to_mark_it_read() {
         &[r#"{"since_seq":"12","next_seq":"12","new":false}"#],
         false,
     )]);
-    let a = rig.run(&exec, |ctx| talk::inbox(ctx, None)).unwrap();
+    let a = rig
+        .run(&exec, |ctx| talk::inbox(ctx, None, Default::default()))
+        .unwrap();
     assert!(!a.refused);
     assert_eq!(rig.wave.seen().len(), 1);
 }
@@ -2496,7 +2950,9 @@ fn root_is_only_for_the_sandbox_steps_and_hidden_text_is_removed() {
     let rig = talking(vec![tool_reply(&[tags], false)]);
     let exec = Fake::new(&[]);
     let a = rig
-        .run(&exec, |ctx| talk::call(ctx, None, Some("inbox"), None))
+        .run(&exec, |ctx| {
+            talk::call(ctx, None, Some("inbox"), None, Default::default())
+        })
         .unwrap();
     assert_eq!(a.text, "okend");
 }
@@ -2642,7 +3098,7 @@ fn json_step(rig: &Rig, link: Option<&str>) -> (Value, u8) {
             });
         }
         None => {
-            rig.run(&exec, |ctx| finish(ctx, &mut ui, None).unwrap());
+            rig.run(&exec, |ctx| finish(ctx, &mut ui, None, None).unwrap());
         }
     }
     let (v, code) = ui.answer(link.is_none());
@@ -2852,4 +3308,648 @@ fn json_goes_with_link_start_and_finish_only() {
     assert!(p(&["connect", "--finish", "--json"]).unwrap().json);
     assert!(p(&["connect", "--start", "--json"]).unwrap().json);
     assert!(p(&["connect", "--json"]).is_err());
+}
+
+// ------------------------------------------------------------------ the same agent key in two places
+
+const ID_A: &str = "11111111-2222-4333-8444-555555555555";
+const ID_B: &str = "22222222-2222-4333-8444-555555555555";
+const ID_C: &str = "33333333-2222-4333-8444-555555555555";
+/// The name the second company's `agent-demo` gets here.
+const SECOND: &str = "agent-demo-example-co";
+
+/// One connect as the account and Wave answer it: an agent with the key `agent-demo` in this company.
+struct There {
+    company: &'static str,
+    wave: &'static str,
+    id: &'static str,
+}
+
+const FIRST_CO: There = There {
+    company: "acme",
+    wave: "https://wave.test",
+    id: ID_A,
+};
+const SECOND_CO: There = There {
+    company: "example-co",
+    wave: "https://wave.test",
+    id: ID_B,
+};
+
+fn key_of(id: &str, turn: &str) -> String {
+    format!("wak_{id}_madeUp{turn}madeUp")
+}
+
+fn twice(connects: &[(&There, &str)], after: Vec<Result<Reply, ConnectError>>) -> Rig {
+    twice_for("grok", connects, after)
+}
+
+/// [`twice`] where the person confirms this program.
+fn twice_for(
+    engine: &str,
+    connects: &[(&There, &str)],
+    after: Vec<Result<Reply, ConnectError>>,
+) -> Rig {
+    let mut account = Vec::new();
+    let mut wave = Vec::new();
+    for (t, turn) in connects {
+        account.extend(account_ok(
+            json!({"company": t.company, "company_name": t.company, "wave_url": t.wave, "engine": engine}),
+        ));
+        let mut m: Value = serde_json::from_str(&minted(false)).unwrap();
+        m["key"] = json!(key_of(t.id, turn));
+        m["agent"]["id"] = json!(t.id);
+        m["company"] = json!(t.company);
+        wave.push(reply(201, &m.to_string()));
+    }
+    wave.extend(after);
+    Rig::new(Os::Linux, account, wave)
+}
+
+fn connect_next(rig: &Rig) -> (Outcome, TestUi) {
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect(&exec, &mut ui, &opts(Some(Engine::Grok)));
+    assert!(!ui.text().contains("madeUp"), "{}", ui.text());
+    (out, ui)
+}
+
+/// Every file that belongs to the name, with its content.
+fn files_of(rig: &Rig, name: &str) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let paths = station_run::paths(&rig.dirs, name);
+    [
+        rig.dirs.key_file(name),
+        rig.dirs.state_file(name),
+        rig.dirs.wake_log(name),
+        rig.dirs
+            .systemd_user
+            .join(format!("stonewave-wave-{name}.service")),
+        paths.state,
+        paths.sessions,
+        Profile::path(&rig.dirs, name),
+    ]
+    .into_iter()
+    .map(|p| {
+        let content = std::fs::read(&p).ok();
+        (p, content)
+    })
+    .collect()
+}
+
+/// What a station and a woken session left behind.
+fn leave_station_files(rig: &Rig, name: &str) {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    std::fs::write(
+        station_run::paths(&rig.dirs, name).state,
+        "{\"next_seq\":7}",
+    )
+    .unwrap();
+    std::fs::write(rig.dirs.wake_log(name), format!("fleet: of {name}\n")).unwrap();
+}
+
+#[test]
+fn a_second_company_with_the_same_agent_key_takes_another_name_and_each_keeps_its_own() {
+    let rig = twice(
+        &[
+            (&FIRST_CO, "1"),
+            (&SECOND_CO, "1"),
+            (&SECOND_CO, "2"),
+            (&FIRST_CO, "2"),
+        ],
+        vec![],
+    );
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(!ui.text().contains("--agent"), "{}", ui.text());
+    leave_station_files(&rig, "agent-demo");
+    let first = files_of(&rig, "agent-demo");
+
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    assert!(
+        ui.has(Kind::Warn, "--agent agent-demo-example-co"),
+        "{}",
+        ui.text()
+    );
+    for line in [
+        "stonewave agent run --agent agent-demo-example-co -- grok",
+        "stonewave agent status --agent agent-demo-example-co",
+        "stonewave agent disconnect --agent agent-demo-example-co",
+    ] {
+        assert!(ui.has(Kind::Kv, line), "{line}: {}", ui.text());
+    }
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), key_of(ID_B, "1"));
+    let st = State::load(&rig.dirs.state_file(SECOND)).unwrap();
+    assert_eq!(
+        (st.agent.as_str(), st.wave_agent.as_str()),
+        (SECOND, "agent-demo")
+    );
+    assert_eq!(st.company, "example-co");
+    assert_eq!(
+        st.service.unwrap().name,
+        "stonewave-wave-agent-demo-example-co.service"
+    );
+    assert_eq!(
+        st.wake_log.as_deref(),
+        Some(rig.dirs.wake_log(SECOND).to_str().unwrap())
+    );
+    let unit = read(
+        &rig.dirs
+            .systemd_user
+            .join("stonewave-wave-agent-demo-example-co.service"),
+    );
+    assert!(unit.contains("agent-demo-example-co.key"), "{unit}");
+
+    // again: the second finds its own name, no third one
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(ui.has(Kind::Note, "was connected here before"));
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), key_of(ID_B, "2"));
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+
+    // and the first one replaces only its own
+    let second = files_of(&rig, SECOND);
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(!ui.text().contains("--agent"), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), key_of(ID_A, "2"));
+    assert_eq!(files_of(&rig, SECOND), second);
+    assert_eq!(state::list_keys(&rig.dirs.config), ["agent-demo", SECOND]);
+}
+
+#[test]
+fn disconnect_and_rotate_touch_only_the_files_of_the_name_they_are_given() {
+    let new_key = key_of(ID_B, "rotated");
+    let rig = twice(
+        &[(&FIRST_CO, "1"), (&SECOND_CO, "1")],
+        vec![
+            reply(
+                200,
+                &json!({"key": new_key, "expires_at": "2099-02-20T10:00:00Z"}).to_string(),
+            ),
+            reply(200, r#"{"revoked":1}"#),
+        ],
+    );
+    connect_next(&rig);
+    connect_next(&rig);
+    leave_station_files(&rig, "agent-demo");
+    leave_station_files(&rig, SECOND);
+    let first = files_of(&rig, "agent-demo");
+
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::rotate(ctx, &mut ui, Some(SECOND), Default::default())
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), new_key);
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    assert_eq!(
+        rig.wave.seen().last().unwrap().bearer.as_deref(),
+        Some(key_of(ID_B, "1").as_str())
+    );
+    assert_eq!(
+        no_icacls(&exec),
+        ["systemctl --user restart stonewave-wave-agent-demo-example-co.service"]
+    );
+
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: Some(SECOND),
+                    said: Default::default(),
+                    yes: true,
+                    keep_remote: false,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(
+        rig.wave.seen().last().unwrap().bearer.as_deref(),
+        Some(new_key.as_str())
+    );
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    assert!(rig.dirs.wake_script().exists());
+    assert!(files_of(&rig, SECOND).iter().all(|f| f.1.is_none()));
+}
+
+#[test]
+fn without_the_first_the_second_stays_where_it_is() {
+    let rig = twice(
+        &[(&FIRST_CO, "1"), (&SECOND_CO, "1"), (&SECOND_CO, "2")],
+        vec![],
+    );
+    connect_next(&rig);
+    connect_next(&rig);
+    let second = files_of(&rig, SECOND);
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: Some("agent-demo"),
+                    said: Default::default(),
+                    yes: true,
+                    keep_remote: true,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(files_of(&rig, "agent-demo").iter().all(|f| f.1.is_none()));
+    assert_eq!(files_of(&rig, SECOND), second);
+    // `agent-demo` is free now; the second still finds its own name
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(state::list_keys(&rig.dirs.config), [SECOND]);
+}
+
+#[test]
+fn a_key_file_without_state_is_replaced_only_by_the_agent_whose_key_it_is() {
+    // another agent's cut-off connect: it stays
+    let rig = twice(&[(&SECOND_CO, "1")], vec![]);
+    std::fs::create_dir_all(&rig.dirs.config).unwrap();
+    std::fs::write(rig.dirs.key_file("agent-demo"), key_of(ID_A, "old")).unwrap();
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), key_of(ID_A, "old"));
+    assert!(!rig.dirs.state_file("agent-demo").exists());
+    assert_eq!(read(&rig.dirs.key_file(SECOND)), key_of(ID_B, "1"));
+
+    // the same agent's: the new key takes its place, under either name
+    for name in ["agent-demo", SECOND] {
+        let rig = twice(&[(&SECOND_CO, "2")], vec![]);
+        std::fs::create_dir_all(&rig.dirs.config).unwrap();
+        std::fs::write(rig.dirs.key_file(name), key_of(ID_B, "old")).unwrap();
+        let (out, ui) = connect_next(&rig);
+        assert!(matches!(out, Outcome::Done), "{}", ui.text());
+        assert_eq!(state::list_keys(&rig.dirs.config), [name]);
+        assert_eq!(read(&rig.dirs.key_file(name)), key_of(ID_B, "2"));
+    }
+}
+
+#[test]
+fn a_name_that_holds_anything_of_another_agent_is_passed_over() {
+    let rig = twice(&[(&SECOND_CO, "1")], vec![]);
+    // a key file that is no key, then what a station of an agent with its key in the environment left
+    std::fs::create_dir_all(&rig.dirs.config).unwrap();
+    std::fs::write(rig.dirs.key_file("agent-demo"), "not a key").unwrap();
+    leave_station_files(&rig, SECOND);
+    let station = files_of(&rig, SECOND);
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), "not a key");
+    let third = "agent-demo-example-co-2";
+    assert_eq!(read(&rig.dirs.key_file(third)), key_of(ID_B, "1"));
+    // the wake log is the service's to write; the station's note is the other agent's and stays
+    assert_eq!(files_of(&rig, SECOND)[4], station[4]);
+    assert!(!rig.dirs.key_file(SECOND).exists());
+}
+
+#[test]
+fn the_wave_entry_of_an_agent_of_another_wave_is_left_alone() {
+    const ELSEWHERE: There = There {
+        company: "example-co",
+        wave: "https://wave.other.test",
+        id: ID_C,
+    };
+    let rig = twice(&[(&FIRST_CO, "1"), (&ELSEWHERE, "1")], vec![]);
+    connect_next(&rig);
+    let first = files_of(&rig, "agent-demo");
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect(&exec, &mut ui, &opts(Some(Engine::Grok)));
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(ui.has(Kind::Fail, "was not changed"), "{}", ui.text());
+    assert!(
+        ui.has(Kind::Note, "is used by agent agent-demo"),
+        "{}",
+        ui.text()
+    );
+    assert!(!ui.text().contains("agent run --agent"), "{}", ui.text());
+    assert!(ui.has(
+        Kind::Kv,
+        "stonewave agent inbox --agent agent-demo-example-co"
+    ));
+    assert!(
+        no_icacls(&exec).iter().all(|l| !l.contains(" mcp ")),
+        "{:?}",
+        exec.lines()
+    );
+    assert_eq!(files_of(&rig, "agent-demo"), first);
+    let st = State::load(&rig.dirs.state_file(SECOND)).unwrap();
+    assert!(st.mcp_entry.is_none());
+    assert_eq!(st.wave_url, "https://wave.other.test");
+}
+
+#[test]
+fn a_state_of_an_older_version_is_the_same_connection_again() {
+    let rig = twice(&[(&FIRST_CO, "1")], vec![]);
+    let old = connected(&rig, false);
+    assert!(!read(&rig.dirs.state_file("agent-demo")).contains("wave_agent"));
+    assert_eq!(old.wave_agent, "agent-demo");
+    let (out, ui) = connect_next(&rig);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(state::list_keys(&rig.dirs.config), ["agent-demo"]);
+    assert_eq!(read(&rig.dirs.key_file("agent-demo")), key_of(ID_A, "1"));
+}
+
+#[test]
+fn json_names_the_other_local_name_and_its_commands_parse() {
+    let account = vec![reply(200, &approved(json!({})))];
+    let rig = linked(account, vec![reply(201, &minted(true))]);
+    // `agent-demo` is taken by a connection to another company
+    connected(&rig, false);
+    let mut other = state::sample("agent-demo");
+    other.company = "example-co".into();
+    other.mcp_entry = None;
+    other.save(&rig.dirs.state_file("agent-demo")).unwrap();
+    json_step(&rig, Some(LINK));
+    let (v, code) = json_step(&rig, None);
+    assert_eq!((v["state"].as_str(), code), (Some("connected"), 0), "{v}");
+    assert_eq!(v["local_name"], "agent-demo-acme");
+    assert!(
+        v["next"]
+            .as_str()
+            .unwrap()
+            .contains("stonewave agent call start_here --agent agent-demo-acme"),
+        "{v}"
+    );
+    assert!(
+        v["warnings"]
+            .to_string()
+            .contains("--agent agent-demo-acme"),
+        "{v}"
+    );
+    let words = ["call", "start_here", "--agent", "agent-demo-acme"].map(str::to_owned);
+    let args = cli::parse(&words, Lang::En).unwrap();
+    assert_eq!(args.agent.as_deref(), Some("agent-demo-acme"));
+    assert_eq!(args.tool.as_deref(), Some("start_here"));
+}
+
+// ------------------------------------------------------------------ whose Wave the one `wave` entry is
+
+const OTHER_WAVE: There = There {
+    company: "example-co",
+    wave: "https://wave.other.test",
+    id: ID_C,
+};
+const HERE_URL: &str = "https://wave.test/mcp";
+
+/// The words of `agent run`, or why it starts nothing.
+fn run_of(rig: &Rig, agent: &str, cmd: &[&str]) -> Result<(), String> {
+    let exec = Fake::new(&["claude", "codex", "grok", "sh", "my-tool"]);
+    let cmd: Vec<String> = cmd.iter().map(|w| (*w).to_owned()).collect();
+    manage::plan_run(
+        &rig.dirs,
+        &exec,
+        Some(agent),
+        &cmd,
+        Default::default(),
+        None,
+        Lang::En,
+    )
+    .map(|_| ())
+}
+
+fn grok_points_at(rig: &Rig, url: &str) {
+    std::fs::create_dir_all(rig.dirs.grok_config().parent().unwrap()).unwrap();
+    std::fs::write(
+        rig.dirs.grok_config(),
+        format!("[mcp_servers.wave]\nurl = \"{url}\"\n"),
+    )
+    .unwrap();
+}
+
+fn report_of(rig: &Rig, name: &str) -> (String, String) {
+    let st = State::load(&rig.dirs.state_file(name)).unwrap();
+    let exec = Fake::new(&["grok"]);
+    let r = rig.run(&exec, |ctx| manage::report(ctx, &st, Default::default()));
+    let entry = r.json["local"]["engine_entry"].as_str().unwrap().to_owned();
+    (entry, r.json["warnings"].to_string())
+}
+
+#[test]
+fn run_never_takes_a_key_to_the_wave_of_another_connection() {
+    let down = || reply(500, "{}");
+    let rig = twice(
+        &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+        vec![down(), down()],
+    );
+    connect_next(&rig);
+    // what `grok mcp add` wrote
+    grok_points_at(&rig, HERE_URL);
+    let (_, ui) = connect_next(&rig);
+    assert!(
+        ui.has(Kind::Note, "disconnect --agent agent-demo`"),
+        "{}",
+        ui.text()
+    );
+
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+    for cmd in [
+        &["grok"][..],
+        &["/opt/bin/grok", "--resume"],
+        &["C:\\tools\\Grok.CMD"],
+        // no engine named: the one it was connected for
+        &["sh", "-c", "grok --resume"],
+        &["my-tool"],
+    ] {
+        let e = run_of(&rig, SECOND, cmd).unwrap_err();
+        for part in [
+            "nothing was started",
+            "points at https://wave.test/mcp",
+            "connected to https://wave.other.test/mcp",
+            "disconnect --agent agent-demo`",
+        ] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        assert!(!e.contains("madeUp"), "{e}");
+    }
+    // another program has no `wave` entry here
+    assert_eq!(run_of(&rig, SECOND, &["codex"]), Ok(()));
+
+    assert_eq!(report_of(&rig, "agent-demo").0, "present");
+    let (entry, warnings) = report_of(&rig, SECOND);
+    assert_eq!(entry, "other_address");
+    assert!(
+        warnings.contains("`agent run` will not start it"),
+        "{warnings}"
+    );
+
+    // a file that says nothing: no telling where the entry goes, and another connection set it up
+    std::fs::remove_file(rig.dirs.grok_config()).unwrap();
+    let e = run_of(&rig, SECOND, &["grok"]).unwrap_err();
+    assert!(e.contains("cannot be read"), "{e}");
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+
+    // a key without a record: its Wave is not known
+    std::fs::remove_file(rig.dirs.state_file(SECOND)).unwrap();
+    grok_points_at(&rig, HERE_URL);
+    let e = run_of(&rig, SECOND, &["grok"]).unwrap_err();
+    assert!(e.contains("no connection record"), "{e}");
+}
+
+#[test]
+fn a_single_connection_runs_unless_its_entry_points_elsewhere() {
+    let rig = twice(&[(&FIRST_CO, "1")], vec![]);
+    connect_next(&rig);
+    // no file, a matching one, one without an address: as before
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+    for url in [HERE_URL, "https://Wave.test/mcp/"] {
+        grok_points_at(&rig, url);
+        assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+    }
+    std::fs::write(rig.dirs.grok_config(), "[mcp_servers.wave]\n").unwrap();
+    assert_eq!(run_of(&rig, "agent-demo", &["grok"]), Ok(()));
+
+    grok_points_at(&rig, "https://wave.other.test/mcp");
+    let e = run_of(&rig, "agent-demo", &["grok"]).unwrap_err();
+    assert!(
+        e.contains("`stonewave agent connect` sets the entry up again"),
+        "{e}"
+    );
+
+    // and `disconnect` leaves an entry that goes somewhere else
+    let exec = Fake::new(&["grok", "node"]).with(node_ok());
+    let mut ui = TestUi::new(&[]);
+    let out = rig
+        .run(&exec, |ctx| {
+            manage::disconnect(
+                ctx,
+                &mut ui,
+                &DisconnectOpts {
+                    agent: None,
+                    said: Default::default(),
+                    yes: true,
+                    keep_remote: true,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert!(
+        ui.text().contains("points at another address"),
+        "{}",
+        ui.text()
+    );
+    assert!(
+        exec.lines().iter().all(|l| !l.contains("mcp remove")),
+        "{:?}",
+        exec.lines()
+    );
+}
+
+/// Claude Code with `CLAUDE_CONFIG_DIR`: an old file at home without `wave`, the one in that folder with the first agent's.
+fn claude_folder(rig: &mut Rig) -> PathBuf {
+    let folder = rig.dirs.home.join("claude-folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(rig.dirs.home.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+    rig.dirs.claude_home = folder.clone();
+    rig.dirs.claude_config_dir = Some(folder.clone());
+    folder.join(".claude.json")
+}
+
+fn connect_claude(rig: &Rig, add_fails: bool) -> (Outcome, TestUi, Vec<String>) {
+    let exec = Fake::new(&["claude", "node"]).with(move |_, a| {
+        if a == ["--version"] {
+            Some(ok_out("v20.1.0\n"))
+        } else if add_fails && a.get(1).map(String::as_str) == Some("add") {
+            Some(failed("MCP server wave already exists in user config"))
+        } else {
+            None
+        }
+    });
+    let mut ui = TestUi::new(&[true]);
+    let out = rig.connect(&exec, &mut ui, &opts(Some(Engine::ClaudeCode)));
+    let mcp = exec
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains(" mcp "))
+        .collect();
+    (out, ui, mcp)
+}
+
+#[test]
+fn claude_config_dir_is_where_the_entry_of_another_connection_is_found() {
+    let mut rig = twice_for(
+        "claude-code",
+        &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+        vec![],
+    );
+    let file = claude_folder(&mut rig);
+    let (out, ui, mcp) = connect_claude(&rig, false);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    assert_eq!(mcp.len(), 1, "{mcp:?}");
+    std::fs::write(
+        &file,
+        format!(r#"{{"mcpServers":{{"wave":{{"type":"http","url":"{HERE_URL}"}}}}}}"#),
+    )
+    .unwrap();
+
+    // the program would say the name is taken; it is not even asked
+    let (out, ui, mcp) = connect_claude(&rig, true);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert!(mcp.is_empty(), "{mcp:?}");
+    assert!(
+        ui.has(Kind::Note, "is used by agent agent-demo"),
+        "{}",
+        ui.text()
+    );
+    let first = State::load(&rig.dirs.state_file("agent-demo")).unwrap();
+    assert!(first.mcp_entry.is_some());
+    let e = run_of(&rig, SECOND, &["claude"]).unwrap_err();
+    assert!(e.contains("points at https://wave.test/mcp"), "{e}");
+    assert_eq!(run_of(&rig, "agent-demo", &["claude"]), Ok(()));
+}
+
+#[test]
+fn where_the_claude_entry_is_not_known_nothing_is_removed() {
+    // the file cannot be placed, or is half written: not even `add` is tried
+    for unknown in ["relative", "half"] {
+        let mut rig = twice_for(
+            "claude-code",
+            &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+            vec![],
+        );
+        let file = claude_folder(&mut rig);
+        connect_claude(&rig, false);
+        if unknown == "relative" {
+            rig.dirs.claude_config_dir = Some("claude-folder".into());
+        } else {
+            std::fs::write(&file, "{\"mcpSer").unwrap();
+        }
+        let (out, ui, mcp) = connect_claude(&rig, true);
+        assert!(matches!(out, Outcome::Failed), "{unknown}: {}", ui.text());
+        assert!(mcp.is_empty(), "{unknown}: {mcp:?}");
+    }
+    // the file says there is none, the program says there is: it stays
+    let mut rig = twice_for(
+        "claude-code",
+        &[(&FIRST_CO, "1"), (&OTHER_WAVE, "1")],
+        vec![],
+    );
+    let file = claude_folder(&mut rig);
+    connect_claude(&rig, false);
+    std::fs::write(&file, r#"{"mcpServers":{}}"#).unwrap();
+    let (out, ui, mcp) = connect_claude(&rig, true);
+    assert!(matches!(out, Outcome::Failed), "{}", ui.text());
+    assert_eq!(mcp.len(), 1, "{mcp:?}");
+    assert!(mcp[0].contains(" mcp add "), "{mcp:?}");
+    assert!(
+        ui.text().contains("No existing `wave` entry was removed"),
+        "{}",
+        ui.text()
+    );
 }

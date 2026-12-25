@@ -23,7 +23,7 @@ pub struct Profile {
     /// Words that start the station through a secret store, for example `secrets-run run --env=prod --`. Only with `key_env`.
     pub launcher: Vec<String>,
     pub workdir: String,
-    /// Ids of the rooms to serve.
+    /// Ids of the rooms to serve; empty: every room the agent may write in, also ones it is added to later.
     pub rooms: Vec<String>,
     /// Names of those rooms, for the screen only.
     pub room_names: Vec<String>,
@@ -98,7 +98,7 @@ impl Profile {
             return None;
         }
         let rooms = list("rooms")?;
-        if rooms.is_empty() || !rooms.iter().all(|r| plain_id(r)) {
+        if !rooms.iter().all(|r| plain_id(r)) {
             return None;
         }
         let workdir = s("workdir")?;
@@ -131,6 +131,15 @@ impl Profile {
             rooms,
             room_names,
         })
+    }
+
+    /// The rooms as a screen says them.
+    pub fn rooms_text(&self) -> String {
+        if self.rooms.is_empty() {
+            "alle, in denen der Agent schreiben darf, auch neue".to_owned()
+        } else {
+            self.room_names.join(", ")
+        }
     }
 
     pub fn path(dirs: &Dirs, agent: &str) -> PathBuf {
@@ -209,13 +218,21 @@ mod tests {
     }
 
     #[test]
+    fn no_rooms_means_every_room_and_is_a_profile() {
+        let mut p = sample("demo");
+        p.rooms.clear();
+        p.room_names.clear();
+        assert_eq!(Profile::from_json(&p.to_json()), Some(p.clone()));
+        assert!(p.rooms_text().contains("auch neue"));
+    }
+
+    #[test]
     fn foreign_or_unsafe_files_are_not_profiles() {
         let good = sample("demo").to_json();
         assert!(Profile::from_json(&good).is_some());
         for (k, v) in [
             ("agent", json!("../evil")),
             ("version", json!(9)),
-            ("rooms", json!([])),
             ("rooms", json!(["a b"])),
             ("key_env", json!("not a name")),
             ("launcher", json!(["secrets-run", "run; rm -rf /"])),

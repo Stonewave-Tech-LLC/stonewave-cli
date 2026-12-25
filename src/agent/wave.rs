@@ -297,8 +297,16 @@ pub struct Remote {
     pub last_session: Option<String>,
 }
 
+/// The key for a request to `url`; see `reach.rs`.
+fn bearer<'a>(key: &'a Key, url: &str) -> Result<&'a str, WaveError> {
+    key.for_request(url).ok_or_else(|| {
+        WaveError::Protocol("this key is not for that address; nothing was sent".into())
+    })
+}
+
 pub fn status(http: &dyn Http, wave: &Account, key: &Key) -> Result<Remote, WaveError> {
-    let r = http.send("GET", &url(wave, "status"), Some(key.expose()), None)?;
+    let to = url(wave, "status");
+    let r = http.send("GET", &to, Some(bearer(key, &to)?), None)?;
     if r.status != 200 {
         return Err(failure(&r));
     }
@@ -323,7 +331,8 @@ pub fn status(http: &dyn Http, wave: &Account, key: &Key) -> Result<Remote, Wave
 
 /// A new key for the agent; Wave revokes the old one with this call.
 pub fn rotate(http: &dyn Http, wave: &Account, key: &Key) -> Result<(Key, String), WaveError> {
-    let r = http.send("POST", &url(wave, "rotate"), Some(key.expose()), Some("{}"))?;
+    let to = url(wave, "rotate");
+    let r = http.send("POST", &to, Some(bearer(key, &to)?), Some("{}"))?;
     if r.status != 200 && r.status != 201 {
         return Err(failure(&r));
     }
@@ -333,7 +342,8 @@ pub fn rotate(http: &dyn Http, wave: &Account, key: &Key) -> Result<(Key, String
 
 /// Revokes every key of the agent. Returns how many were revoked.
 pub fn revoke(http: &dyn Http, wave: &Account, key: &Key) -> Result<u64, WaveError> {
-    let r = http.send("POST", &url(wave, "revoke"), Some(key.expose()), Some("{}"))?;
+    let to = url(wave, "revoke");
+    let r = http.send("POST", &to, Some(bearer(key, &to)?), Some("{}"))?;
     if r.status != 200 {
         return Err(failure(&r));
     }
@@ -348,7 +358,7 @@ pub fn mcp_address(wave: &Account, sent: Option<&str>) -> Result<String, WaveErr
     let own = format!("{}/mcp", wave.base());
     match sent {
         None => Ok(own),
-        Some(s) if s.trim_end_matches('/') == own => Ok(own),
+        Some(s) if crate::connect::same_url(s, &own) => Ok(own),
         Some(_) => Err(WaveError::Protocol(
             "the MCP address points to another host than the Wave address; refusing to send the key there".into(),
         )),
@@ -566,7 +576,7 @@ mod tests {
 
     #[test]
     fn status_rotate_revoke_use_the_agent_key_as_bearer() {
-        let key = Key::for_test(KEY);
+        let key = Key::for_test(KEY).bound_to(wave().base());
         let st = json!({
             "agent": {"id": "i-1", "key": "agent-demo", "name": "Grok"},
             "team": {"key": "ops", "name": "Ops"},
@@ -611,7 +621,7 @@ mod tests {
 
     #[test]
     fn revoke_401_is_recognised_and_garbage_is_a_protocol_error() {
-        let key = Key::for_test(KEY);
+        let key = Key::for_test(KEY).bound_to(wave().base());
         let f = FakeHttp::new(vec![reply(401, r#"{"error":{"code":"invalid_token"}}"#)]);
         assert!(revoke(&f, &wave(), &key).unwrap_err().is_unauthorized());
         let f = FakeHttp::new(vec![reply(200, r#"{"revoked":"many"}"#)]);

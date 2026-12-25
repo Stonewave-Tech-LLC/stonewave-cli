@@ -13,6 +13,7 @@ use crate::agent::dirs::{Dirs, Os, text};
 use crate::agent::exec::Exec;
 use crate::agent::key::{atomic_write, scrub};
 use crate::agent::station::{systemd_env, systemd_exec_word, xml_escape};
+use crate::agent::station_run;
 
 use super::profile::{Profile, plain_word};
 
@@ -70,8 +71,10 @@ pub fn station_argv(p: &Profile, exe: &str, claude: Option<&str>) -> Vec<String>
     }
     a.push("--workdir".into());
     a.push(p.workdir.clone());
-    a.push("--rooms".into());
-    a.push(p.rooms.join(","));
+    if !p.rooms.is_empty() {
+        a.push("--rooms".into());
+        a.push(p.rooms.join(","));
+    }
     if let Some(c) = claude {
         a.push("--claude".into());
         a.push(c.to_owned());
@@ -386,7 +389,13 @@ pub fn control(dirs: &Dirs, exec: &dyn Exec, agent: &str, what: &str) -> Result<
         let target = format!("{domain}/{}", label(agent));
         return match what {
             // unloads the agent: it stays on disk and loads again at the next login or with "start"
-            "stop" => launchctl(exec, &["bootout", &target]).map(|_| ()),
+            "stop" => {
+                launchctl(exec, &["bootout", &target])?;
+                // launchctl comes back before the station has ended; what follows (disconnect) needs its lock free
+                let lock = station_run::paths(dirs, agent).lock;
+                wait_for_end(|| station_run::station_running(&lock), STOP_LOOKS);
+                Ok(())
+            }
             _ => {
                 let file = unit_path(dirs, agent);
                 // already loaded is fine: it is then only started
@@ -396,6 +405,18 @@ pub fn control(dirs: &Dirs, exec: &dyn Exec, agent: &str, what: &str) -> Result<
         };
     }
     systemctl(exec, &[what, &unit_name(agent)]).map(|_| ())
+}
+
+/// How often a stopped station is looked for before going on anyway (every 100 ms).
+const STOP_LOOKS: u32 = 200;
+
+fn wait_for_end(running: impl Fn() -> bool, looks: u32) {
+    for _ in 0..looks {
+        if !running() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// Stops and removes the service file.
@@ -459,6 +480,25 @@ mod tests {
         let mut d = Dirs::under(t.path());
         d.os = Os::Linux;
         d
+    }
+
+    #[test]
+    fn stopping_on_a_mac_waits_until_the_station_has_ended() {
+        let t = TempDir::new("svc-stop");
+        let mut d = Dirs::under(t.path());
+        d.os = Os::Mac;
+        std::fs::create_dir_all(&d.state).unwrap();
+        let lock = station_run::Lock::acquire(&station_run::paths(&d, "demo").lock).unwrap();
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ended.clone();
+        let station = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(lock);
+        });
+        control(&d, &Fake::new(&[]), "demo", "stop").unwrap();
+        assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
+        station.join().unwrap();
     }
 
     #[test]

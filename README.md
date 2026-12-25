@@ -8,7 +8,7 @@ For servers it connects a company's Linux servers to [Wave](https://stonewavetec
 agent gets **safe, scoped hands** on them: short-lived SSH certificates, only the rights an admin gave, every action logged with
 the person it was done for.
 
-> **Early build.** `stonewave doctor` is read only (on a Windows PC it checks that PC, `stonewave status` shows its state, `stonewave server logs` and `server updates` read its own files; `doctor --health`, `setup` and `agent-shell` are for Linux servers). `stonewave connect` signs in with a device code, registers the
+> **Early build.** `stonewave doctor` is read only and checks the computer it runs on (Linux, Windows, Mac; on a Windows PC `stonewave status` shows its state, `stonewave server logs` and `server updates` read its own files; `doctor --health`, `setup` and `agent-shell` are for Linux servers). `stonewave connect` signs in with a device code, registers the
 > server with Wave and sets it up (needs sudo; `connect --sign-in-only` only signs in). On a Windows PC `connect` signs in, enrols the PC with Wave,
 > keeps its key for your account only and starts a background task of your user (no administrator rights): the PC is then online in Wave while you are signed in to Windows, sends a health
 > report every minute and **accepts nothing from Wave**. That whole path is tested with made-up servers and with the real Windows functions, but **not yet against the live Wave** (see below). `setup`, `revoke` and the daemon
@@ -41,20 +41,52 @@ stonewave doctor          # checks, shown on screen
 stonewave doctor --json   # one JSON object, for agents and scripts (the rule for every --json output: docs/json.md)
 ```
 
-Read only: it reads `/etc/os-release`, `/proc/self/status` and `/etc/ufw/ufw.conf`, runs `uname -m`, `sshd -V`,
-`timedatectl show` and `df`, and opens one TCP connection to `account.stonewavetech.com:443` without sending
-anything. Exit code 0 means no check failed.
+One report about the computer it runs on: a Linux server, a Windows PC or a Mac. It only reads. It repairs, deletes, signs in and changes
+nothing. Exit code 0 means no line is red. The report has the same four groups on every system:
 
-**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `doctor`, `status` and every `server ...` command check the platform first (on a Windows PC plain `doctor`, `connect`, `status`, `revoke`, `daemon`, `server logs` and `server updates` are the exceptions, see below). On
-anything but Linux they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
+| Group | What it looks at |
+|---|---|
+| **This machine** | free disk space, a pending restart, the clock, and the system's own checks (operating system, CPU; on a PC `curl.exe`; on a server root, systemd, OpenSSH and the firewall) |
+| **Connection** | the account service and Wave, the sign-in with Stonewave (signed in, signed out, run out; never a name), on a PC whether it is connected and whether its background task runs |
+| **Agents** | which agent programs are installed (Claude Code, Codex, Grok Build), whether Claude Code and Codex are signed in, and for every agent connected to Wave: whether its key is there and accepted, its `wave` entry, its wake service, the programs that one needs, and its last wake-up |
+| **Stonewave CLI** | the version, whether typing `stonewave` starts this program, on a server whether it is set up |
+
+A **yellow** line is worth a look, a **red** one means something does not work. Each of them says in one sentence what is wrong and in one
+sentence what helps; nothing is repaired on its own. What cannot be found out is **unknown** (shown with `?`) and never green.
+
+**Disk space** depends on the size of the volume: red below 5 GB; yellow below 10 % of the volume or 50 GB, whichever is smaller (a 931 GB
+disk with 22 GB free is yellow, a 100 GB disk turns yellow below 10 GB). The volume is `/var` on a server, the drive of `%LOCALAPPDATA%` on
+a PC and the home volume on a Mac.
+
+**What it reads and whom it talks to.** It reads system files and asks commands that only report (on Linux `uname -m`, `sshd -V`,
+`timedatectl show`, `df`; on a Mac `df`; on Windows the values come from Windows itself and `schtasks /Query`). It opens TCP connections to
+`account.stonewavetech.com:443` and to Wave without sending anything. On a PC and a Mac it compares the clock with the `Date` header of one
+`HEAD` request to the account service, without any credentials. For each connected agent it asks Wave for the agent's status with the agent's
+key, as `stonewave agent status` does. It reads the plain facts of your Stonewave sign-in from the keychain, never a token.
+
+**Sign-in of the agent programs.** Only their own status commands are asked (`claude auth status`, `codex login status`), and only when the
+help of the program lists that command; their token and credential files are never opened, and nothing they print is kept. No such command,
+no answer within 15 seconds or an answer that is not understood is "unknown". Grok Build has no such command here, so only whether it is
+installed is said. Run as root, `doctor` starts no agent program and looks at no agent.
+
+**The programs of a connected agent.** The line of a connected agent is yellow when its program (Claude Code, Codex, Grok Build) is not
+installed: not on the PATH, and, with a wake service, not where the service would find it either (a PATH set in its definition, or the folder of
+the Node.js it starts). It is also yellow when that Node.js is gone ("cannot wake up, program is missing"). When a registered wake service does
+not say what it uses, the line is unknown (`?`). An installed agent without a wake service (and no running station) is green and says that it
+does not wake up by itself. Agents of another kind are not judged.
+
+**Last wake-up.** A station records when it woke its agent. The wake service writes news to its log without a time, so it is the time the log
+was last written, when its last line is news. Anything else is "unknown".
+
+**Not a Linux server (Windows PC, Mac, ...): exit code 4.** `connect` (also `connect --sign-in-only`), `status` and every `server ...` command check the platform first (plain `doctor` and `server check` run on a Windows PC and a Mac; on a Windows PC `connect`, `status`, `revoke`, `daemon`, `server logs` and `server updates` run too, see below). Elsewhere they print one calm German line and check nothing (no list, no red, no `sudo`): "Das ist ein Windows-PC. Server-Befehle sind
 für Linux-Server; hier verbindest du Agenten (`stonewave agents`)." (a Mac says "Das ist ein Mac. ...", any other system "Das ist kein
 Linux-Server. ..."). The exit code is **4**, "not for this machine here": not 1 (a finding or an error), not 2 (a wrong command line) and not 3
 (`stonewave update` refused). A wrong command line is still 2 first. With `--json` the same: one object with the command's usual `schema` (where it
-has one: `stonewave.health/1`, `stonewave.updates/1`, `stonewave.logs/1`, `stonewave.services/1`; `doctor` and `status` have none yet), `"applicable": false`,
+has one: `stonewave.doctor/1`, `stonewave.health/1`, `stonewave.status/1`, `stonewave.updates/1`, `stonewave.logs/1`, `stonewave.services/1`), `"applicable": false`,
 `"reason": "not_linux"`, `"os"` (`windows`, `macos`, or the name of the other system) and `"message"` (the sentence). Every JSON output of these
 commands on Linux gains `"applicable": true`; nothing else in them changed (except `server services`, whose object on Linux has exactly the keys `schema`, `ts`, `items` and `not_collected`). The demos (`status --demo`) and everything about agents work everywhere.
 
-**On a Windows PC, `doctor` runs.** Plain `stonewave doctor` (also `stonewave server check`, also with `--json`) does not say exit code 4 on Windows: it shows a short list for this PC, headed "Dieser Rechner · Windows-PC" (`This computer · Windows PC` with `--lang en`). Read only, no administrator rights, no commands run for it: the values come straight from Windows.
+**On a Windows PC, `doctor`** is headed "Dieser Rechner · Windows-PC" (`This computer · Windows PC` with `--lang en`), needs no administrator rights, and has these checks of a PC next to the ones every system has:
 
 | Check | What it looks at | Level |
 |---|---|---|
@@ -62,11 +94,15 @@ commands on Linux gains `"applicable": true`; nothing else in them changed (exce
 | `arch` | the CPU this program was built for | ok for x86_64; anything else: warn ("no release build for this yet") |
 | `curl` | `curl.exe` in the Windows system folder (sign-in needs it) | ok, or fail when it is missing |
 | `outbound` | one TCP connection to `account.stonewavetech.com:443` (and to the relay, once the PC is connected), nothing is sent. `STONEWAVE_ACCOUNT_URL` and `STONEWAVE_RELAY_URL` change the address, here and on a Linux server, as they do for `connect` | ok; fail when blocked (warn when a proxy is set): "the background part of this PC only connects outbound" |
-| `disk` | free space on the drive of `%LOCALAPPDATA%` | ok from 500 MB, else warn |
+| `disk` | free space on the drive of `%LOCALAPPDATA%` | the rule for disk space above |
+| `reboot_required` | the two registry keys of a pending restart | warn when a restart is pending |
 | `connected` | whether `%LOCALAPPDATA%\stonewave\server\server.json` exists ("noch nicht verbunden" / "verbunden"; `connect` writes that file, see below) | info only |
 | `task` | the background task `Stonewave-PC` (Windows says whether it exists; whether it runs is what the daemon itself shows: a fresh report, or a line that says connected) | info when the PC is not connected, stopped by Wave, or the task has no report yet; ok when it runs; **warn when the PC is connected but the task is missing**, or the line is not up (the calm sentence when Wave has not switched server connections on) |
 
-There is no root, systemd, OpenSSH, clock or firewall check on a PC. The exit code means the same as on Linux: 0 when no check failed, 1 when one did. `--json` is the same object as on Linux (`host`, `passed`, `checks` with `id`, `level` and `detail`, `applicable`) plus `"os": "windows"`, English in both languages.
+There is no root, systemd, OpenSSH or firewall check on a PC.
+
+**On a Mac** `doctor` shows the version of macOS, the CPU, the home volume, the clock, the connection, the agents and this program. Whether a
+restart is pending is "unknown": macOS does not say. There is no build for a Mac yet and it has not been tried on one.
 
 **On a Windows PC, `connect` runs** (also `connect --sign-in-only`). It needs no administrator rights and sets up nothing of the Linux server (no users, no SSH, no service). It does what the Linux connect does first: the device-code sign-in in the browser, then, after a question (`--yes` skips it), enrolling the PC with Wave under the name of the PC and "Windows 11 (26300)" (the version and build, at most 80 characters). The PC's own key and its identity are kept in `%LOCALAPPDATA%\stonewave\server\` (`server.key`, `server.json`; never the roaming `%APPDATA%`), and **only your account is in their access list**: the folder and both files get exactly your account through `icacls`, and SYSTEM and the Administrators group are taken out explicitly (by SID, so it works on every language of Windows).
 
@@ -94,7 +130,7 @@ After the key is stored, `connect` makes a **scheduled task `Stonewave-PC` of yo
 
 The health report of a PC has the shape of the one of a server (`docs/relay-protocol.md`), with what exists on a PC: the metrics `disk_free_mb`, `disk_total_mb`, `mem_available_mb` (`GlobalMemoryStatusEx`), `mem_total_mb`, `uptime_s` (`GetTickCount64`); no `load1` and no `updates` (nothing is faked, an unreadable value is left out); `units` is empty; the checks are the ones of `doctor` on a PC plus `reboot_required` (the two registry keys of a pending restart, opened read only) and `task`. A test builds a real frame and checks it against the rules Wave applies when it rebuilds a frame.
 
-Still exit code 4 on a Windows PC, said honestly: `server services` (what runs on a Linux server), `doctor --health` (a PC has no apt, RAID, SMART or open-port checks of the kind it asks), `setup` (the Linux server setup), `revoke --device` (an admin device of a Linux server) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, plain `doctor`, `connect`, `daemon`, `server logs` and `server updates` included.
+Still exit code 4 on a Windows PC, said honestly: `server services` (what runs on a Linux server), `doctor --health` (a PC has no apt, RAID, SMART or open-port checks of the kind it asks), `setup` (the Linux server setup), `revoke --device` (an admin device of a Linux server) and `agent-shell` (the forced command of the agent sshd of a Linux server: no meaning on a PC). A **Mac** is still gated for every one of them, and for `connect`, `daemon`, `server logs` and `server updates`; of these commands only plain `doctor` runs there.
 
 ### What works on a Windows PC
 
@@ -102,13 +138,13 @@ Still exit code 4 on a Windows PC, said honestly: `server services` (what runs o
 |---|---|
 | `stonewave connect` | works: signs in, enrols the PC with Wave, keeps the key for your account, starts the background task (no administrator rights) |
 | `stonewave status` | works: connected as ..., online since ..., last report |
-| `stonewave doctor` | works: the short list of checks of this PC |
+| `stonewave doctor` | works: the report of this PC |
 | `stonewave revoke` | works: disconnects the PC in one step, without internet |
 | `stonewave server logs` | works: reads the own files of the PC (see below) |
 | `stonewave server updates` | works: says whether Windows waits for a restart (see below) |
 | the menu | works: connect, check, state, updates, logs, disconnect |
 
-What stays Linux-only: `doctor --health`, `setup`, `agent-shell` and `revoke --device` (exit code 4 on a PC), the agent sshd, the agent user and everything that needs `sudo`. A **Mac** is gated for all of it.
+What stays Linux-only: `doctor --health`, `setup`, `agent-shell` and `revoke --device` (exit code 4 on a PC), the agent sshd, the agent user and everything that needs `sudo`. A **Mac** is gated for all of it but `doctor`.
 
 What is **not proven**: there has been no live Wave run with a Windows PC yet. Everything above is tested with made-up servers and with the real Windows functions on a Windows machine, not against the live Wave, and not through a logon, a restart or a longer time. Do not rely on it as the finished product until a first real run has been made.
 
@@ -175,7 +211,8 @@ Still English, on purpose:
 | systemd | not running |
 | OpenSSH | the server's sshd is older than 8.2 (warns when sshd is missing) |
 | Outbound | port 443 to the account service not reachable (only warns when an HTTPS proxy is set) |
-| Root, Clock, Disk, Firewall, Stonewave | only warn or inform |
+| Disk | less than 5 GB free on `/var` |
+| Root, Clock, Firewall, Restart, Stonewave | only warn or inform |
 
 ### doctor --health
 
@@ -357,7 +394,7 @@ With `sudo stonewave connect` that sign-in is the first step of the whole connec
 
 1. make the server's own Ed25519 key (it stays on the server, `/var/lib/stonewave/server.key`),
 2. register its public half with Wave at the relay (`--relay <url>` or `STONEWAVE_RELAY_URL`; https only, http only for this
-   machine), proving with a signature that the key is ours and for this sign-in only,
+   machine; the account of Stonewave goes with the relay of Stonewave only), proving with a signature that the key is ours and for this sign-in only,
 3. run the base setup (below), which starts the daemon,
 4. the daemon holds one **outbound** HTTPS line to Wave, reports health once a minute and hands byte streams to the agent SSH
    on `127.0.0.1:2222`. A new server starts with no rights for the agent. See [docs/relay-protocol.md](docs/relay-protocol.md).
@@ -384,7 +421,7 @@ stonewave agents               # the same menu, opened on the page of the coding
 stonewave --plain              # the start page as plain text, one screen, nothing is asked (scripts, agents)
 stonewave agents --plain       # the coding agents as plain text
 stonewave module list|check|plan   # template modules (read only; check and plan Linux only)
-stonewave server check|health|updates|logs|services|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check`, `server status`, `server revoke`, `server updates` and `server logs` on a Windows PC, which run)
+stonewave server check|health|updates|logs|services|status|setup|revoke   # other names for doctor, doctor --health, status, setup, revoke; updates and logs are new (read only); exit code 4 on a system that is not Linux (except `server check` on a Windows PC and a Mac, and `server status`, `server revoke`, `server updates` and `server logs` on a Windows PC, which run)
 stonewave agent station run --agent <name> --dry-run   # what a wake would run; starts nothing
 stonewave agent station run --agent <name>             # wake the agent when a person of the company mentions it
 ```
@@ -420,7 +457,8 @@ renewal token when Wave says it ran out, otherwise `stonewave login` again). It 
 Manager, macOS Keychain, the Secret Service on Linux; see [SECURITY.md](SECURITY.md)), never in a file, an environment variable, a log or any output.
 Where there is no keychain nothing is kept: `login` says so, and `whoami` and `company show` sign you in for that one call (on a terminal).
 `STONEWAVE_KEYCHAIN=off` does the same on purpose. What Wave refuses (not signed in any more, not a member) is one German sentence on stderr and exit code 1,
-never a code. `--account <url>` and `--wave <url>` (or `STONEWAVE_ACCOUNT_URL`, `STONEWAVE_WAVE_URL`) point to another account or Wave.
+never a code. `--account <url>` (or `STONEWAVE_ACCOUNT_URL`) points to another account; `--wave <url>` (or `STONEWAVE_WAVE_URL`) says where Wave is
+when the account does not. A kept sign-in is used at its own addresses only: naming another account or Wave is refused.
 
 `fleet` reads two routes of Wave, both with `GET` only: the agents (name, kind `wave`, `own` or `hosted`, the presence Wave computed, the last session, what it works on right now) and the open approvals (how many, their titles and the link into Wave). The CLI shows the presence as Wave delivers it. **Approvals are never decided here**: the link leads into Wave, where the card is. In the menu the page **Flotte** shows the same and reads it again every few seconds; Enter on an approval shows its link and opens it in the browser when it is Wave's own. A Wave server that does not have these routes yet answers with one sentence (`Die Flotte ist auf diesem Wave-Server noch nicht verfügbar.`), never a code. There is no emergency stop in the CLI yet.
 
@@ -446,7 +484,9 @@ after a long "not ready" it says plainly that Wave is waiting for an admin to ap
 service. Then, step by step and each one checking first:
 
 1. the key goes into `~/.config/wave/<agent>.key` (Windows `%LOCALAPPDATA%\wave\`, never the roaming profile: nothing secret may roam), the folder 0700, the file 0600 (Windows: only
-   your account, via `icacls`), written atomically, never through a link,
+   your account, via `icacls`), written atomically, never through a link. `<agent>` is the agent's short name in Wave; a short name is only unique inside one company,
+   so when another connection on this computer (another company, another Wave) already has it, the new one is called `<short name>-<company>`,
+   then numbered. `connect` says so, and `--agent` takes that name. Connecting the same company again keeps its name,
 2. Wave is added to the agent **without the key in its configuration**: Claude Code and Grok get the header
    `Authorization: Bearer ${WAVE_AGENT_KEY}` (the variable name is written out, not its value), Codex gets
    `bearer_token_env_var = "WAVE_AGENT_KEY"`; `stonewave agent run -- <command>` sets that variable for that one process,
@@ -461,6 +501,11 @@ service. Then, step by step and each one checking first:
 
 Without `--engine` it takes the one program it finds on the PATH (`claude`, `codex`, `grok`) and asks when there are several.
 A missing program stops the run before anything is written. What the person confirms on the page wins over `--engine`.
+Each program has one `wave` entry. One that is, or may be, another connected agent's for another Wave address is left as it is, and
+`connect` says so (exit code 1); `agent call` and `agent inbox` with `--agent` work for both. `agent run` starts nothing when the
+program's `wave` entry is for another address than the agent's own, and `agent status` and `stonewave doctor` say so. With
+`CLAUDE_CONFIG_DIR` set, Claude Code's entry is read from that folder. Only the user-wide entry is looked at, not one that a single
+folder brings along (`.mcp.json`, the local scope of Claude Code).
 
 **From a sandbox (two steps).** An agent that runs in somebody's cloud sees a command's output only when the command has
 ended, and often cannot change its own MCP settings. It connects in two steps and then talks to Wave from the shell:
@@ -473,6 +518,11 @@ stonewave agent inbox                                  # what is new, with the c
 stonewave agent call post '{"room_id":"...","body":"Hello"}'
 stonewave agent call                                   # every tool with its arguments
 ```
+
+The JSON of a call can also come from standard input or from a file, so that nothing has to be escaped for the shell:
+`stonewave agent call post -` reads it from standard input, `stonewave agent call post --file body.json` from that file (and from
+nothing else). Exactly one of the three; UTF-8 (a byte order mark is dropped), at most 1 MiB. In Windows PowerShell 5.1 use a file
+written with `-Encoding utf8`: what it pipes into a program loses letters such as umlauts.
 
 **With a link from Wave.** Where Wave shows one line with a link for the agent ("Connect device"), the agent asks with it and
 the person confirms in Wave; there is no code to type and no browser:
@@ -489,8 +539,8 @@ run out. The key lives next to it: use a folder that no repository, sync tool or
 defaults to `other` here and no wake service is set up: a sandbox is woken by its own platform, not by this program. Set
 `XDG_CONFIG_HOME` to a folder that survives between runs. A sandbox that only has `root` needs `--allow-root` on each command.
 
-**Addresses.** `--account <url>` / `STONEWAVE_ACCOUNT_URL` for the account; `--wave <url>` / `STONEWAVE_WAVE_URL` for Wave's API,
-else the account tells it. Both need https (http only for this machine). If no Wave address is known, `connect` stops before the key
+**Addresses.** `--account <url>` / `STONEWAVE_ACCOUNT_URL` for the account. Wave's API is the one the account names; `--wave <url>` /
+`STONEWAVE_WAVE_URL` say it where the account does not. The key goes to the address recorded then, and to no other. Both need https (http only for this machine). If no Wave address is known, `connect` stops before the key
 is asked for. While Wave is still setting up a new agent, `connect` waits (every 5 seconds, up to 10 minutes) and honours a
 `Retry-After`.
 
@@ -499,7 +549,9 @@ configuration, and every text shown passes a filter that cuts out anything shape
 extends it: `status` shows the date and warns 14 days before, and then you run `stonewave agent connect` again. `rotate` replaces a key
 you fear is exposed (a new key with the old one, **the same expiry**; the old one stops working) and restarts the wake service.
 `disconnect` revokes the key in Wave **first** (without a connection it refuses, unless `--keep-remote`; a 401 means it was
-already dead), then removes exactly what this tool made.
+already dead), then removes exactly what this tool made, including the files of the agent's station; the entry `wave` stays in the engine while
+another agent uses the same program. It refuses while that station runs. It deletes no file in the agent's working folder: it only offers to remove empty folders the station
+itself created (default No; kept with `--yes`), and names what stays, including Claude Code's history of it.
 
 **Files.** `~/.config/wave/<agent>.key`, `~/.config/wave/<agent>.json` (what was created, for `disconnect`; no key inside),
 `~/.config/wave/fleet-watch.mjs` and `~/.local/state/wave/<agent>.wake.log` (on Windows all of them are in `%LOCALAPPDATA%\wave\`), plus the engine's own
@@ -534,7 +586,7 @@ $env:WAVE_AGENT_KEY_FILE = 'C:\path\to\agent.key'
 node fleet-watch.mjs --check
 ```
 
-If `WAVE_AGENT_KEY` is nonempty, it takes precedence over the key file; unset it to use the file. HTTPS is required except for localhost. After a successful check, run `node fleet-watch.mjs` to poll and listen in the foreground if no service is already using that state; stop it with Ctrl+C. For a separate, one-time read use `node fleet-watch.mjs --once --from-start --state "./manual-state.json"` (choose a separate writable file for each agent). Without `--from-start`, a fresh state skips older items, including on the first `--once`. By default the script keeps its cursor in `~/.fleet-watch/<hash>.json` (one file per Wave address and agent ID, also under the user's home directory on Windows).
+A key that `agent connect` stored goes only to the address recorded then: the script looks for the record beside the key file, else in the folder `agent connect` writes to, and stops with a setup error when `WAVE_MCP_URL` names another address. If `WAVE_AGENT_KEY` is nonempty, it takes precedence over the key file; unset it to use the file. HTTPS is required except for localhost. After a successful check, run `node fleet-watch.mjs` to poll and listen in the foreground if no service is already using that state; stop it with Ctrl+C. For a separate, one-time read use `node fleet-watch.mjs --once --from-start --state "./manual-state.json"` (choose a separate writable file for each agent). Without `--from-start`, a fresh state skips older items, including on the first `--once`. By default the script keeps its cursor in `~/.fleet-watch/<hash>.json` (one file per Wave address and agent ID, also under the user's home directory on Windows).
 
 For troubleshooting, run `node fleet-watch.mjs --check` with the same environment and state path as the service: it reports setup, inbox access, live-line availability and state (including an access-based writability check, cursor and outage flag), without printing messages or keys or changing state; exit 0 means the checks passed (a disabled stream is fine), 1 means a check failed (including a missing live endpoint when enabled, although polling can still work), and 2 means invalid setup. Use a separate `--state` path for manual `--once` reads while the wake service runs: each state file has one writer, and parallel watchers can repeat entries; after a crash between printing and saving, an entry may also be repeated rather than lost.
 
@@ -668,8 +720,9 @@ by `scripts/cast2gif.py` with Pillow.
 |---|---|
 | `src/main.rs` | arguments, commands |
 | `src/actions.rs`, `src/no_input.rs` | `stonewave actions`: every action as data (areas, labels, commands, schemas, platforms, the people-only list); `--no-input` |
-| `src/doctor.rs` | the read-only checks (account and relay reachable) |
-| `src/pc_doctor.rs` | the checks of `doctor` on a Windows PC (and the few Windows calls they stand on) |
+| `src/checkup.rs` | `doctor`: the four groups, the sentences for what is wrong and what helps, the JSON and the screen |
+| `src/doctor.rs` | the read-only checks of a server, and how every check reads the machine |
+| `src/pc_doctor.rs` | the checks of a Windows PC (and the few Windows calls they stand on) |
 | `src/pc_service.rs`, `src/pc_health.rs` | the background part of a Windows PC: the scheduled task and its wrapper, the marker, the log; the health report of a PC |
 | `src/pc_logs.rs`, `src/pc_updates.rs` | `server logs` and `server updates` on a Windows PC: the own log files of the PC, and whether a restart is needed |
 | `src/health_checks.rs` | `doctor --health`: the health group, its severities, source duty and JSON schema |

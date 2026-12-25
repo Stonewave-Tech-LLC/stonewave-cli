@@ -303,9 +303,16 @@ pub fn read_account(
     dirs: &crate::agent::dirs::Dirs,
     lang: Lang,
 ) -> Result<AccountView, AccountErr> {
-    let account = Account::parse(crate::connect::DEFAULT_ACCOUNT).map_err(|_| AccountErr::Shape)?;
+    let named = std::env::var("STONEWAVE_ACCOUNT_URL")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let account_said = named.is_some();
+    let account =
+        Account::parse(&named.unwrap_or_else(|| crate::connect::DEFAULT_ACCOUNT.to_owned()))
+            .map_err(|e| AccountErr::Session(format!("Die Konto-Adresse geht nicht: {e}")))?;
     let opts = Opts {
         account,
+        account_said,
         wave: None,
         no_browser: true,
         env: crate::agent::connect_flow::real_env,

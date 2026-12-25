@@ -40,7 +40,8 @@ stonewave agent status --json --no-input
 - `server services` lists what runs on a Linux server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker) and says under `not_collected` what it could not read; it exits 4 on anything that is not a Linux server.
 - `module list|check|plan` read template modules (for example `web`, a Caddy web server): what the module sets up, whether each step is already in place (`ok`, `missing`, `differs`, `not_collected`) and a plan with a stable `plan_hash`. They only read. `module apply` and `module remove` change the machine (root, `--plan-hash` from `module plan`): they are for people, agent mode refuses them with exit 4, do not try them. `check` and `plan` exit 4 on anything that is not a Linux server.
 - `actions --json` has a `server_operations` list: the named operations the agent SSH of a server accepts (class, arguments, principals). Today only `health`, `services` and `logs` run; the others answer "not available in this build".
-- `status`, `doctor`, `server logs` and `update --check` read this computer. `status`, `doctor` and `server logs` exit 4 on a Mac (their own object with `"applicable": false`).
+- `status`, `doctor`, `server logs` and `update --check` read this computer. `status` and `server logs` exit 4 on a Mac (their own object with `"applicable": false`).
+- `doctor --json` checks this computer on Linux, Windows and a Mac: disk, restart, clock, connection, agent programs and connected Wave agents. Each `warn` or `fail` check has a `problem` and a `help` sentence; `"unknown": true` means it could not be found out. It repairs nothing.
 
 If you must never run as a person, pass `--agent NAME` or `--key-env NAME`. They fail when the key is missing. An empty `WAVE_AGENT_KEY` is not agent mode.
 

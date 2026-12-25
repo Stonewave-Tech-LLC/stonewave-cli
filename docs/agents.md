@@ -101,7 +101,8 @@ only when a person told you to.
 ## What only a person may do
 
 The table in `src/actions.rs` is the one list. A new action is for people only unless someone releases it on purpose. In agent mode the CLI
-checks the table before anything happens. A command that is not in the table is refused too.
+reads the command line with the same parser as the program itself. A command that is not in the table is refused, and so is a command line
+the program cannot read.
 
 The groups, in plain words:
 
@@ -371,8 +372,10 @@ Any other fault Wave reports is exit `1` with `"error": "wave_error"`. A key Wav
 
 ### Where Wave is
 
-`--wave URL` wins. Otherwise the address `agent connect` recorded for this agent. Otherwise `STONEWAVE_WAVE_URL`. The recorded address wins over the
-environment, so a variable cannot send your key somewhere else.
+A key that `agent connect` stored goes to the address recorded then, and to no other. `--wave URL` or `STONEWAVE_WAVE_URL` may name that address
+again; when one of them names another, one sentence says so and nothing is sent. An agent without a usable record on this computer sends nothing:
+connect it again. `agent run` checks `WAVE_MCP_URL`, which the program it starts inherits, in the same way. A key that was never connected here (a variable filled from a secret store) has no record: `--wave URL`, else `STONEWAVE_WAVE_URL`,
+says where Wave is.
 
 ## What the CLI will not do
 
@@ -402,7 +405,7 @@ stonewave agent status --json --no-input
 ```
 
 Each prints the schema named in `actions --json`. Where they run is in `platforms` of the table. `actions`, `update --check` and `agent status` run
-everywhere. `status`, `doctor`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
+everywhere. `doctor` runs on Linux, Windows and a Mac. `status`, `server updates` and `server logs` run on Linux and Windows and exit `4` with `"applicable": false` on a Mac.
 `doctor --health` and `server services` are Linux only: they exit `4` on Windows and on a Mac. `server services` says what runs on a server (Stalwart, nginx, Caddy, Kamal apps, Forgejo, PostgreSQL, Docker; schema `stonewave.services/1`, see [json.md](json.md)); what it cannot read without root or without access to Docker is listed under `not_collected`, never left out silently. Through the agent SSH the same report is the operation `services` of `agent-shell` (the exact word, no extra role, one audit line per call). The other named operations of `agent-shell` are described in "Named server operations" below. On Windows the other commands run with their own checks and exit `0` or `1`.
 See [json.md](json.md) for their fields and for the exit codes of each.
 

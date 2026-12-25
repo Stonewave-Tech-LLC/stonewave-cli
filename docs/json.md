@@ -15,7 +15,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
    `agent`, ...), `<n>` a whole number starting at 1.
 5. **An exit code that means something.** `0` when the command did its job and the report could be made. Say in the command's help what `1` means
    (a finding to act on, as `doctor --health` does for `high` and `critical`; or that the command itself failed). `2` is a wrong command line. `4` is "not for this
-   machine" (the server commands on a Windows PC or a Mac, except `doctor`, `status`, `connect`, `revoke`, `server logs` and `server updates` on a Windows PC, which run there; `doctor --health`, `setup`, `agent-shell` and `revoke --device` stay `4` there): the object then says `"applicable": false`, `"reason"`, `"os"` and a `"message"`; on Linux
+   machine" (the server commands on a Windows PC or a Mac, except `doctor` on both, and `status`, `connect`, `revoke`, `server logs` and `server updates` on a Windows PC, which run there; `doctor --health`, `setup`, `agent-shell` and `revoke --device` stay `4` there): the object then says `"applicable": false`, `"reason"`, `"os"` and a `"message"`; on Linux
    the server commands' objects say `"applicable": true`. `4` is also what an agent key gets for a command that is not for it (see "Agent mode" below): the object then says `"applicable": false` and a `"reason"`. A
    command never exits `0` after printing something that is not the object described here.
 6. **Breaking changes get a new number.** Adding a field is not breaking: readers must ignore fields they do not know. Removing or renaming a field,
@@ -54,7 +54,7 @@ release. This page is the rule for **every new** `--json` output, and says hones
 | `module remove <module> --json` | `stonewave.module_remove/1` | yes: as for `module apply` | `0` removed, or nothing to remove; `1` a step failed (what is left stays in the state file); `2`, `3`, `4` as for `module apply`, except that `--dry-run` needs root too (it has to read the state folder, which only root can enter) | yes |
 | `server logs --json` | `stonewave.logs/1` | yes (a person's own read; the agent's `agent-shell logs` and a Windows PC black out secrets) | `0` also when the journal may not be read (that is `readable: false` with a `reason`) or a PC has no log file yet; `2` is a wrong command line (or a service name a PC does not have); `4` on a Mac or any other machine that is not a Linux server or a Windows PC; on a Windows PC the same, with `"os": "windows"` added (see below) | yes |
 | `status --json` | `stonewave.status/1` | yes (`status_json.rs` tests it) | `0` whenever the report could be made, whatever the state; non-zero only when the command itself failed; on a Windows PC the same, with the state of the PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
-| `doctor --json` | `stonewave.doctor/1` | yes | `0` when no check failed, `1` otherwise; on a Windows PC the same, with the checks of a PC and `"os": "windows"` added (see below); `4` on a Mac or any other machine that is not a Linux server or a Windows PC (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
+| `doctor --json` | `stonewave.doctor/1` | yes | `0` when no check failed, `1` otherwise; on a Windows PC and a Mac the same, with their checks and `"os": "windows"` or `"macos"` added (see below); `4` on a machine that is none of the three (`{"applicable": false, "reason": "not_linux", ...}`, rule 5) | yes |
 | `agent status --json` | `stonewave.agent-status/1` | yes | always `0`; "not connected" is `"connected": false` with a `reason` | yes |
 | `actions --json` | `stonewave.actions/1` | yes: a static table, no machine data except the system's name | always `0`; `2` is a wrong command line (an unknown `--area`) | yes |
 | `update --check --json` | `stonewave.update/1` | yes | `0` up to date (also when this program is newer), `1` a newer release exists, `3` it could not be checked (the object says why: `checked: false`, `error`); `2` is a wrong command line | yes |
@@ -70,7 +70,24 @@ release. This page is the rule for **every new** `--json` output, and says hones
 
 `server updates --json` on a Windows PC (`src/pc_updates.rs`) is the same object, field by field where a field means the same (`schema` `stonewave.updates/1`, `applicable: true`, `stonewave`, `host`, `ts`, `installs_nothing: true`, `updates`, `reboot`, `findings`, `commands`, `highest`), plus `"os": "windows"`. What a PC does not have is said by rule 7: `updates` is `{"collection": "not_collected", "data": {}, "not_collected": [{"what": "windows_update", "reason": "...", "needs": null}]}` (English sentence: Windows Update looks after the updates; this program does not read what is pending). `reboot` is `{"collection": "collected", "data": {"required": true|false}, "not_collected": []}`, or `not_collected` with `data` `{}` when Windows did not say; `data` has no `packages` on a PC. `findings` holds one `reboot:required` (severity `medium`) when a restart is needed, else it is empty; `commands` is always `[]` (no command for an administrator is suggested). There is no `root` field on a PC. The exit code is `0` whenever the report could be made (a restart that is needed is a hint, not a failure); a Mac and any other system that is not Linux or Windows still exit `4`. A reader that handles both systems branches on `os` (absent on Linux). The same bytes come out in German and in English.
 
-`doctor --json` on a Windows PC (`src/pc_doctor.rs`) is the object of the Linux doctor, field for field (`host`, `passed`, `checks` as a list of `id`, `level` and `detail`, `applicable: true`), plus `"os": "windows"`. The checks are `os`, `arch`, `curl`, `outbound`, `disk`, `connected` and `task` (the background task of the PC; a PC has no `root`, `systemd`, `openssh`, `clock`, `firewall` or `existing`). `level` is `ok`, `warn`, `fail` or `info`; `passed` is false and the exit code is `1` only when a check is `fail`. `detail` is English in both languages, and the object carries no secrets and no path of the user's profile. On Linux the object is unchanged and has no `os` field. On a Mac the command still exits `4`.
+`doctor --json` (`src/checkup.rs`) is one object on a Linux server, a Windows PC and a Mac: `schema`, `host`, `passed`, `checks`, `applicable: true`, plus `"os": "windows"` or `"macos"` (a Linux object has no `os` field). `passed` is false and the exit code is `1` only when a check is `fail`. Every check has `id`, `level` (`ok`, `warn`, `fail` or `info`) and `detail` (one short English text, in both languages), as before, and:
+
+| field | meaning |
+|---|---|
+| `group` | `machine`, `connection`, `agents` or `cli`; the checks come in that order |
+| `unknown` | `true` when it could not be found out; such a check is never `ok`. Absent otherwise |
+| `code` | a stable name for what was found, for example `disk_low` or `agent_key_refused` (not on every check) |
+| `problem`, `help` | only on `warn` and `fail`: one English sentence each, what is wrong and what helps (`agent_program_missing` says what is wrong in two short ones) |
+| `facts` | the values behind `code`, for example `{"free_mb": 22528, "total_mb": 953000, "volume": "C:"}`. Absent when there are none |
+
+Look a check up by its `id`, not by its place in the list; new checks may be added. The ids:
+
+- **machine**: `os`, `arch`, `disk`, `reboot_required`, `clock`; on a PC also `curl`; on a server also `root`, `systemd`, `openssh`, `firewall`. `disk` is `fail` below 5 GB free, `warn` below 10 % of the volume or 50 GB (whichever is smaller).
+- **connection**: `outbound`, `account` (the Stonewave sign-in; no names), `wave`; on a PC also `connected` and `task` (the background task of the PC).
+- **agents**: `agent_claude_code`, `agent_codex`, `agent_grok` (`facts`: `program`, `installed`, `signed_in` as `true`, `false` or `null` for unknown, `connected` with the names of the connected agents), one `wave_agent:<name>` per connected agent (`facts`: `agent`, `engine`, `key` (`accepted`, `refused`, `missing`, `unreadable`, `unknown`), `days_left`, `wake_service`, `last_wake_age_s` or `null`, `program_missing` (the agent's engine, `node` for the program of its wake service, or `null`), `program_unknown` and `wakes_by_itself` as `true` or `false`), or one `wave_agents` when there is none or they cannot be looked at.
+- **cli**: `cli_version`, `cli_path`; on a server also `existing`.
+
+The object carries no secrets and no path of the user's profile.
 
 `status --json` on a Windows PC (`src/pc_status.rs`) is the object of the Linux status, field by field where a field means the same: `applicable: true`, `stonewave`, `ts`, `readable`, `set_up` (the PC is connected: `server.json` is there), `connected` (the line is up **and** the background part reported lately), `access_revoked` (Wave cut the PC off), `server` (`name`, `company`), `line` (`state`, `detail`, `ts`, `age_s`, as the daemon wrote them; after `stonewave revoke` on the PC `state` is `stopped` and `reason` is `revoked_local`, and `access_revoked` is `true`: the user ended the line, Wave did not), `daemon` (the background task in the words of `systemctl is-active`: `active`, `inactive`, `missing`, `unknown`; `null` when the PC is not connected) and `health` (rebuilt field by field, as on Linux), plus `"os": "windows"` and `task` (`{"name": "Stonewave-PC", "state": "running|not_running|missing|unknown"}`). **A reader that handles both systems must branch on `os` (absent on Linux, `"windows"` on a PC) or on `agent_ssh.collected` (absent on Linux, `false` on a PC)** before it reads `agent_ssh`. What a PC does not have is said by rule 7, never faked: `agent_ssh` and `trusted_devices` are `{"collected": false, "reason": "..."}` (English sentence). On Linux the number of trusted admin devices is `agent_ssh.trusted_devices` (inside `agent_ssh`); on a PC `trusted_devices` is a field of its own at the top level, and it only says "not collected" (it is never `0`). **`daemon` and `task`:** on a PC `daemon` is derived from `task.state` (`running` is `active`, `not_running` is `inactive`) so that the field of the Linux object is not missing, but the two are not the same thing as on Linux: `connected` can be `true` while `daemon` is `"missing"` (the task was deleted while the background part still runs until you sign out). **`task.state` is the exact truth on a PC;** read it, not `daemon`. `connected` itself rests on what the background part wrote lately (at most 150 seconds ago), and the metrics `load1` and `updates` of `health` are `null`. `line.detail` and the checks' `detail` are English as the daemon wrote them in both languages; the German of the screen is not in the JSON. No key, no token, no path of the profile. On Linux the object is unchanged and has no `os` field. `status` has `"schema": "stonewave.status/1"` on every system, the Windows object too. On a Mac the command still exits `4`.
 
@@ -247,7 +264,7 @@ Each of the three carries a `schema` field. Adding it was not breaking (rule 6):
 
 - `status --json`: `stonewave.status/1`, on a Linux server and, with `"os": "windows"`, on a PC. The object of a machine where the command is not for
   (exit `4`) carries the same `schema`.
-- `doctor --json` (and `server check --json`): `stonewave.doctor/1`, on a Linux server and on a PC. This is not the health report:
+- `doctor --json` (and `server check --json`): `stonewave.doctor/1`, on a Linux server, a Windows PC and a Mac. This is not the health report:
   `doctor --health --json` (and `server health --json`) is `stonewave.health/1`, a different object with its own exit codes. The two never share a schema name.
 - `agent status --json`: `stonewave.agent-status/1`, connected or not.
 
@@ -366,7 +383,7 @@ agent mode, with exit code `4` and one sentence ("Das darf nur ein Mensch." / "O
 {"schema": "stonewave.error/1", "error": "not_allowed", "reason": "human_only", "applicable": false, "action": "account.logout", "group": "sign_in_security", "as": "agent", "message": "Only a person may do this."}
 ```
 
-`action` is the id in the list (`null` for a command that is not in the list at all: an unknown or unlisted command is never released by accident), `group`
+`action` is the id in the list (`null` for a command that is not in the list at all, and for a command line the program cannot read: an unknown or unlisted command is never released by accident), `group`
 the group of `human_only_groups` (or `not_released`). The `message` is English in both languages (rule 9). The three commands that read with a
 person's sign-in in the list (`whoami`, `company show`, `fleet`) are the exception: in agent mode they read with the agent's own key as above.
 
@@ -375,8 +392,9 @@ answer with exit code `4`, one sentence ("Persönliche Agenten können die CLI n
 can use the CLI once Wave limits them to their owner's rights.") and, with `--json`, `{"schema": "stonewave.error/1", "error": "not_allowed", "reason":
 "personal_agent" | "owner_unknown", "applicable": false, "as": "agent", "message": ...}`. Nothing else is asked of Wave after that.
 
-Where Wave is: `--wave <url>` when given (it wins over everything), else the address `agent connect` recorded for this agent, else `STONEWAVE_WAVE_URL`.
-The recorded address wins over the environment, so a variable cannot send the key somewhere else.
+Where Wave is: the address `agent connect` recorded for this agent. `--wave <url>` or `STONEWAVE_WAVE_URL` may name it again; when one of them names
+another, nothing is sent (exit `1`, one sentence). Only for a key that was never connected on this computer do `--wave <url>`, else
+`STONEWAVE_WAVE_URL`, say where Wave is.
 
 `stonewave actions --json` still lists the person's schemas for `whoami` and `fleet` (`/1`); with an agent key the same commands answer `/2`. A reader
 that must handle both branches on `schema`.

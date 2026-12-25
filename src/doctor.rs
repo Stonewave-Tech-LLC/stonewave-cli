@@ -1,4 +1,5 @@
-//! `stonewave doctor`: can this server be connected?
+//! The checks of `stonewave doctor` for a server (can it be connected?), and how every check reads the machine. The same list is the
+//! precheck of `setup` and the health report of a server; `checkup.rs` puts it into the report of `doctor`.
 //!
 //! Read only. It reads files under `/etc`, `/proc` and `/run`, runs a few
 //! commands that only report (`uname -m`, `sshd -V`, `timedatectl show`,
@@ -13,11 +14,6 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
-
-use crate::lang::Lang;
-use crate::style::{ColorMode, pal};
-use crate::term::{Result, Term, json_escape};
-use crate::ui::{DETAIL, INDENT, pulse_dot};
 
 /// Host the daemon will talk to; doctor only checks that port 443 answers.
 pub const OUTBOUND_HOST: &str = "account.stonewavetech.com";
@@ -41,19 +37,8 @@ pub enum Level {
     Info,
 }
 
-impl Level {
-    fn as_str(self) -> &'static str {
-        match self {
-            Level::Ok => "ok",
-            Level::Warn => "warn",
-            Level::Fail => "fail",
-            Level::Info => "info",
-        }
-    }
-}
-
 /// One check and what it found. `label` and `detail` are the English words (they are what `--json` and the setup show, in every
-/// language); `label_de` and `detail_de` say the same for the German text of `stonewave doctor`.
+/// language); `label_de` and `detail_de` say the same for the German text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub id: &'static str,
@@ -62,16 +47,6 @@ pub struct Check {
     pub level: Level,
     pub detail: String,
     pub detail_de: String,
-}
-
-impl Check {
-    fn label_in(&self, lang: Lang) -> &str {
-        lang.pick(self.label_de, self.label)
-    }
-
-    fn detail_in(&self, lang: Lang) -> &str {
-        lang.pick(&self.detail_de, &self.detail)
-    }
 }
 
 /// What [`Probe::presence`] found out about a path.
@@ -176,6 +151,10 @@ pub trait Probe: Sync {
     /// The time now, in seconds since 1970.
     fn now_secs(&self) -> u64 {
         crate::daemon::now_secs()
+    }
+    /// The time the service at `url` says it is, in seconds since 1970; `None` when it did not say.
+    fn server_time(&self, _url: &str) -> Option<i64> {
+        None
     }
 }
 
@@ -284,6 +263,10 @@ impl Probe for System {
 
     fn reboot_pending(&self) -> Option<bool> {
         crate::pc_doctor::sys::reboot_pending()
+    }
+
+    fn server_time(&self, url: &str) -> Option<i64> {
+        crate::checkup::server_time(url)
     }
 }
 
@@ -437,10 +420,23 @@ fn spawn_and_wait(
     if clean {
         command.env_clear().env("LANG", "C");
     }
-    let mut child = command
+    command
         .args(args)
         .env("LC_ALL", "C")
-        .envs(env.iter().copied())
+        .envs(env.iter().copied());
+    output_within(command, timeout, false)
+}
+
+/// Runs a prepared command without input; it is killed when `timeout` is up (then the result is `None`). `tree`: it may be a script that
+/// starts the real program (the `.cmd` of an agent on Windows), so that everything it started is ended with it. No window is opened.
+pub(crate) fn output_within(mut command: Command, timeout: Duration, tree: bool) -> Option<Ran> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -457,6 +453,9 @@ fn spawn_and_wait(
             }
             _ => {
                 // The readers end when the pipes close; they are left to finish on their own.
+                if tree {
+                    end_tree(child.id());
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -469,6 +468,23 @@ fn spawn_and_wait(
         stdout: out.finish(deadline),
         stderr: err.finish(deadline),
     })
+}
+
+/// Ends the processes a child of ours has started, by the child's id (on Windows ending a script leaves its program running).
+fn end_tree(pid: u32) {
+    #[cfg(windows)]
+    if let Some(dir) = crate::update::system_directory() {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new(dir.join("taskkill.exe"))
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
 }
 
 // ---------------------------------------------------------------- parsers
@@ -723,6 +739,7 @@ fn outbound(p: &dyn Probe) -> Finding {
 pub(crate) enum Who {
     Server,
     Pc,
+    Mac,
 }
 
 /// The outbound check. `relay` is where the daemon of this server connects; `None` on a PC that is not connected yet: then only the account
@@ -738,6 +755,14 @@ pub(crate) fn outbound_to(p: &dyn Probe, relay: Option<(String, u16)>, who: Who)
             "der Stonewave-Dienst muss ihn nutzen",
             "the daemon only connects outbound",
             "der Stonewave-Dienst baut die Verbindung nur nach außen auf",
+        ),
+        Who::Mac => (
+            "agents on this Mac need it",
+            "die Agenten auf diesem Mac brauchen es",
+            "agents on this Mac must use it",
+            "die Agenten auf diesem Mac müssen ihn nutzen",
+            "this Mac only connects outbound",
+            "dieser Mac baut die Verbindung nur nach außen auf",
         ),
         Who::Pc => (
             "the background part of this PC needs it",
@@ -1094,288 +1119,16 @@ fn outbound_de(en: &str) -> Option<String> {
 }
 
 /// Whether setup could go ahead: no check failed.
+#[cfg(test)]
 pub fn passed(checks: &[Check]) -> bool {
     checks.iter().all(|c| c.level != Level::Fail)
 }
 
-// ---------------------------------------------------------------- output
+// ---------------------------------------------------------------- schema
 
-fn icon(m: ColorMode, level: Level) -> String {
-    match level {
-        Level::Ok => m.fg_bold(pal::GREEN, "✓"),
-        Level::Warn => m.fg_bold(pal::AMBER, "◆"),
-        Level::Fail => m.fg_bold(pal::RED, "✗"),
-        Level::Info => m.fg(pal::GREY, "·"),
-    }
-}
-
-fn pad(label: &str, label_w: usize) -> String {
-    " ".repeat(label_w.saturating_sub(label.chars().count()) + 2)
-}
-
-fn row(m: ColorMode, c: &Check, label_w: usize, lang: Lang) -> String {
-    let text = c.detail_in(lang);
-    let detail = match c.level {
-        Level::Fail => m.fg(pal::RED, text),
-        Level::Warn => m.fg(pal::AMBER, text),
-        _ => m.fg(pal::GREY, text),
-    };
-    let label = c.label_in(lang);
-    format!(
-        "{DETAIL}{} {label}{}{detail}",
-        icon(m, c.level),
-        pad(label, label_w)
-    )
-}
-
-fn running_row(m: ColorMode, label: &str, label_w: usize, t: f32, lang: Lang) -> String {
-    format!(
-        "{DETAIL}{} {}{}{}",
-        pulse_dot(m, t),
-        m.bold(label),
-        pad(label, label_w),
-        m.fg(pal::CYAN, lang.pick("prüft", "checking"))
-    )
-}
-
-fn waiting_row(m: ColorMode, label: &str) -> String {
-    format!("{DETAIL}{} {}", m.fg(pal::DIM, "○"), m.fg(pal::DIM, label))
-}
-
-/// Machine-readable result for agents: one JSON object.
-pub fn to_json(host: &str, checks: &[Check]) -> String {
-    json_with(host, checks, "")
-}
-
-/// The JSON of the PC checks: the same object as [`to_json`] (same fields, in the same order), with `"os":"windows"` after `applicable`.
-pub fn to_json_pc(host: &str, checks: &[Check]) -> String {
-    json_with(host, checks, r#","os":"windows""#)
-}
-
-/// The schema name of `doctor --json` (`doctor --health --json` is `stonewave.health/1`, a different report).
+/// The schema name of `doctor --json` (`doctor --health --json` is `stonewave.health/1`, a different report). The report itself (its
+/// screen and its JSON) is made in `checkup.rs`.
 pub const SCHEMA: &str = "stonewave.doctor/1";
-
-fn json_with(host: &str, checks: &[Check], tail: &str) -> String {
-    let items: Vec<String> = checks
-        .iter()
-        .map(|c| {
-            format!(
-                r#"{{"id":"{}","level":"{}","detail":"{}"}}"#,
-                c.id,
-                c.level.as_str(),
-                json_escape(&c.detail)
-            )
-        })
-        .collect();
-    format!(
-        r#"{{"schema":"{SCHEMA}","host":"{}","passed":{},"checks":[{}],"applicable":true{tail}}}"#,
-        json_escape(host),
-        passed(checks),
-        items.join(",")
-    )
-}
-
-/// Which list of checks a screen shows: those of a Linux server, or those of a Windows PC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Server,
-    Pc,
-}
-
-impl Kind {
-    /// The list for this system: the PC checks on Windows, else the checks of a server.
-    pub fn of(os: &crate::platform::Os) -> Kind {
-        if crate::platform::has_pc_doctor(os) {
-            Kind::Pc
-        } else {
-            Kind::Server
-        }
-    }
-
-    pub(crate) fn defs(self) -> &'static [Def] {
-        match self {
-            Kind::Server => &CHECKS,
-            Kind::Pc => &crate::pc_doctor::PC_CHECKS,
-        }
-    }
-
-    /// The JSON of finished checks.
-    pub fn json(self, host: &str, checks: &[Check]) -> String {
-        match self {
-            Kind::Server => to_json(host, checks),
-            Kind::Pc => to_json_pc(host, checks),
-        }
-    }
-}
-
-/// Runs the checks one after another and shows them as they finish.
-///
-/// Each check runs on its own detached thread, so the screen keeps moving
-/// while one waits and Ctrl-C stops at once (a check still running is simply
-/// left behind when the program ends).
-pub fn show(
-    term: &mut Term,
-    host: &str,
-    p: &'static dyn Probe,
-    lang: Lang,
-    kind: Kind,
-) -> Result<Vec<Check>> {
-    let m = term.mode();
-    let defs = kind.defs();
-    let label_w = label_width(defs, lang);
-    term.blank();
-    for l in head_lines(m, host, lang, kind) {
-        term.line(&l);
-    }
-    term.blank();
-
-    let mut done: Vec<Check> = Vec::with_capacity(defs.len());
-    if !term.caps.live {
-        for c in run_defs(p, defs) {
-            term.line(&row(m, &c, label_w, lang));
-            done.push(c);
-        }
-        term.flush()?;
-        return Ok(done);
-    }
-
-    term.hide_cursor();
-    let mark = term.mark();
-    let t0 = Instant::now();
-    for (i, &(id, label, label_de, f)) in defs.iter().enumerate() {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f(p));
-        });
-        let finding = loop {
-            let t = if term.caps.animate {
-                t0.elapsed().as_secs_f32()
-            } else {
-                0.0
-            };
-            let mut lines: Vec<String> = done.iter().map(|c| row(m, c, label_w, lang)).collect();
-            lines.push(running_row(m, lang.pick(label_de, label), label_w, t, lang));
-            lines.extend(
-                defs[i + 1..]
-                    .iter()
-                    .map(|&(_, l, l_de, _)| waiting_row(m, lang.pick(l_de, l))),
-            );
-            term.repaint(mark, &lines);
-            match rx.try_recv() {
-                Ok(finding) => break finding,
-                // A check that panicked counts as unknown instead of taking the screen down.
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    break found(Level::Warn, "check crashed", "Prüfung abgestürzt");
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            term.wait(Duration::from_millis(40))?;
-        };
-        done.push(to_check(id, label, label_de, finding));
-    }
-    let lines: Vec<String> = done.iter().map(|c| row(m, c, label_w, lang)).collect();
-    term.repaint(mark, &lines);
-    term.flush()?;
-    Ok(done)
-}
-
-/// The widest label, so the details line up.
-fn label_width(defs: &[Def], lang: Lang) -> usize {
-    defs.iter()
-        .map(|&(_, l, l_de, _)| lang.pick(l_de, l).chars().count())
-        .max()
-        .unwrap_or(0)
-}
-
-/// The heading of the screen and its promise.
-fn head_lines(m: ColorMode, host: &str, lang: Lang, kind: Kind) -> [String; 2] {
-    let title = match (kind, lang) {
-        (Kind::Server, Lang::De) => format!("Prüfe {host}"),
-        (Kind::Server, Lang::En) => format!("Checking {host}"),
-        // the machine's name is in the banner above; this says which kind of machine the list is for
-        (Kind::Pc, Lang::De) => "Dieser Rechner · Windows-PC".to_owned(),
-        (Kind::Pc, Lang::En) => "This computer · Windows PC".to_owned(),
-    };
-    [
-        format!("{INDENT}{} {}", m.fg(pal::CYAN, "●"), m.bold(&title)),
-        format!(
-            "{DETAIL}{}",
-            m.fg(
-                pal::GREY,
-                lang.pick(
-                    "Nur lesen: Auf diesem Computer wird nichts geändert.",
-                    "Read only: nothing on this machine is changed."
-                )
-            )
-        ),
-    ]
-}
-
-/// The closing line: what the result means.
-fn verdict_line(m: ColorMode, checks: &[Check], lang: Lang, kind: Kind) -> String {
-    let fails = checks.iter().filter(|c| c.level == Level::Fail).count();
-    let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
-    if fails == 0 {
-        let extra = match (warns, lang) {
-            (0, _) => String::new(),
-            (n, Lang::De) => format!(" · {n} zum Ansehen"),
-            (n, Lang::En) => format!(" · {n} to look at"),
-        };
-        format!(
-            "{INDENT}{} {}{}",
-            m.fg_bold(pal::GREEN, "✓"),
-            m.bold(match kind {
-                Kind::Server => lang.pick("Bereit zum Verbinden", "Ready to connect"),
-                Kind::Pc => lang.pick("Alles in Ordnung", "All good"),
-            }),
-            m.fg(pal::GREY, &extra)
-        )
-    } else {
-        let text = match (fails, lang) {
-            (1, Lang::De) => "Nicht bereit · 1 Prüfung fehlgeschlagen".to_owned(),
-            (n, Lang::De) => format!("Nicht bereit · {n} Prüfungen fehlgeschlagen"),
-            (1, Lang::En) => "Not ready · 1 check failed".to_owned(),
-            (n, Lang::En) => format!("Not ready · {n} checks failed"),
-        };
-        format!("{INDENT}{} {}", m.fg_bold(pal::RED, "✗"), m.bold(&text))
-    }
-}
-
-/// The closing lines: what the result means.
-pub fn verdict(term: &mut Term, checks: &[Check], lang: Lang, kind: Kind) -> Result<()> {
-    let m = term.mode();
-    term.blank();
-    term.line(&verdict_line(m, checks, lang, kind));
-    term.flush()?;
-    Ok(())
-}
-
-/// The whole text of `stonewave doctor` for finished checks, without colour: what the screen shows at the end (not the banner above it).
-#[cfg(test)]
-fn plain_screen(host: &str, checks: &[Check], lang: Lang) -> String {
-    plain_screen_kind(host, checks, lang, Kind::Server)
-}
-
-#[cfg(test)]
-pub(crate) fn plain_screen_kind(host: &str, checks: &[Check], lang: Lang, kind: Kind) -> String {
-    let m = ColorMode::None;
-    let label_w = label_width(kind.defs(), lang);
-    let mut out = String::new();
-    out.push('\n');
-    for l in head_lines(m, host, lang, kind) {
-        out.push_str(&l);
-        out.push('\n');
-    }
-    out.push('\n');
-    for c in checks {
-        out.push_str(&row(m, c, label_w, lang));
-        out.push('\n');
-    }
-    out.push('\n');
-    out.push_str(&verdict_line(m, checks, lang, kind));
-    out.push('\n');
-    out
-}
 
 #[cfg(test)]
 mod tests {
@@ -1625,29 +1378,6 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_is_the_same_for_a_server_and_a_pc_and_not_the_health_schema() {
-        let checks = run_all(&good_server());
-        for j in [to_json("h", &checks), to_json_pc("h", &checks)] {
-            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
-            assert_eq!(v["schema"], "stonewave.doctor/1");
-        }
-        assert_eq!(SCHEMA, "stonewave.doctor/1");
-        assert_ne!(SCHEMA, crate::health_checks::SCHEMA);
-    }
-
-    #[test]
-    fn json_is_one_object() {
-        let checks = run_all(&good_server());
-        let j = to_json("srv \"1\"", &checks);
-        assert!(
-            j.starts_with(r#"{"schema":"stonewave.doctor/1","host":"srv \"1\"","passed":true,"checks":[{"id":"os","level":"ok""#),
-            "{j}"
-        );
-        assert_eq!(j.matches(r#""id":"#).count(), CHECKS.len());
-        assert!(j.ends_with(r#""applicable":true}"#), "{j}");
-    }
-
-    #[test]
     fn host_and_port_of_the_relay_address() {
         assert_eq!(
             host_port("https://relay.example"),
@@ -1662,24 +1392,6 @@ mod tests {
             ("relay.example".to_owned(), 8443)
         );
     }
-
-    /// Words that mark an English sentence; none of them may appear in the German screen.
-    const ENGLISH: [&str; 14] = [
-        "not ",
-        " free",
-        "unknown",
-        "needs",
-        "synchronized",
-        "running",
-        "reachable",
-        "checks failed",
-        "Read only",
-        "Checking",
-        "setup would",
-        "certificates",
-        "proxy is set",
-        "daemon",
-    ];
 
     /// The servers whose screens are compared: a good one, a failing one, one with soft problems, and one behind a proxy.
     fn servers() -> Vec<Fake> {
@@ -1721,100 +1433,6 @@ PRETTY_NAME=\"Fedora 41\"
 ",
         );
         vec![good_server(), failing, soft, proxy, tiny, Fake::default()]
-    }
-
-    #[test]
-    fn the_screen_is_german_by_default_and_english_on_request() {
-        for (n, s) in servers().iter().enumerate() {
-            let checks = run_all(s);
-            let de = plain_screen("web-01", &checks, Lang::De);
-            let en = plain_screen("web-01", &checks, Lang::En);
-            for bad in ENGLISH {
-                assert!(
-                    !de.contains(bad),
-                    "server {n}: `{bad}` in the German screen
-{de}"
-                );
-            }
-            assert!(
-                de.contains("Prüfe web-01") && de.contains("Nur lesen: Auf diesem Computer"),
-                "{de}"
-            );
-            assert!(
-                en.contains("Checking web-01") && en.contains("Read only: nothing on this machine"),
-                "{en}"
-            );
-            // one line per check in both, and the German one is not the English one
-            assert_eq!(de.lines().count(), en.lines().count());
-            assert_ne!(de, en);
-            if n == 0 {
-                println!(
-                    "--- doctor, de
-{de}--- doctor, en
-{en}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_verdict_names_what_it_means_in_both_languages() {
-        let m = ColorMode::None;
-        let good = run_all(&good_server());
-        assert_eq!(
-            verdict_line(m, &good, Lang::De, Kind::Server).trim(),
-            "✓ Bereit zum Verbinden"
-        );
-        assert_eq!(
-            verdict_line(m, &good, Lang::En, Kind::Server).trim(),
-            "✓ Ready to connect"
-        );
-        let soft = run_all(&servers()[2]);
-        assert_eq!(
-            verdict_line(m, &soft, Lang::De, Kind::Server).trim(),
-            "✓ Bereit zum Verbinden · 4 zum Ansehen"
-        );
-        assert_eq!(
-            verdict_line(m, &soft, Lang::En, Kind::Server).trim(),
-            "✓ Ready to connect · 4 to look at"
-        );
-        let failing = run_all(&servers()[1]);
-        assert_eq!(
-            verdict_line(m, &failing, Lang::De, Kind::Server).trim(),
-            "✗ Nicht bereit · 4 Prüfungen fehlgeschlagen"
-        );
-        assert_eq!(
-            verdict_line(m, &failing, Lang::En, Kind::Server).trim(),
-            "✗ Not ready · 4 checks failed"
-        );
-        let mut one = good_server();
-        one.files.remove("/run/systemd/system");
-        let one = run_all(&one);
-        assert_eq!(
-            verdict_line(m, &one, Lang::De, Kind::Server).trim(),
-            "✗ Nicht bereit · 1 Prüfung fehlgeschlagen"
-        );
-        assert_eq!(
-            verdict_line(m, &one, Lang::En, Kind::Server).trim(),
-            "✗ Not ready · 1 check failed"
-        );
-    }
-
-    #[test]
-    fn the_json_is_the_same_whatever_the_screen_says() {
-        // the English `detail` stays what it was; the German words are other fields that the JSON does not carry
-        for s in servers() {
-            let checks = run_all(&s);
-            let j = to_json("h", &checks);
-            assert!(
-                !j.contains("Prüf") && !j.contains("läuft") && !j.contains("frei"),
-                "{j}"
-            );
-            for c in &checks {
-                assert!(j.contains(&json_escape(&c.detail)));
-                assert_ne!(c.detail_de, "", "{}", c.id);
-            }
-        }
     }
 
     #[test]
@@ -2013,6 +1631,36 @@ PRETTY_NAME=\"Fedora 41\"
         // a sentence from the future is not guessed at
         assert_eq!(detail_de("disk", "only 2 GB left"), None);
         assert_eq!(detail_de("nothing", "running"), None);
+    }
+
+    #[test]
+    fn every_yellow_or_red_sentence_of_this_file_has_its_problem_and_help() {
+        let mut probes: Vec<Box<dyn Probe>> = servers()
+            .into_iter()
+            .map(|s| Box::new(s) as Box<dyn Probe>)
+            .collect();
+        for (account, relay, proxy) in [
+            (None, Some("timed out"), false),
+            (Some("timed out"), None, false),
+            (Some("timed out"), None, true),
+        ] {
+            probes.push(Box::new(Net {
+                account,
+                relay,
+                proxy,
+            }));
+        }
+        for p in &probes {
+            for c in run_all(p.as_ref()) {
+                if matches!(c.level, Level::Warn | Level::Fail) {
+                    let id = c.id;
+                    let detail = c.detail.clone();
+                    let item = crate::checkup::from_check(crate::checkup::Group::Machine, c);
+                    // the old disk row is replaced by the report's own
+                    assert!(id == "disk" || item.advice.is_some(), "{id}: {detail}");
+                }
+            }
+        }
     }
 
     #[test]

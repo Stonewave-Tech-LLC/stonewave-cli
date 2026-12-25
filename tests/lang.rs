@@ -8,18 +8,9 @@ use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
     let mut c = common::stonewave();
-    // on a Windows PC `status`, `server logs` and `server updates` read the files of the PC: here a profile folder with nothing in it,
-    // whatever PC the test runs on
-    if cfg!(windows)
-        && ["status", "logs", "updates"]
-            .iter()
-            .any(|w| args.contains(w))
-    {
-        c.env(
-            "LOCALAPPDATA",
-            std::env::temp_dir().join("stonewave-test-no-pc-here"),
-        );
-    }
+    // `doctor`, `status`, `server logs` and `server updates` read the files of the computer: here one with nothing on it, whatever computer
+    // the test runs on
+    let _computer = common::alone(&mut c);
     c.args(args)
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")

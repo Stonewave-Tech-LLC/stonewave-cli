@@ -773,6 +773,35 @@ fn disconnecting_signs_off_first_and_only_then_forgets_the_rest() {
     assert!(r.screen().contains("nicht gelungen"));
 }
 
+#[test]
+fn disconnecting_an_agent_with_a_service_stops_the_station_first() {
+    for (active, code) in [(true, 0), (true, 1), (false, 1)] {
+        let mut a = with_profile(row("claude"));
+        a.service = ServiceState::Installed { active };
+        let mut s = snap();
+        s.agents = vec![a.clone()];
+        let mut r = Rig::with(s);
+        r.world.interactive_code = code;
+        open_action(&mut r, &a, AgentAction::Disconnect);
+        r.keys(&[Key::Down, Key::Enter]);
+        let mut expected = vec![
+            "service stop claude",
+            "interactive agent disconnect --agent claude --yes",
+        ];
+        if code == 0 {
+            expected.push("forget claude");
+            assert!(r.screen().contains("getrennt"), "{}", r.screen());
+        } else {
+            // a service that was running runs again when the disconnect failed
+            if active {
+                expected.push("service start claude");
+            }
+            assert!(r.screen().contains("nicht gelungen"), "{}", r.screen());
+        }
+        assert_eq!(r.calls(), expected, "active={active} code={code}");
+    }
+}
+
 // ------------------------------------------------------------------ "Agent hinzufügen"
 
 fn add(r: &mut Rig) -> &Add {
@@ -1207,8 +1236,8 @@ fn the_station_with_the_usual_settings_takes_one_screen_and_one_enter() {
     // the preview ran, was clean, was saved, and the next question is the service (default Nein)
     let calls = r.calls();
     assert!(
-        calls[2].starts_with("capture agent station run --agent ops-bot --wave https://wave.test --workdir /home/person/wave-agents/ops-bot --rooms room-1,room-2,room-3 --claude /usr/bin/claude --dry-run"),
-        "{calls:?}"
+        calls[2].starts_with("capture agent station run --agent ops-bot --wave https://wave.test --workdir /home/person/wave-agents/ops-bot --claude /usr/bin/claude --dry-run"),
+        "all rooms chosen is no restriction: {calls:?}"
     );
     assert_eq!(calls[3], "save ops-bot");
     assert_eq!(r.wizard().step, Step::Service);
@@ -1291,10 +1320,9 @@ fn every_part_of_the_defaults_can_be_changed_and_the_screen_comes_back() {
     let saved = r.world.profiles.last().unwrap();
     assert_eq!(saved.workdir, "/srv/agents/ops");
     assert_eq!(saved.wave_url, "https://wave.other.test");
-    assert_eq!(
-        saved.rooms.len(),
-        3,
-        "the rooms were asked again for the new address: all chosen again"
+    assert!(
+        saved.rooms.is_empty(),
+        "the rooms were asked again for the new address: all chosen again, so no restriction"
     );
 }
 
@@ -1351,7 +1379,7 @@ fn a_failed_room_list_is_said_and_can_be_tried_again() {
     r.world.rooms = Some(Ok(vec![]));
     r.press(E);
     assert!(
-        r.screen().contains("noch keinen Raum lesen"),
+        r.screen().contains("noch in keinem Raum schreiben"),
         "{}",
         r.screen()
     );
@@ -1673,9 +1701,9 @@ fn an_existing_agent_with_a_key_in_a_secret_store_never_types_the_key() {
         "{:?}",
         r.calls()
     );
-    // the server way starts with no room chosen: two of them, then on to the end
-    assert!(r.screen().contains("[ ] Team room"), "{}", r.screen());
-    r.keys(&[Key::Char(' '), Key::Down, Key::Char(' '), E, E, E]);
+    // every room is chosen at first: one off, two left, then on to the end
+    assert!(r.screen().contains("[x] Team room"), "{}", r.screen());
+    r.keys(&[Key::Down, Key::Down, Key::Char(' '), E, E, E]);
     assert_eq!(r.wizard().step, Step::Preview);
     let saved = r.world.profiles.last().unwrap().clone();
     assert_eq!(saved.key_env.as_deref(), Some("DEMO_KEY"));
@@ -4065,6 +4093,25 @@ fn check_on_a_pc_runs_doctor_and_says_it_in_german() {
         assert!(!screen.contains(not), "{not}: {screen}");
     }
     assert!(!screen.contains("lässt sich einrichten"), "{screen}");
+}
+
+#[test]
+fn check_says_what_is_wrong_and_what_helps_in_german_from_code_and_facts() {
+    let mut r = Rig::start(pc_snap(Some(Brief::NotConnected)));
+    let json = r#"{"host":"office-pc","passed":true,"applicable":true,"os":"windows","checks":[{"id":"disk","level":"warn","detail":"only 22528 MB free on C:","group":"machine","code":"disk_low","facts":{"free_mb":22528,"total_mb":953344,"volume":"C:","system":"windows"}},{"id":"wave_agent:ada","level":"info","detail":"x","group":"agents","unknown":true,"code":"agent_key_unknown","facts":{"agent":"ada","engine":"codex","key":"unknown","last_wake_age_s":null}}]}"#;
+    r.world.capture_map = vec![("doctor --json".into(), 0, vec![json.into()])];
+    open_area(&mut r, 1);
+    r.keys(&[Key::Down, E]);
+    let screen = r.screen();
+    for text in [
+        "Nur noch 22 GB von 931 GB sind frei auf C:.",
+        "→ Schaffe Platz",
+        "Agent ada",
+        "letzter Weckruf unbekannt",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert!(!screen.contains("free on"), "{screen}");
 }
 
 #[test]

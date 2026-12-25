@@ -172,6 +172,8 @@ pub enum Registered {
 pub enum RegisterError {
     /// A `wave` server that is not ours is in the way (Codex).
     Foreign(PathBuf),
+    /// The `wave` entry belongs to this connected agent, which uses another Wave address.
+    OtherWave(String),
     Failed(String),
 }
 
@@ -179,13 +181,15 @@ fn failed(msg: impl AsRef<str>) -> RegisterError {
     RegisterError::Failed(scrub(msg.as_ref()))
 }
 
-/// Tells the engine about Wave. `program` is where the engine's program is (not used for Codex and `other`).
+/// Tells the engine about Wave. `program` is where the engine's program is (not used for Codex and `other`). `keep` names another agent
+/// whose `wave` entry may be there although none was found: then nothing is removed to make room.
 pub fn register(
     engine: Engine,
     exec: &dyn Exec,
     program: Option<&std::path::Path>,
     mcp_url: &str,
     dirs: &Dirs,
+    keep: Option<&str>,
     lang: Lang,
 ) -> Result<Registered, RegisterError> {
     match engine {
@@ -231,6 +235,20 @@ pub fn register(
             let first = exec.run(&program, &add).map_err(|e| cannot_run(&e))?;
             if first.ok {
                 return Ok(Registered::Added);
+            }
+            if let Some(other) = keep {
+                return Err(failed(lang.pick(
+                    format!(
+                        "`{} mcp add` ist fehlgeschlagen: {}. Ein vorhandener Eintrag `wave` wurde nicht entfernt, weil der Agent {other} einen für eine andere Wave-Adresse eingerichtet hat",
+                        engine.program().unwrap_or("engine"),
+                        first.problem()
+                    ),
+                    format!(
+                        "`{} mcp add` failed: {}. No existing `wave` entry was removed, because agent {other} set one up for another Wave address",
+                        engine.program().unwrap_or("engine"),
+                        first.problem()
+                    ),
+                )));
             }
             // Claude Code refuses a name that is taken. Removing a `wave` entry only works when there is one.
             let rm = remove_args(engine).expect("this engine has a remove command");
@@ -326,33 +344,111 @@ pub fn unregister(
     }
 }
 
-/// Is the `wave` entry there? Read from the engine's own files, without starting it (it could connect somewhere).
-/// None: cannot tell.
-pub fn entry_present(engine: Engine, dirs: &Dirs) -> Option<bool> {
+/// The `wave` entry of an engine, as far as its own file says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// There is none.
+    Absent,
+    /// There is one, with this address.
+    At(String),
+    /// There is one, but no address can be read from it.
+    Unreadable,
+    /// The file cannot be found, read or understood: there may be one.
+    Unknown,
+}
+
+/// Read from the engine's own files, without starting it (it could connect somewhere).
+pub fn entry(engine: Engine, dirs: &Dirs) -> Entry {
     match engine {
-        Engine::Other => None,
-        Engine::Codex => Some(
-            std::fs::read_to_string(dirs.codex_config())
-                .map(|t| codex::has_block(&t))
-                .unwrap_or(false),
-        ),
-        Engine::ClaudeCode => {
-            let t = std::fs::read_to_string(dirs.claude_config()).ok()?;
-            let v: serde_json::Value = serde_json::from_str(&t).ok()?;
-            Some(
-                v.get("mcpServers")
-                    .and_then(|m| m.get(SERVER_NAME))
-                    .is_some(),
-            )
-        }
+        Engine::Other => Entry::Unknown,
+        Engine::Codex => match std::fs::read_to_string(dirs.codex_config()) {
+            Ok(t) => toml_entry(&t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Entry::Absent,
+            Err(_) => Entry::Unknown,
+        },
+        Engine::ClaudeCode => claude_entry(dirs).unwrap_or(Entry::Unknown),
         Engine::Grok => {
-            let t = std::fs::read_to_string(dirs.grok_config()).ok()?;
-            Some(t.lines().any(|l| {
-                let l = l.trim();
-                l.starts_with('[') && l.contains(SERVER_NAME) && l.contains("mcp")
-            }))
+            std::fs::read_to_string(dirs.grok_config()).map_or(Entry::Unknown, |t| toml_entry(&t))
         }
     }
+}
+
+fn claude_entry(dirs: &Dirs) -> Option<Entry> {
+    let t = std::fs::read_to_string(dirs.claude_config()?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+    let Some(wave) = v.get("mcpServers").and_then(|m| m.get(SERVER_NAME)) else {
+        return Some(Entry::Absent);
+    };
+    Some(match wave.get("url").and_then(|u| u.as_str()) {
+        // Claude Code fills `${...}` in itself: what it then is cannot be told here
+        Some(u) if !u.contains("${") => Entry::At(u.to_owned()),
+        _ => Entry::Unreadable,
+    })
+}
+
+/// The `wave` server in the TOML of Codex or Grok, read line by line (no TOML library).
+fn toml_entry(text: &str) -> Entry {
+    fn segments(s: &str) -> Vec<String> {
+        s.split('.')
+            .map(|p| p.trim().trim_matches(['"', '\'']).to_owned())
+            .collect()
+    }
+    // where `wave` stands in the path of a server: `mcp_servers.wave`, `mcp.servers.wave`
+    fn wave_at(path: &[String]) -> Option<usize> {
+        if !path.first()?.starts_with("mcp") {
+            return None;
+        }
+        match path.get(1)?.as_str() {
+            SERVER_NAME => Some(1),
+            "servers" => path.get(2).filter(|p| *p == SERVER_NAME).map(|_| 2),
+            _ => None,
+        }
+    }
+    let mut table: Vec<String> = Vec::new();
+    let mut there = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(head) = line.strip_prefix('[') {
+            table = segments(head.trim_start_matches('[').split(']').next().unwrap_or(""));
+            there |= wave_at(&table).is_some();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let mut path = table.clone();
+        path.extend(segments(key));
+        let value = value.trim();
+        let Some(at) = wave_at(&path) else {
+            // `mcp_servers = { wave = { ... } }`
+            there |=
+                path[0].starts_with("mcp") && value.starts_with('{') && value.contains(SERVER_NAME);
+            continue;
+        };
+        there = true;
+        if path[at + 1..] == ["url"] {
+            let quoted = value
+                .chars()
+                .next()
+                .filter(|q| matches!(q, '"' | '\''))
+                .and_then(|q| value[1..].split(q).next());
+            if let Some(url) = quoted.filter(|u| !u.contains(['\\', '$'])) {
+                return Entry::At(url.to_owned());
+            }
+        }
+    }
+    if there {
+        Entry::Unreadable
+    } else {
+        Entry::Absent
+    }
+}
+
+/// The same MCP address, give or take how it is written.
+pub fn same_address(a: &str, b: &str) -> bool {
+    crate::connect::same_url(a, b)
 }
 
 #[cfg(test)]
@@ -430,7 +526,16 @@ mod tests {
         for engine in [Engine::ClaudeCode, Engine::Grok] {
             let fake = Fake::new(&[engine.program().unwrap()]);
             let program = locate(engine, &fake, Lang::En).unwrap();
-            let r = register(engine, &fake, program.as_deref(), URL, &dirs, Lang::En).unwrap();
+            let r = register(
+                engine,
+                &fake,
+                program.as_deref(),
+                URL,
+                &dirs,
+                None,
+                Lang::En,
+            )
+            .unwrap();
             assert_eq!(r, Registered::Added);
             let lines = fake.lines();
             assert_eq!(lines.len(), 1, "{lines:?}");
@@ -470,6 +575,7 @@ mod tests {
             program.as_deref(),
             URL,
             &dirs,
+            None,
             Lang::En,
         )
         .unwrap();
@@ -495,6 +601,7 @@ mod tests {
             program.as_deref(),
             URL,
             &dirs,
+            None,
             Lang::En,
         )
         .unwrap_err();
@@ -522,22 +629,22 @@ mod tests {
         let dirs = Dirs::under(t.path());
         let fake = Fake::new(&[]);
         assert_eq!(
-            register(Engine::Codex, &fake, None, URL, &dirs, Lang::En).unwrap(),
+            register(Engine::Codex, &fake, None, URL, &dirs, None, Lang::En).unwrap(),
             Registered::Added
         );
         assert!(fake.lines().is_empty());
         assert!(codex::has_block(
             &std::fs::read_to_string(dirs.codex_config()).unwrap()
         ));
-        assert_eq!(entry_present(Engine::Codex, &dirs), Some(true));
+        assert_eq!(entry(Engine::Codex, &dirs), Entry::At(URL.into()));
         assert_eq!(
             unregister(Engine::Codex, &fake, None, &dirs).unwrap(),
             Unregistered::Removed
         );
-        assert_eq!(entry_present(Engine::Codex, &dirs), Some(false));
+        assert_eq!(entry(Engine::Codex, &dirs), Entry::Absent);
         std::fs::write(dirs.codex_config(), "[mcp_servers.wave]\nurl = \"x\"\n").unwrap();
         assert!(matches!(
-            register(Engine::Codex, &fake, None, URL, &dirs, Lang::En),
+            register(Engine::Codex, &fake, None, URL, &dirs, None, Lang::En),
             Err(RegisterError::Foreign(_))
         ));
     }
@@ -567,19 +674,82 @@ mod tests {
     }
 
     #[test]
-    fn entry_present_reads_the_engine_files_only() {
+    fn the_entry_and_its_address_are_read_from_the_engine_files_only() {
         let t = TempDir::new("present");
-        let dirs = Dirs::under(t.path());
-        assert_eq!(entry_present(Engine::ClaudeCode, &dirs), None);
+        let mut dirs = Dirs::under(t.path());
+        let claude = |dirs: &Dirs, text: &str| {
+            std::fs::write(dirs.claude_config().unwrap(), text).unwrap();
+            entry(Engine::ClaudeCode, dirs)
+        };
+        assert_eq!(entry(Engine::ClaudeCode, &dirs), Entry::Unknown);
         std::fs::create_dir_all(&dirs.home).unwrap();
-        std::fs::write(
-            dirs.claude_config(),
+        let with_url = r#"{"mcpServers":{"wave":{"type":"http","url":"https://wave.test/mcp"}}}"#;
+        assert_eq!(claude(&dirs, with_url), Entry::At(URL.into()));
+        for no_address in [
             r#"{"mcpServers":{"wave":{"type":"http"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(entry_present(Engine::ClaudeCode, &dirs), Some(true));
-        std::fs::write(dirs.claude_config(), r#"{"mcpServers":{}}"#).unwrap();
-        assert_eq!(entry_present(Engine::ClaudeCode, &dirs), Some(false));
-        assert_eq!(entry_present(Engine::Other, &dirs), None);
+            r#"{"mcpServers":{"wave":{"url":"${WAVE_URL}/mcp"}}}"#,
+        ] {
+            assert_eq!(claude(&dirs, no_address), Entry::Unreadable);
+        }
+        assert_eq!(claude(&dirs, r#"{"mcpServers":{}}"#), Entry::Absent);
+        assert_eq!(claude(&dirs, "half a fi"), Entry::Unknown);
+        assert_eq!(entry(Engine::Other, &dirs), Entry::Unknown);
+
+        // with CLAUDE_CONFIG_DIR the file is in that folder; the one at home says nothing any more
+        claude(&dirs, r#"{"mcpServers":{}}"#);
+        let folder = t.path().join("claude-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        (dirs.claude_home, dirs.claude_config_dir) = (folder.clone(), Some(folder.clone()));
+        assert_eq!(dirs.claude_config(), Some(folder.join(".claude.json")));
+        assert_eq!(entry(Engine::ClaudeCode, &dirs), Entry::Unknown);
+        assert_eq!(claude(&dirs, with_url), Entry::At(URL.into()));
+        std::fs::write(folder.join(".config.json"), r#"{"mcpServers":{}}"#).unwrap();
+        assert_eq!(entry(Engine::ClaudeCode, &dirs), Entry::Absent);
+        dirs.claude_config_dir = Some("not/absolute".into());
+        assert_eq!(entry(Engine::ClaudeCode, &dirs), Entry::Unknown);
+    }
+
+    #[test]
+    fn the_address_is_found_in_the_forms_toml_has() {
+        let at = |url: &str| Entry::At(url.to_owned());
+        for (text, found) in [
+            ("", Entry::Absent),
+            (
+                "[mcp_servers.wavefront]\nurl = \"u\"\n[mcp_servers.other.wave]\nurl = \"v\"\n",
+                Entry::Absent,
+            ),
+            ("# [mcp_servers.wave]\n# url = \"u\"\n", Entry::Absent),
+            (
+                "[mcp_servers.wave]\nbearer_token_env_var = \"K\"\nurl = \"u\" # here\n",
+                at("u"),
+            ),
+            ("[ mcp_servers . \"wave\" ]\r\nurl='u'\r\n", at("u")),
+            ("[mcp.servers.wave]\nurl = \"u\"\n", at("u")),
+            ("mcp_servers.wave.url = \"u\"\n", at("u")),
+            ("[mcp_servers]\nwave.url = \"u\"\n", at("u")),
+            ("[mcp_servers.wave]\n", Entry::Unreadable),
+            (
+                "[mcp_servers.wave]\ncommand = \"x\"\n[mcp_servers.other]\nurl = \"v\"\n",
+                Entry::Unreadable,
+            ),
+            (
+                "[mcp_servers.wave.headers]\nurl = \"v\"\n",
+                Entry::Unreadable,
+            ),
+            (
+                "mcp_servers = { wave = { url = \"u\" } }\n",
+                Entry::Unreadable,
+            ),
+        ] {
+            assert_eq!(toml_entry(text), found, "{text}");
+        }
+        assert!(same_address(
+            "https://Wave.test/mcp/",
+            "https://wave.test/mcp"
+        ));
+        assert!(!same_address(
+            "https://wave.test/mcp",
+            "https://wave.other.test/mcp"
+        ));
     }
 }

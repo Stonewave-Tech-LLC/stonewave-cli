@@ -788,8 +788,8 @@ fn clean_aside(exe: &Path) {
 // ------------------------------------------------------------------ the command
 
 #[derive(Debug)]
-struct Opts {
-    check: bool,
+pub(crate) struct Opts {
+    pub(crate) check: bool,
     json: bool,
 }
 
@@ -799,7 +799,17 @@ pub(crate) fn accepts(raw: &[String]) -> bool {
     parse_args(raw, Lang::En).is_ok()
 }
 
+#[cfg(test)]
 fn parse_args(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
+    let o = read(raw, lang)?;
+    if let Some(o) = &o {
+        check_options(o, lang)?;
+    }
+    Ok(o)
+}
+
+/// The words after `update` (`None`: the help).
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
     let mut o = Opts {
         check: false,
         json: false,
@@ -823,6 +833,11 @@ fn parse_args(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
             }
         }
     }
+    Ok(Some(o))
+}
+
+/// Whether the options go together.
+pub(crate) fn check_options(o: &Opts, lang: Lang) -> Result<(), String> {
     if o.json && !o.check {
         return Err(lang
             .pick(
@@ -831,7 +846,7 @@ fn parse_args(raw: &[String], lang: Lang) -> Result<Option<Opts>, String> {
             )
             .into());
     }
-    Ok(Some(o))
+    Ok(())
 }
 
 struct Facts {
@@ -913,23 +928,10 @@ fn say(text: &str) {
     println!("  {text}");
 }
 
-pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    let opts = match parse_args(raw, lang) {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            print!("{}", lang.pick(HELP_DE, HELP_EN));
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => {
-            eprintln!(
-                "stonewave: {e}\n{}",
-                lang.pick(
-                    "Hilfe: `stonewave update --help`.",
-                    "Try `stonewave update --help`."
-                )
-            );
-            return ExitCode::from(2);
-        }
+pub(crate) fn run(o: Option<Opts>, lang: Lang) -> ExitCode {
+    let Some(opts) = o else {
+        print!("{}", lang.pick(HELP_DE, HELP_EN));
+        return ExitCode::SUCCESS;
     };
     // the JSON of `--check --json` is the same in both languages, and its `error` is German: the facts are gathered in German then
     let gather_lang = if opts.json { Lang::De } else { lang };

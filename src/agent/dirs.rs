@@ -36,6 +36,10 @@ pub struct Dirs {
     pub state: PathBuf,
     /// Codex: `CODEX_HOME` or `~/.codex`.
     pub codex_home: PathBuf,
+    /// Claude Code: `CLAUDE_CONFIG_DIR` or `~/.claude`.
+    pub claude_home: PathBuf,
+    /// `CLAUDE_CONFIG_DIR` as it was set: Claude Code then keeps `.claude.json` in that folder, not in the home folder.
+    pub claude_config_dir: Option<PathBuf>,
     pub systemd_user: PathBuf,
     pub launch_agents: PathBuf,
     /// The account name icacls grants access to (Windows only).
@@ -63,6 +67,11 @@ impl Dirs {
         }))
         .ok_or("cannot find your home folder (HOME is not set)")?;
         let codex_home = absolute(get("CODEX_HOME")).unwrap_or_else(|| home.join(".codex"));
+        let claude_config_dir = get("CLAUDE_CONFIG_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let claude_home =
+            absolute(get("CLAUDE_CONFIG_DIR")).unwrap_or_else(|| home.join(".claude"));
         let (config, state, systemd_user) = if os == Os::Windows {
             let local = absolute(get("LOCALAPPDATA")).ok_or(
                 "cannot find your local application data folder (LOCALAPPDATA is not set)",
@@ -89,6 +98,8 @@ impl Dirs {
             config,
             state,
             codex_home,
+            claude_home,
+            claude_config_dir,
             systemd_user,
             win_user,
         })
@@ -107,6 +118,8 @@ impl Dirs {
             config: root.join("config").join("wave"),
             state: root.join("state").join("wave"),
             codex_home: root.join("home").join(".codex"),
+            claude_home: root.join("home").join(".claude"),
+            claude_config_dir: None,
             systemd_user: root.join("config").join("systemd").join("user"),
             launch_agents: root.join("home").join("Library").join("LaunchAgents"),
             win_user: "TESTPC\\tester".into(),
@@ -133,8 +146,19 @@ impl Dirs {
         self.codex_home.join("config.toml")
     }
 
-    pub fn claude_config(&self) -> PathBuf {
-        self.home.join(".claude.json")
+    /// The file Claude Code keeps its user-wide MCP entries in. None: `CLAUDE_CONFIG_DIR` is a relative path, which only Claude Code,
+    /// started from some folder, can place.
+    pub fn claude_config(&self) -> Option<PathBuf> {
+        let set = self.claude_config_dir.as_ref();
+        if set.is_some_and(|d| !d.is_absolute()) {
+            return None;
+        }
+        // an older name, which Claude Code goes on using where it is there
+        let old = self.claude_home.join(".config.json");
+        if old.is_file() {
+            return Some(old);
+        }
+        Some(set.unwrap_or(&self.home).join(".claude.json"))
     }
 
     pub fn grok_config(&self) -> PathBuf {

@@ -120,6 +120,13 @@ mod tests {
     }
 
     #[test]
+    fn the_form_wave_writes_a_time_in() {
+        // JavaScript's `toISOString`: milliseconds and `Z`
+        assert_eq!(parse_iso("2026-12-25T13:00:00.000Z"), Some(1_798_203_600));
+        assert_eq!(parse_iso("2026-12-25T13:00:00.999Z"), Some(1_798_203_600));
+    }
+
+    #[test]
     fn fractions_and_offsets() {
         assert_eq!(
             parse_iso("2026-11-22T10:00:00.123Z"),

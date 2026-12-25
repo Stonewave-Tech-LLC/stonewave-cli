@@ -171,7 +171,7 @@ Esc on any of these pages is one step back; the home page is left with `q` or Es
 
 ## The server area
 
-On a Mac the area is one page with one calm sentence (the one `doctor`, `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
+On a Mac the area is one page with one calm sentence (the one `status` and `server …` print there: "Das ist ein Mac. Server-Befehle sind für Linux-Server; hier verbindest du Agenten (`stonewave agents`)."), taken from the same place as the commands. There is no list, no command starts, and Esc or q goes back; if a captured command still says "not here" (exit code 4, or JSON with `"applicable": false`) the menu shows its sentence on a normal page, never as a failure.
 
 **On a Windows PC** the area is a list of six entries, the ones that work on a PC, with the same words and the same page style as the Linux list (under "Dieser Rechner · Windows-PC · online"):
 
@@ -260,8 +260,8 @@ The first entry, "Neuen Agenten anmelden", is the default. A first connect is a 
    noch 9:18", then "Wave richtet den Agenten ein · 0:35 von höchstens 10:00". After 90 seconds of "not ready" it says plainly "Wave wartet auf einen
    Admin, der den Plan anwendet" and, at the end of the ten minutes, what to do (tell an admin; the confirmation stays valid; run it again afterwards).
 3. **Station?**: "Später" is the default, and ends the wizard: the agent is connected (**Fertig**). After a sign-in that worked the menu comes straight back (no "press Enter" pause; after a failure the pause stays so the message can be read), and "Später" ends with one status line on the agents page instead of a screen of its own. "Ja, jetzt mit den üblichen Einstellungen" goes on:
-   - **Defaults** (one screen): Wave's address (the one the sign-in made), the rooms (**all** the agent may read, it is only woken where a person
-     mentions it; `r` changes the choice), the folder (`~/wave-agents/<name>`, `o`), the limits (20 minutes and 40 turns, 2 USD estimate, 10 per hour,
+   - **Defaults** (one screen): Wave's address (the one the sign-in made), the rooms (**all** the agent may write in, also ones it is added to
+     later; it is only woken where a person mentions it; `r` changes the choice), the folder (`~/wave-agents/<name>`, `o`), the limits (20 minutes and 40 turns, 2 USD estimate, 10 per hour,
      50 per day, one session per room, only people of the company, no command tools; shown, not changed here), `w` changes the address. Enter sets it
      up: the preview (`station run ... --dry-run`, nothing started, nothing created) must be **clean before anything is remembered**; then the profile is
      saved.
@@ -273,7 +273,7 @@ The test run (looking into the inbox once, `--once`) and everything else (pause,
 
 Behind "Mehr …" there is "Auf einem Server mit Secret-Store", for an agent that exists in Wave already and whose key is in a secret store (typical for a
 server). It says on every screen what it is for and how to leave it. It is the long way, with numbered steps: program, name, Wave address, key source
-(the name of the environment variable, and for a service the command of the secret store), rooms (none chosen at first), folder, limits, preview, test
+(the name of the environment variable, and for a service the command of the secret store), rooms (all chosen at first), folder, limits, preview, test
 (`--once`), service.
 
 ### Details that apply to both

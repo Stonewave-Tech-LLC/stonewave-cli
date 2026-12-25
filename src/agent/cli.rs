@@ -18,7 +18,9 @@ Befehle:
   disconnect   Den Schlüssel in Wave widerrufen, dann die Schlüsseldatei, den Eintrag `wave` und den Weck-Dienst löschen, die dieses Programm angelegt hat
   run          Einen Befehl mit dem Schlüssel in seiner Umgebung starten: stonewave agent run [--agent <Name>] -- claude
   inbox        Was für den Agenten neu ist in Wave, mit Inhalt
-  call         Ein Wave-Werkzeug aufrufen: stonewave agent call [<Werkzeug> ['<JSON>']]; ohne Werkzeug: alle mit ihren Angaben.
+  call         Ein Wave-Werkzeug aufrufen: stonewave agent call [<Werkzeug> ['<JSON>' | - | --file <Pfad>]]; ohne Werkzeug: alle mit
+               ihren Angaben. `-` liest das JSON von der Standardeingabe, --file aus einer Datei (UTF-8): so muss kein Zeichen für die
+               Shell maskiert werden.
                Ein Aufruf endet nach 20 s (wait_for_events also mit höchstens 15 s)
   station      Den Agenten wecken, wenn jemand ihn in Wave erwähnt, und dazu seine Sitzung weiterführen (eine pro Raum): `stonewave agent station --help`
 
@@ -38,9 +40,9 @@ Optionen:
   --json                status; connect --link, --start, --finish: genau ein JSON-Objekt, ohne Geheimnisse (state: pending_approval,
                         pending_setup, connected, declined, expired, error). Exit: 0 erledigt, 1 Fehler, 2 Aufruf abgelehnt;
                         bei --finish außerdem 3 noch nicht, 4 abgelehnt, 5 abgelaufen
-  --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind
+  --agent <Name>        status, rotate, disconnect, run: welcher Agent, wenn hier mehrere verbunden sind (Kurzname oder angezeigter Name)
   --account <url>       connect: Adresse des Kontos (oder STONEWAVE_ACCOUNT_URL); https, http nur für diesen Computer
-  --wave <url>          Adresse der Wave-API (oder STONEWAVE_WAVE_URL; sonst sagt es das Konto); https, http nur für diesen Computer
+  --wave <url>          Adresse der Wave-API, wenn das Konto keine nennt (oder STONEWAVE_WAVE_URL); https, http nur für diesen Computer
   --no-anim             nur die Endzustände
   -h, --help            diese Hilfe
 
@@ -48,6 +50,8 @@ Dateien (nur du: Ordner 0700, Dateien 0600, unter Windows nur dein Konto):
   ~/.config/wave/<agent>.key      der Schlüssel (Windows: %LOCALAPPDATA%\\wave, nie das Roaming-Profil)
   ~/.config/wave/<agent>.json     was dieses Programm angelegt hat, für `disconnect`; kein Schlüssel darin
   ~/.local/state/wave/<agent>.wake.log   das Protokoll des Weck-Dienstes (Windows: %LOCALAPPDATA%\\wave)
+<agent> ist der Kurzname des Agenten in Wave. Hat ihn hier schon eine andere Verbindung (andere Firma, anderes Wave),
+heißt die neue <Kurzname>-<Firma>, dann nummeriert; `connect` sagt es, und --agent nimmt diesen Namen.
 ";
 
 const HELP_EN: &str = "\
@@ -64,7 +68,8 @@ Commands:
   disconnect   Revoke the key in Wave, then remove the key file, the `wave` entry and the wake service this tool made
   run          Start a command with the key in its environment: stonewave agent run [--agent <name>] -- claude
   inbox        What is new for the agent in Wave, with the content
-  call         Call a Wave tool: stonewave agent call [<tool> ['<json>']]; without a tool: all of them with their arguments.
+  call         Call a Wave tool: stonewave agent call [<tool> ['<json>' | - | --file <path>]]; without a tool: all of them with their
+               arguments. `-` reads the JSON from standard input, --file from a file (UTF-8): nothing has to be escaped for the shell.
                A call ends after 20 s (so give wait_for_events at most 15 s)
   station      Wake the agent when a person mentions it in Wave, by continuing its session (one per room): `stonewave agent station --help`
 
@@ -84,9 +89,9 @@ Options:
   --json                status; connect --link, --start, --finish: exactly one JSON object, no secrets (state: pending_approval,
                         pending_setup, connected, declined, expired, error). Exit: 0 done, 1 error, 2 command line refused;
                         with --finish also 3 not yet, 4 declined, 5 ran out
-  --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here
+  --agent <name>        status, rotate, disconnect, run: which agent, when more than one is connected here (short or shown name)
   --account <url>       connect: address of the account (or STONEWAVE_ACCOUNT_URL); https, http only for this machine
-  --wave <url>          address of Wave's API (or STONEWAVE_WAVE_URL; else the account tells); https, http only for this machine
+  --wave <url>          address of Wave's API where the account names none (or STONEWAVE_WAVE_URL); https, http only for this machine
   --no-anim             final states only
   -h, --help            this help
 
@@ -94,6 +99,8 @@ Files (user only: folders 0700, files 0600, on Windows only your account):
   ~/.config/wave/<agent>.key      the key (Windows: %LOCALAPPDATA%\\wave, never the roaming profile)
   ~/.config/wave/<agent>.json     what this tool made, for `disconnect`; no key inside
   ~/.local/state/wave/<agent>.wake.log   the wake service's log (Windows: %LOCALAPPDATA%\\wave)
+<agent> is the agent's short name in Wave. When another connection here already has it (another company, another Wave), the
+new one is called <short name>-<company>, then numbered; `connect` says so, and --agent takes that name.
 ";
 
 /// The help of `stonewave agent`, in the language of the text for people (German unless `--lang en`).
@@ -141,6 +148,8 @@ pub struct Args {
     /// `call`: the tool and its arguments (one JSON object).
     pub tool: Option<String>,
     pub tool_args: Option<String>,
+    /// `call --file <path>`: the arguments are in this file.
+    pub tool_file: Option<String>,
 }
 
 fn slug_ok(s: &str) -> bool {
@@ -150,7 +159,15 @@ fn slug_ok(s: &str) -> bool {
 }
 
 /// The words after `stonewave agent`, or what is wrong with them in words of `lang` (German unless `--lang en`; exit code 2 either way).
+#[cfg(test)]
 pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
+    let (mut a, used) = read(raw, lang)?;
+    check(&mut a, &used, lang)?;
+    Ok(a)
+}
+
+/// The words and options, and which of the options were given. Whether they go together is [`check`]'s.
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<(Args, Vec<&'static str>), String> {
     let mut a = Args {
         sub: Sub::Help,
         engine: None,
@@ -172,6 +189,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         allow_root: false,
         tool: None,
         tool_args: None,
+        tool_file: None,
     };
     let mut sub_set = false;
     let mut used: Vec<&'static str> = Vec::new();
@@ -201,7 +219,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         match flag.as_str() {
             "-h" | "--help" | "help" => {
                 a.sub = Sub::Help;
-                return Ok(a);
+                return Ok((a, used));
             }
             "--engine" => {
                 let v = value("--engine")?;
@@ -240,13 +258,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 used.push("--name");
             }
             "--agent" => {
+                // the short name or the name Wave shows; which agent it is, is looked up where the agents are known
                 let v = value("--agent")?;
-                if !crate::connect::is_agent_slug(&v) {
+                if v.chars().count() > 120 || v.chars().any(char::is_control) {
                     return Err(lang
-                        .pick(
-                            "--agent: Ein Agentenname besteht aus Kleinbuchstaben, Ziffern und Bindestrichen",
-                            "--agent: an agent name has lower case letters, digits and dashes",
-                        )
+                        .pick("--agent: ein Agentenname", "--agent: an agent name")
                         .into());
                 }
                 a.agent = Some(v);
@@ -294,6 +310,20 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 used.push("--finish");
             }
             "--allow-root" => a.allow_root = true,
+            "--file" => {
+                if a.tool_file.is_some() {
+                    return Err(one_source(lang));
+                }
+                a.tool_file = Some(value("--file")?);
+                used.push("--file");
+            }
+            // `call <tool> -`: the arguments come from standard input
+            "-" if a.sub == Sub::Call && a.tool.is_some() => {
+                if a.tool_args.is_some() {
+                    return Err(one_source(lang));
+                }
+                a.tool_args = Some(arg.clone());
+            }
             s if s.starts_with('-') => {
                 return Err(lang.pick(
                     format!("unbekannte Option {s}"),
@@ -322,6 +352,8 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             word if a.sub == Sub::Call && a.tool_args.is_none() => {
                 a.tool_args = Some(word.to_owned());
             }
+            // never said back: a further word is most likely a piece of the JSON that a shell split
+            _ if a.sub == Sub::Call => return Err(one_source(lang)),
             extra if a.sub == Sub::Run => {
                 return Err(lang.pick(
                     format!("unerwartet: `{extra}`. Der Befehl kommt nach `--`"),
@@ -338,7 +370,14 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     }
     if !sub_set {
         a.sub = Sub::Help;
-        return Ok(a);
+    }
+    Ok((a, used))
+}
+
+/// Whether the options fit the command.
+pub(crate) fn check(a: &mut Args, used: &[&'static str], lang: Lang) -> Result<(), String> {
+    if a.sub == Sub::Help {
+        return Ok(());
     }
     let allowed: &[&str] = match a.sub {
         Sub::Connect => &[
@@ -359,10 +398,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         Sub::Rotate => &["--agent", "--wave"],
         Sub::Disconnect => &["--yes", "--keep-remote", "--agent", "--wave"],
         Sub::Run => &["--agent", "--"],
-        Sub::Inbox | Sub::Call => &["--agent"],
+        Sub::Inbox => &["--agent"],
+        Sub::Call => &["--agent", "--file"],
         Sub::Help => &[],
     };
-    for u in used {
+    for &u in used {
         if !allowed.contains(&u) {
             return Err(lang.pick(
                 format!("{u} geht nicht mit `{}`", sub_name(a.sub)),
@@ -419,6 +459,17 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             )
             .into());
     }
+    if a.tool_file.is_some() && a.tool_args.is_some() {
+        return Err(one_source(lang));
+    }
+    if a.tool_file.is_some() && a.tool.is_none() {
+        return Err(lang
+            .pick(
+                "--file braucht das Werkzeug davor: stonewave agent call <Werkzeug> --file <Pfad>",
+                "--file needs the tool: stonewave agent call <tool> --file <path>",
+            )
+            .into());
+    }
     // the two steps never set up a wake service: nobody is there to be asked, and a sandbox does not keep it running
     a.no_station |= a.start || a.finish;
     if a.sub == Sub::Run && a.cmd.is_empty() {
@@ -429,7 +480,15 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             )
             .into());
     }
-    Ok(a)
+    Ok(())
+}
+
+fn one_source(lang: Lang) -> String {
+    lang.pick(
+        "gib die Angaben eines Aufrufs genau einmal an: als JSON hinter dem Werkzeug, als `-` (von der Standardeingabe) oder mit --file <Pfad>",
+        "give the arguments of a call once: as JSON after the tool, as `-` (read from standard input) or with --file <path>",
+    )
+    .into()
 }
 
 fn sub_name(s: Sub) -> &'static str {
@@ -521,6 +580,36 @@ mod tests {
         assert!(p(&["connect", "--agent", "BAD"]).is_err());
         assert!(p(&["deploy"]).is_err());
         assert!(p(&["status", "extra"]).is_err());
+    }
+
+    #[test]
+    fn the_arguments_of_a_call_come_from_one_source() {
+        assert_eq!(
+            p(&["call", "post", "-"]).unwrap().tool_args.as_deref(),
+            Some("-")
+        );
+        let a = p(&["call", "post", "--file", "a.json"]).unwrap();
+        assert_eq!(a.tool_file.as_deref(), Some("a.json"));
+        assert_eq!(a.tool_args, None);
+        let a = p(&["call", "--file=a.json", "post"]).unwrap();
+        assert_eq!(a.tool_file.as_deref(), Some("a.json"));
+        let secret = r#"{"body":"SECRET"}"#;
+        for bad in [
+            &["call", "post", "-", "--file", "a.json"][..],
+            &["call", "post", secret, "--file", "a.json"],
+            &["call", "post", secret, "-"],
+            &["call", "post", "-", secret],
+            &["call", "post", secret, "SECRET"],
+            &["call", "post", "-", "-"],
+            &["call", "post", "--file", "a.json", "--file", "b.json"],
+        ] {
+            let e = p(bad).unwrap_err();
+            assert!(e.contains("once") && !e.contains("SECRET"), "{bad:?}: {e}");
+        }
+        assert!(p(&["call", "--file", "a.json"]).is_err(), "no tool named");
+        assert!(p(&["call", "-"]).is_err());
+        assert!(p(&["inbox", "--file", "a.json"]).is_err());
+        assert!(p(&["call", "post", "--file"]).is_err());
     }
 
     #[test]

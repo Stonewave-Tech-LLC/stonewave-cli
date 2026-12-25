@@ -1,6 +1,6 @@
 //! A Windows PC or a Mac is not a Linux server: `status`, `doctor --health` and every other `server …` command say so in one calm line (exit
-//! code 4) and check nothing. The one exception is plain `doctor` (and `server check`) on a Windows PC, which has checks of its own (see
-//! `pc_doctor.rs`). The real binary is run; what it should say depends on the system the test runs on, so every runner checks its own case
+//! code 4) and check nothing. The one exception is plain `doctor` (and `server check`) on a Windows PC and on a Mac, which have checks of
+//! their own (see `checkup.rs`). The real binary is run; what it should say depends on the system the test runs on, so every runner checks its own case
 //! (the three cases themselves are covered by the unit tests of `platform.rs` and `main.rs`, whatever the runner is).
 
 mod common;
@@ -8,8 +8,9 @@ mod common;
 use std::process::Output;
 
 fn run(args: &[&str]) -> Output {
-    common::stonewave()
-        .args(args)
+    let mut c = common::stonewave();
+    let _computer = common::alone(&mut c);
+    c.args(args)
         .env("NO_COLOR", "1")
         .output()
         .expect("the binary runs")
@@ -57,8 +58,7 @@ const LOGS_AND_UPDATES: [&[&str]; 3] = [
     &["server", "logs", "nginx", "--since", "2h", "--errors"],
 ];
 
-/// The commands that say exit 4 on this system: all of [`GATED`], and plain `doctor` and `server check` too, and `connect`, except on
-/// Windows, where `doctor` runs with the checks of a PC and `connect` signs in and enrols the PC. (`connect` is never run for real here: it
+/// The commands that say exit 4 on this system: all of [`GATED`], and `connect` except on Windows, where it signs in and enrols the PC. (`connect` is never run for real here: it
 /// would talk to the live account. On Windows the gate is covered by the unit tests of `main.rs`.)
 fn commands() -> Vec<&'static [&'static str]> {
     let mut v: Vec<&[&str]> = GATED.to_vec();
@@ -74,13 +74,15 @@ fn commands() -> Vec<&'static [&'static str]> {
     if !cfg!(windows) {
         v.extend(LOGS_AND_UPDATES);
         v.extend([
-            &["doctor"][..],
-            &["status"],
+            &["status"][..],
             &["server", "status"],
-            &["server", "check"],
             &["connect"],
             &["connect", "--sign-in-only"],
         ]);
+    }
+    // plain `doctor` runs on a Windows PC and on a Mac
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
+        v.extend([&["doctor"][..], &["server", "check"]]);
     }
     v
 }
@@ -132,11 +134,13 @@ fn json_says_not_applicable_and_keeps_the_usual_schema() {
             Some("stonewave.updates/1"),
         ));
         cases.push((&["server", "logs", "--json"][..], Some("stonewave.logs/1")));
-        cases.push((&["doctor", "--json"][..], Some("stonewave.doctor/1")));
-        cases.push((
-            &["server", "check", "--json"][..],
-            Some("stonewave.doctor/1"),
-        ));
+        if !cfg!(target_os = "macos") {
+            cases.push((&["doctor", "--json"][..], Some("stonewave.doctor/1")));
+            cases.push((
+                &["server", "check", "--json"][..],
+                Some("stonewave.doctor/1"),
+            ));
+        }
         cases.push((&["status", "--json"][..], Some("stonewave.status/1")));
         cases.push((
             &["server", "status", "--json"][..],
@@ -373,13 +377,21 @@ fn on_windows_logs_and_updates_are_not_gated_and_the_four_others_still_are() {
     }
 }
 
-/// A Mac is gated for all of it, plain `doctor` included: there is no build and no test machine for it yet.
+/// On a Mac plain `doctor` runs its own checks; everything else of the server commands still says exit 4.
 #[test]
-fn on_a_mac_plain_doctor_is_still_gated() {
+fn on_a_mac_plain_doctor_runs_and_the_rest_is_still_gated() {
     if !cfg!(target_os = "macos") {
         return;
     }
-    for args in [&["doctor"][..], &["doctor", "--json"], &["server", "check"]] {
+    for args in [&["doctor", "--json"][..], &["server", "check", "--json"]] {
+        let o = run(args);
+        assert_ne!(o.status.code(), Some(4), "{args:?}");
+        let v: serde_json::Value =
+            serde_json::from_str(String::from_utf8(o.stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["applicable"], true, "{args:?}");
+        assert_eq!(v["os"], "macos", "{args:?}");
+    }
+    for args in [&["doctor", "--health"][..], &["server", "health"]] {
         assert_eq!(run(args).status.code(), Some(4), "{args:?}");
     }
 }
