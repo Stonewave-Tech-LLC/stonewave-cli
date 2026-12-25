@@ -11,6 +11,9 @@
 //! Each room has its own folder inside the working folder (`<workdir>/rooms/<room>`): a run sees only that folder, so what one room's session
 //! writes is not read by another room's. Claude Code also reads a `CLAUDE.md` of the parent folders, which is where shared instructions go.
 //!
+//! The limits count per agent, over all its rooms, and per Claude account, over all agents of this computer (`station_account`). A limit never
+//! costs a mention: the inbox position stays in front of it until a run fits.
+//!
 //! Slice 1 polls the inbox (every `poll`, 15 s by default). The live line to Wave's doorbell is slice 2.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -31,6 +34,7 @@ use super::key::{Key, atomic_write, read_key_file, scrub};
 use super::sessions::{RoomSession, Sessions};
 use super::spawn::{Ended, GRACE, RunReq, Spawn, clean_env};
 use super::state::State;
+use super::station_account::{self as account, ClaudeAccount, DAY, HOUR};
 use crate::connect::{ConnectError, Http};
 
 pub const DEFAULT_POLL: Duration = Duration::from_secs(15);
@@ -47,6 +51,8 @@ const CATCH_UP_PAGES: usize = 500;
 /// The field of an inbox entry that says when it was written.
 const WRITTEN_AT: &str = "created_at";
 const NOTE: &str = "notes/handover.md";
+/// While there are sessions, the rooms are asked for at least this often: a room the agent lost is noticed even when nobody mentions it.
+const ROOMS_AGAIN: u64 = 10 * 60;
 
 /// Ids go into a prompt, so they must be plain.
 fn plain_id(s: &str) -> bool {
@@ -76,6 +82,8 @@ pub struct Config {
     pub settings: Settings,
     pub per_hour: u32,
     pub per_day: u32,
+    /// Runs per hour of one Claude account, over all agents on this computer.
+    pub account_per_hour: u32,
     /// After this many wakes a room's session is ended on purpose (with a handover note).
     pub session_max_wakes: u32,
     pub program: Option<PathBuf>,
@@ -99,6 +107,7 @@ impl Config {
             },
             per_hour: 10,
             per_day: 50,
+            account_per_hour: 20,
             session_max_wakes: 200,
             program: None,
             grace: GRACE,
@@ -247,6 +256,15 @@ fn writable_rooms(d: &Value) -> Vec<RoomInfo> {
         .collect()
 }
 
+/// The rooms the agent may write in, asked from Wave. An answer without a list is an error, not "none": the sessions of the rooms that are
+/// not listed are dropped.
+fn listed_rooms(d: &Value) -> Result<Vec<RoomInfo>, String> {
+    if !d["items"].is_array() {
+        return Err("the list of rooms has no items".into());
+    }
+    Ok(writable_rooms(d))
+}
+
 /// The rooms the agent may write in, as `(id, name)`: what the menu offers when a station is set up.
 pub fn list_rooms(http: &dyn Http, mcp: &str, key: &Key) -> Result<Vec<(String, String)>, WaveErr> {
     let d = rpc(http, mcp, key, 1, "rooms", writable_only())?;
@@ -391,6 +409,71 @@ pub struct StationState {
     pub made: Vec<String>,
     /// Mentions of the last day in rooms the agent may only read, as (entry id, when seen): counted for `station status`, never answered.
     pub unanswered: Vec<(String, u64)>,
+    /// Entries whose run never got going and got its one further try (ids only).
+    pub tried: Vec<String>,
+    /// The limits the last station was started with, for `station status`.
+    pub caps: Option<Caps>,
+    /// The key of the account the last run counted against (a hash, see `station_account`), for `station status`.
+    pub account: Option<String>,
+}
+
+/// The limits on the number of runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    pub per_hour: u32,
+    pub per_day: u32,
+    pub account_per_hour: u32,
+}
+
+impl Caps {
+    pub fn of(c: &Config) -> Caps {
+        Caps {
+            per_hour: c.per_hour,
+            per_day: c.per_day,
+            account_per_hour: c.account_per_hour,
+        }
+    }
+}
+
+/// Why a mention has to wait for a run. It is never lost: the inbox position stays in front of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    AgentHour {
+        limit: u32,
+        secs: u64,
+    },
+    AgentDay {
+        limit: u32,
+        secs: u64,
+    },
+    AccountHour {
+        limit: u32,
+        secs: u64,
+    },
+    /// Another agent of this account has a run going on this computer.
+    AccountBusy,
+    /// The account's lock or list of runs cannot be written: without it no run.
+    Ledger,
+}
+
+impl Hold {
+    /// The same words as long as the reason is the same (no times in them): the station says a reason once.
+    pub fn reason(self) -> String {
+        match self {
+            Hold::AgentHour { limit, .. } => format!("limit of {limit} wakes per hour reached"),
+            Hold::AgentDay { limit, .. } => format!("limit of {limit} wakes per day reached"),
+            Hold::AccountHour { limit, .. } => format!(
+                "limit of {limit} wakes per hour of this Claude account reached (all agents on this computer)"
+            ),
+            Hold::AccountBusy => {
+                "another agent of this Claude account is running a wake on this computer".into()
+            }
+            Hold::Ledger => {
+                "the list of runs of this Claude account cannot be written in the state folder"
+                    .into()
+            }
+        }
+    }
 }
 
 impl StationState {
@@ -433,6 +516,25 @@ impl StationState {
                     Some((id.to_owned(), e[1].as_u64()?))
                 })
                 .collect(),
+            tried: list("tried")
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| plain_id(s))
+                .map(str::to_owned)
+                .collect(),
+            caps: v.get("caps").and_then(|c| {
+                let n = |k: &str| c.get(k).and_then(Value::as_u64)?.try_into().ok();
+                Some(Caps {
+                    per_hour: n("per_hour")?,
+                    per_day: n("per_day")?,
+                    account_per_hour: n("account_per_hour")?,
+                })
+            }),
+            account: v
+                .get("account")
+                .and_then(Value::as_str)
+                .filter(|s| plain_id(s))
+                .map(str::to_owned),
         }
     }
 
@@ -446,6 +548,9 @@ impl StationState {
                 "workdirs": self.workdirs,
                 "made": self.made,
                 "unanswered": self.unanswered,
+                "tried": self.tried,
+                "caps": self.caps.map(|c| json!({ "per_hour": c.per_hour, "per_day": c.per_day, "account_per_hour": c.account_per_hour })),
+                "account": self.account,
             })
             .to_string()
             .as_bytes(),
@@ -453,19 +558,16 @@ impl StationState {
         )
     }
 
-    fn count_since(&self, now: u64, secs: u64) -> u32 {
-        self.runs
-            .iter()
-            .filter(|t| now.saturating_sub(**t) < secs)
-            .count() as u32
-    }
-
     fn remember(&mut self, entries: &[String]) {
-        self.done.extend(entries.iter().cloned());
-        let n = self.done.len();
-        if n > DONE_KEEP {
-            self.done.drain(..n - DONE_KEEP);
-        }
+        remember_in(&mut self.done, entries);
+    }
+}
+
+fn remember_in(ids: &mut Vec<String>, entries: &[String]) {
+    ids.extend(entries.iter().cloned());
+    let n = ids.len();
+    if n > DONE_KEEP {
+        ids.drain(..n - DONE_KEEP);
     }
 }
 
@@ -592,7 +694,7 @@ fn tasklist_is_ours(text: &str) -> bool {
         .any(is_our_name)
 }
 
-/// Opens the lock file and locks it at the system. `Ok(None)`: a running station holds it.
+/// Opens the lock file and locks it at the system. `Ok(None)`: someone holds it (a running station, or for an account's lock a run).
 #[cfg(unix)]
 fn open_locked(path: &Path, create: bool) -> std::io::Result<Option<fs::File>> {
     use std::os::fd::AsRawFd;
@@ -976,6 +1078,8 @@ pub struct Report {
     pub skipped: Vec<&'static str>,
     /// Something that holds the station back until later (limit, pause, Wave busy). Said once by the loop.
     pub waiting: Option<String>,
+    /// When what holds it back is a limit or another agent's run: which, and for how long.
+    pub hold: Option<Hold>,
     /// Something that needs a person (the key is refused, the engine is not logged in).
     pub fatal: Option<String>,
     /// The waiting is a problem on the way to Wave (not a pause or a limit): wait longer and longer.
@@ -984,6 +1088,13 @@ pub struct Report {
     pub wait_secs: Option<u64>,
     /// Things to say once (the rooms that are served, settings a wake wrote that were removed).
     pub notes: Vec<String>,
+}
+
+impl Report {
+    fn held(&mut self, h: Hold) {
+        self.waiting = Some(h.reason());
+        self.hold = Some(h);
+    }
 }
 
 enum RoomsErr {
@@ -1001,6 +1112,8 @@ enum Outcome {
     TooOld,
     Stopped,
     FolderRefused,
+    /// A limit was reached between two runs of one wake: the mention waits.
+    Held(Hold),
 }
 
 impl Outcome {
@@ -1014,6 +1127,7 @@ impl Outcome {
             Outcome::TooOld => "too-old",
             Outcome::Stopped => "stopped",
             Outcome::FolderRefused => "folder-refused",
+            Outcome::Held(_) => "held",
         }
     }
 }
@@ -1042,6 +1156,12 @@ pub struct Station<'a> {
     /// Names of the rooms seen, to say which room came or went.
     room_names: BTreeMap<String, String>,
     rooms_resolved: bool,
+    /// When the rooms were last listed.
+    rooms_listed: u64,
+    /// The account of the runs as last read; none while it could not be read.
+    pub account: Option<ClaudeAccount>,
+    /// Held while a run is going: one run at a time per account on this computer.
+    account_lock: Option<fs::File>,
     notes: Vec<String>,
     rpc_id: u64,
 }
@@ -1053,6 +1173,7 @@ impl<'a> Station<'a> {
         if !state.workdirs.contains(&workdir) {
             state.workdirs.push(workdir);
         }
+        state.caps = Some(Caps::of(&cfg));
         let sessions = Sessions::load(&paths.sessions);
         Station {
             cfg,
@@ -1067,6 +1188,9 @@ impl<'a> Station<'a> {
             only: None,
             room_names: BTreeMap::new(),
             rooms_resolved: false,
+            rooms_listed: 0,
+            account: None,
+            account_lock: None,
             notes: Vec::new(),
             rpc_id: 0,
         }
@@ -1097,12 +1221,10 @@ impl<'a> Station<'a> {
         }
     }
 
-    /// Writes down right away what `prepare` made, so it is known even if the station ends before its first look at Wave. For the holder of the
-    /// lock only.
+    /// Writes down right away what `prepare` made and the limits of this station, so they are known even if it ends before its first look at
+    /// Wave. For the holder of the lock only.
     pub fn keep_made(&self) {
-        if !self.state.made.is_empty() {
-            self.save_state();
-        }
+        self.save_state();
     }
 
     /// The first look at the rooms: the names of `--rooms` become ids, once. Without `--rooms` every room the agent may write in is served.
@@ -1113,7 +1235,8 @@ impl<'a> Station<'a> {
             Err(WaveErr::Later(m, secs)) => return Err(RoomsErr::Wait(m, secs)),
             Err(WaveErr::Other(m)) => return Err(RoomsErr::Wait(m, None)),
         };
-        let rooms = writable_rooms(&d);
+        let rooms = listed_rooms(&d).map_err(|m| RoomsErr::Wait(m, None))?;
+        self.forget_lost_rooms(&rooms);
         if !self.cfg.rooms.is_empty() {
             let mut ids = BTreeSet::new();
             for want in &self.cfg.rooms {
@@ -1130,6 +1253,44 @@ impl<'a> Station<'a> {
         }
         self.rooms_resolved = true;
         Ok(())
+    }
+
+    /// The sessions of rooms the agent may not write in any more are dropped for good: coming back to such a room starts a new session. Only
+    /// with a list Wave has just sent; `--rooms` has no part in this.
+    fn forget_lost_rooms(&mut self, rooms: &[RoomInfo]) {
+        self.rooms_listed = (self.deps.now)();
+        let writable = rooms.iter().map(|r| r.id.clone()).collect();
+        let gone = self.sessions.drop_lost(&writable);
+        if gone.is_empty() {
+            return;
+        }
+        for id in gone {
+            self.notes.push(format!(
+                "dropped the session of room {}: the agent may not write there any more",
+                id.chars().take(8).collect::<String>()
+            ));
+        }
+        self.save_sessions();
+    }
+
+    fn save_sessions(&self) {
+        let _ = self.sessions.save(&self.paths.sessions);
+    }
+
+    /// Sessions of an earlier version get their time now; rooms that did not wake the agent for a long time start fresh next time.
+    fn tidy_sessions(&mut self) {
+        let now = (self.deps.now)();
+        let stamped = self.sessions.stamp(now);
+        let gone = self.sessions.drop_unused(now);
+        for id in &gone {
+            self.notes.push(format!(
+                "dropped the session of room {}: it did not wake the agent for 30 days; the next mention starts a new one",
+                id.chars().take(8).collect::<String>()
+            ));
+        }
+        if stamped || !gone.is_empty() {
+            self.save_sessions();
+        }
     }
 
     /// Sets the served rooms from what Wave lists now, and says which room came or went.
@@ -1161,7 +1322,9 @@ impl<'a> Station<'a> {
     /// Asks Wave again which rooms the agent may write in: it may have been added to one, or removed from one, since the last look.
     fn refresh_rooms(&mut self) -> Result<(), WaveErr> {
         let d = self.call("rooms", writable_only())?;
-        self.take_rooms(&writable_rooms(&d));
+        let rooms = listed_rooms(&d).map_err(WaveErr::Other)?;
+        self.forget_lost_rooms(&rooms);
+        self.take_rooms(&rooms);
         Ok(())
     }
 
@@ -1183,14 +1346,7 @@ impl<'a> Station<'a> {
 
     /// The command of one wake, as it would be started.
     pub fn plan(&self, prompt: &str, resume: Option<&str>, cwd: &Path) -> Result<RunReq, String> {
-        let program = super::spawn::find_program(
-            self.cfg.program.as_deref(),
-            "claude",
-            self.deps.which,
-        )
-        .ok_or(
-            "Claude Code (`claude`) is not on the PATH; install it or give its path with --claude",
-        )?;
+        let program = self.program()?;
         let env = clean_env(
             (self.deps.env)(),
             &[(KEY_VAR.to_owned(), self.key.expose().to_owned())],
@@ -1206,20 +1362,111 @@ impl<'a> Station<'a> {
         })
     }
 
-    fn limit_hit(&self, now: u64) -> Option<String> {
-        if self.state.count_since(now, 3600) >= self.cfg.per_hour {
-            return Some(format!(
-                "limit of {} wakes per hour reached",
-                self.cfg.per_hour
-            ));
+    fn program(&self) -> Result<PathBuf, String> {
+        super::spawn::find_program(self.cfg.program.as_deref(), "claude", self.deps.which).ok_or_else(
+            || {
+                "Claude Code (`claude`) is not on the PATH; install it or give its path with --claude"
+                    .to_owned()
+            },
+        )
+    }
+
+    /// Asks `claude auth status` which account the runs use now, with the environment of a wake without the agent's key. A status that cannot
+    /// be read leaves what was read before.
+    pub fn read_account(&mut self) {
+        let Ok(program) = self.program() else { return };
+        let cwd = if self.dirs.state.is_dir() {
+            self.dirs.state.clone()
+        } else {
+            self.dirs.home.clone()
+        };
+        let env = clean_env((self.deps.env)(), &[]);
+        let Some(now) = account::read(self.deps.spawn, program, env, cwd, self.deps.stop) else {
+            return;
+        };
+        if self.account.as_ref().is_some_and(|a| a.key() != now.key()) {
+            self.notes.push(
+                "the Claude account of the runs changed; the limit of the account now counts for the new one"
+                    .into(),
+            );
         }
-        if self.state.count_since(now, 86_400) >= self.cfg.per_day {
-            return Some(format!(
-                "limit of {} wakes per day reached",
-                self.cfg.per_day
-            ));
+        self.account = Some(now);
+    }
+
+    pub fn account_key(&self) -> String {
+        self.account
+            .as_ref()
+            .map_or_else(|| account::UNKNOWN.to_owned(), ClaudeAccount::key)
+    }
+
+    /// The limit of the agent that does not let one more run start, the one that lasts longest.
+    fn agent_hold(&self, now: u64) -> Option<Hold> {
+        let hour = account::free_in(&self.state.runs, now, HOUR, self.cfg.per_hour);
+        let day = account::free_in(&self.state.runs, now, DAY, self.cfg.per_day);
+        match (hour, day) {
+            (Some(h), d) if d.is_none_or(|d| h >= d) => Some(Hold::AgentHour {
+                limit: self.cfg.per_hour,
+                secs: h,
+            }),
+            (_, Some(d)) => Some(Hold::AgentDay {
+                limit: self.cfg.per_day,
+                secs: d,
+            }),
+            _ => None,
         }
-        None
+    }
+
+    fn account_hold(&self, now: u64) -> Option<Hold> {
+        let runs = account::load_runs(&self.dirs.state, &self.account_key());
+        account::free_in(&runs, now, HOUR, self.cfg.account_per_hour).map(|secs| {
+            Hold::AccountHour {
+                limit: self.cfg.account_per_hour,
+                secs,
+            }
+        })
+    }
+
+    /// Whether `n` runs fit under every limit now. A limit that is smaller than `n` has to be unused.
+    fn room_for(&self, now: u64, n: u32) -> bool {
+        let fits =
+            |runs: &[u64], window, cap: u32| account::used(runs, now, window) + n.min(cap) <= cap;
+        fits(&self.state.runs, HOUR, self.cfg.per_hour)
+            && fits(&self.state.runs, DAY, self.cfg.per_day)
+            && fits(
+                &account::load_runs(&self.dirs.state, &self.account_key()),
+                HOUR,
+                self.cfg.account_per_hour,
+            )
+    }
+
+    /// Takes the account for one wake: nobody else of this account runs meanwhile, and its limit lets a run start. The account is asked for
+    /// again right before, so the limit follows a change of the login.
+    fn take_account(&mut self) -> Result<(), Hold> {
+        let mut asked = false;
+        if self.account.is_none() {
+            self.read_account();
+            asked = true;
+        }
+        loop {
+            let key = self.account_key();
+            let lock = match open_locked(&account::lock_path(&self.dirs.state, &key), true) {
+                Ok(Some(f)) => f,
+                Ok(None) => return Err(Hold::AccountBusy),
+                Err(_) => return Err(Hold::Ledger),
+            };
+            if let Some(h) = self.account_hold((self.deps.now)()) {
+                return Err(h);
+            }
+            if !asked {
+                asked = true;
+                self.read_account();
+                if self.account_key() != key {
+                    continue;
+                }
+            }
+            self.account_lock = Some(lock);
+            return Ok(());
+        }
     }
 
     fn log_run(&self, room: &str, ended: &str, v: Option<&Verdict>, secs: u64) {
@@ -1253,7 +1500,8 @@ impl<'a> Station<'a> {
         );
     }
 
-    /// One run against the room's session. Counts against the limits whether it works or not.
+    /// One run against the room's session. Counts against the limits of the agent and of the account whether it works or not. The caller
+    /// holds the account's lock and has looked at the limits.
     fn run_once(
         &mut self,
         room: &str,
@@ -1263,9 +1511,21 @@ impl<'a> Station<'a> {
     ) -> Result<Ran, String> {
         let req = self.plan(prompt, resume, cwd)?;
         let now = (self.deps.now)();
-        self.state.runs.retain(|t| now.saturating_sub(*t) < 86_400);
+        let key = self.account_key();
+        account::add_run(&self.dirs.state, &key, now).map_err(|e| {
+            format!(
+                "cannot write the account's list of runs in the state folder: {}",
+                e.kind()
+            )
+        })?;
+        self.state.runs.retain(|t| now.saturating_sub(*t) < DAY);
         self.state.runs.push(now);
+        self.state.account = Some(key);
         self.save_state();
+        if let Some(s) = self.sessions.rooms.get_mut(room) {
+            s.used = Some(now);
+            self.save_sessions();
+        }
         let mut out = self.deps.spawn.run(&req, self.deps.stop);
         // Windows gives Ctrl-C to the run as well: it may end before the station has seen the stop. Such a run was stopped, it did not fail.
         if self.deps.stop.load(Ordering::SeqCst) && !matches!(out.ended, Ended::Exited(Some(0))) {
@@ -1294,10 +1554,11 @@ impl<'a> Station<'a> {
         })
     }
 
-    /// The handover: the old session writes a short note, then the room starts a new session that reads it. `None` = not now (limit, or the old
-    /// session could not write the note): the session simply goes on and the next wake tries again.
+    /// The handover: the old session writes a short note, then the room starts a new session that reads it. `None` = not now (the limits have
+    /// no room for this run and the wake after it, or the old session could not write the note): the session simply goes on and the next wake
+    /// tries again.
     fn rotate(&mut self, room: &str, s: &RoomSession, dir: &Path) -> Option<RoomSession> {
-        if self.limit_hit((self.deps.now)()).is_some() || self.deps.stop.load(Ordering::SeqCst) {
+        if !self.room_for((self.deps.now)(), 2) || self.deps.stop.load(Ordering::SeqCst) {
             return None;
         }
         let note = dir.join(NOTE);
@@ -1317,6 +1578,7 @@ impl<'a> Station<'a> {
                     wakes: 0,
                     started: (self.deps.now)(),
                     note: Some(NOTE.to_owned()),
+                    used: Some((self.deps.now)()),
                 })
             }
             _ => None,
@@ -1385,14 +1647,18 @@ impl<'a> Station<'a> {
         {
             s = ns;
             self.sessions.put(room, s.clone());
-            let _ = self.sessions.save(&self.paths.sessions);
+            self.save_sessions();
         }
         let note = s.note.clone().filter(|n| claude::plain_note(n));
         let prompt = claude::wake_prompt(room, entries, note.as_deref());
         let mut resume = s.session.clone();
         let mut fresh_fallback_used = false;
-        let mut retried = false;
         loop {
+            // the handover, a second try and the fresh run after a lost session count like any other run
+            let now = (self.deps.now)();
+            if let Some(h) = self.agent_hold(now).or_else(|| self.account_hold(now)) {
+                return Ok(Outcome::Held(h));
+            }
             let ran = self.run_once(room, &dir, &prompt, resume.as_deref())?;
             if ran.usage_error {
                 return Ok(Outcome::TooOld);
@@ -1406,6 +1672,11 @@ impl<'a> Station<'a> {
                     // the session is gone (cleaned up, other machine): a fresh run is the fallback, and its session replaces the lost one
                     fresh_fallback_used = true;
                     resume = None;
+                    // forgotten right away, so a wake that has to wait does not ask for it again
+                    let mut lost = self.sessions.get(room);
+                    (lost.session, lost.wakes) = (None, 0);
+                    self.sessions.put(room, lost);
+                    self.save_sessions();
                     continue;
                 }
                 (Ended::Exited(Some(0)), Some(v)) if !v.is_error => {
@@ -1425,18 +1696,21 @@ impl<'a> Station<'a> {
                                 (self.deps.now)()
                             },
                             note: if continued { s.note.clone() } else { None },
+                            used: Some((self.deps.now)()),
                         },
                     );
-                    let _ = self.sessions.save(&self.paths.sessions);
+                    self.save_sessions();
                     return Ok(Outcome::Ok);
                 }
                 // a run that already did something (it may have posted) is not repeated; one that never got going is, once
                 (Ended::Exited(Some(c)), v)
                     if *c != 0
-                        && !retried
-                        && v.as_ref().and_then(|v| v.turns).unwrap_or(0) == 0 =>
+                        && v.as_ref().and_then(|v| v.turns).unwrap_or(0) == 0
+                        && !entries.iter().any(|e| self.state.tried.contains(e)) =>
                 {
-                    retried = true;
+                    // written down: when the second try has to wait for a limit, it is still the second
+                    remember_in(&mut self.state.tried, entries);
+                    self.save_state();
                     continue;
                 }
                 _ => return Ok(Outcome::Failed),
@@ -1460,6 +1734,7 @@ impl<'a> Station<'a> {
 
     fn cycle_inner(&mut self) -> Report {
         let mut rep = Report::default();
+        self.tidy_sessions();
         if self.paths.paused.exists() {
             rep.waiting = Some("paused (`stonewave agent station resume` ends the pause)".into());
             return rep;
@@ -1478,6 +1753,13 @@ impl<'a> Station<'a> {
                     return rep;
                 }
             }
+        }
+        if !self.sessions.rooms.is_empty()
+            && (self.deps.now)().saturating_sub(self.rooms_listed) >= ROOMS_AGAIN
+        {
+            // if Wave cannot be asked now, the next look tries again; the inbox below says what is wrong
+            let _ = self.refresh_rooms();
+            rep.notes.append(&mut self.notes);
         }
         if self.state.next_seq.is_none()
             && let Some(connected) = self.connected_at()
@@ -1601,7 +1883,8 @@ impl<'a> Station<'a> {
                     if self.state.done.contains(&entry) {
                         continue;
                     }
-                    let seq = it["seq"].as_u64().unwrap_or(next);
+                    // without a number the page is asked for again as a whole
+                    let seq = it["seq"].as_u64().unwrap_or(since + 1);
                     let e = by_room.entry(room.clone()).or_insert_with(|| {
                         order.push(room.clone());
                         (Vec::new(), seq)
@@ -1612,19 +1895,38 @@ impl<'a> Station<'a> {
         }
         let mut cursor = next;
         for room in order {
-            let (entries, first_seq) = by_room.remove(&room).unwrap_or_default();
-            let held = first_seq.saturating_sub(1).max(since);
+            // in front of the first entry of this room and of every room that is still to come
+            let held = by_room
+                .values()
+                .map(|(_, seq)| *seq)
+                .min()
+                .unwrap_or_default()
+                .saturating_sub(1)
+                .max(since);
+            let (entries, _) = by_room.remove(&room).unwrap_or_default();
             if self.deps.stop.load(Ordering::SeqCst) {
                 rep.waiting = Some("stopping".into());
                 cursor = held;
                 break;
             }
-            if let Some(why) = self.limit_hit((self.deps.now)()) {
-                rep.waiting = Some(why);
+            if let Some(h) = self.agent_hold((self.deps.now)()) {
+                rep.held(h);
                 cursor = held;
                 break;
             }
-            match self.wake_room(&room, &entries) {
+            if let Err(h) = self.take_account() {
+                rep.held(h);
+                cursor = held;
+                break;
+            }
+            let woken = self.wake_room(&room, &entries);
+            self.account_lock = None;
+            match woken {
+                Ok(Outcome::Held(h)) => {
+                    rep.held(h);
+                    cursor = held;
+                    break;
+                }
                 Ok(Outcome::Login) => {
                     rep.fatal = Some("Claude Code is not logged in for this user (or its login ran out); log in once with `claude auth login`".into());
                     cursor = held;
@@ -1748,11 +2050,10 @@ impl<'a> Station<'a> {
         }
         let open: Vec<Value> = open.into();
         // a mention that has to wait is asked for again from right before it, never from further back: what is older stays unanswered
-        let floor = open.first().map_or(start, |it| {
-            it["seq"]
-                .as_u64()
-                .map_or(since, |seq| seq.saturating_sub(1).max(start))
-        });
+        let floor = open
+            .first()
+            .and_then(|it| it["seq"].as_u64())
+            .map_or(start, |seq| seq.saturating_sub(1).max(start));
         let cursor = self.wake_for(&open, floor, since, rep);
         self.state.next_seq = Some(cursor);
         self.save_state();
@@ -1799,7 +2100,7 @@ impl<'a> Station<'a> {
             "wakes by     people of the company only (never agents, never text from outside)\n",
         );
         o.push_str(&format!(
-            "limits       {} min per wake, {} turns, {} per wake, {} wakes per hour, {} per day, one at a time; a room's session ends after {} wakes\n",
+            "limits       {} min per wake, {} turns, {} per wake, {} wakes per hour, {} per day, one at a time; a room's session ends after {} wakes\n             per Claude account, all agents on this computer: {} wakes per hour, one at a time\n",
             self.cfg.timeout.as_secs() / 60,
             self.cfg.settings.max_turns,
             self.cfg
@@ -1810,7 +2111,8 @@ impl<'a> Station<'a> {
                 )),
             self.cfg.per_hour,
             self.cfg.per_day,
-            self.cfg.session_max_wakes
+            self.cfg.session_max_wakes,
+            self.cfg.account_per_hour
         ));
         match self.plan(
             &prompt,

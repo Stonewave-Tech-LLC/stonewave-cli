@@ -303,6 +303,10 @@ pub mod fake {
     pub struct Recorder {
         pub reqs: RefCell<Vec<RunReq>>,
         answers: RefCell<VecDeque<RunOut>>,
+        /// What `claude auth status` answers; none: it cannot be read. Such requests are not in `reqs` and take no answer from the list.
+        pub account: RefCell<Option<RunOut>>,
+        /// The requests of `claude auth status`.
+        pub asked: RefCell<Vec<RunReq>>,
         /// Called with each request before it is answered (a stand-in for what the real run does to the folder).
         hook: RefCell<Option<Hook>>,
     }
@@ -330,6 +334,8 @@ pub mod fake {
             Recorder {
                 reqs: RefCell::new(Vec::new()),
                 answers: RefCell::new(answers.into()),
+                account: RefCell::new(None),
+                asked: RefCell::new(Vec::new()),
                 hook: RefCell::new(None),
             }
         }
@@ -342,6 +348,10 @@ pub mod fake {
 
     impl Spawn for Recorder {
         fn run(&self, req: &RunReq, _stop: &AtomicBool) -> RunOut {
+            if req.args == ["auth", "status"] {
+                self.asked.borrow_mut().push(req.clone());
+                return self.account.borrow().clone().unwrap_or_else(|| out(1, ""));
+            }
             if let Some(h) = self.hook.borrow().as_ref() {
                 h(req);
             }

@@ -5,7 +5,8 @@
 //! stonewave agent station pause | resume | status [--agent <name>]
 //! ```
 
-use std::path::PathBuf;
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -13,8 +14,9 @@ use std::time::Duration;
 use super::dirs::Dirs;
 use super::exec::{Exec, System};
 use super::key::scrub;
-use super::spawn::{RealSpawn, Spawn};
-use super::station_run::{self, Config, Deps, KeySource, Report, Station};
+use super::spawn::{RealSpawn, Spawn, clean_env};
+use super::station_account::{self, ClaudeAccount, DAY, HOUR};
+use super::station_run::{self, Caps, Config, Deps, Hold, KeySource, Report, Station};
 use crate::connect::{Account, Curl, Http};
 use crate::lang::Lang;
 
@@ -28,13 +30,14 @@ const HELP_DE: &str = "\
 Aufruf: stonewave agent station <Befehl> [Optionen]
 
 Die Station hält für einen Agenten pro Raum eine lange Sitzung und führt sie weiter, wenn jemand aus der Firma den Agenten in Wave erwähnt.
-Sie startet Claude Code ohne Befehlswerkzeuge und mit einem MCP-Server (Wave), im eigenen Arbeitsordner des Agenten, mit Grenzen für jeden Weckruf.
+Die Grenzen zählen je Agent über alle Räume und je Claude-Konto über alle Agenten auf diesem Rechner; eine Erwähnung, die warten muss,
+geht nicht verloren. Sie startet Claude Code ohne Befehlswerkzeuge und mit einem MCP-Server (Wave), im eigenen Arbeitsordner des Agenten, mit Grenzen für jeden Weckruf.
 
 Befehle:
   run        Den Posteingang von Wave beobachten und den Agenten wecken (bleibt laufen; Strg-C beendet es)
   pause      Keine neuen Weckrufe mehr starten (die Station läuft weiter); `resume` beendet die Pause
   resume     Eine Pause beenden
-  status     Die Sitzungen, die Weckrufe des letzten Tages und ob pausiert ist zeigen
+  status     Zeigen: das Claude-Konto, was von den Grenzen übrig ist, die Sitzungen und ob pausiert ist
 
 Optionen für run:
   --agent <Name>          Der Agent: sein Kurzname oder der Name, den Wave zeigt (Standard: der einzige, der hier verbunden ist)
@@ -47,10 +50,11 @@ Optionen für run:
   --timeout-min <n>       Minuten, die ein Weckruf höchstens dauern darf (Standard 20)
   --max-turns <n>         Züge, die ein Weckruf höchstens machen darf (Standard 40)
   --max-budget-usd <x>    Kostengrenze eines Weckrufs in Dollar, eine Schätzung von Claude Code; `none` für keine Grenze (Standard 2)
-  --per-hour <n>          Höchstens so viele Weckrufe pro Stunde (Standard 10)
-  --per-day <n>           Höchstens so viele Weckrufe pro Tag (Standard 50)
+  --per-hour <n>          Höchstens so viele Weckrufe dieses Agenten pro Stunde (Standard 10)
+  --per-day <n>           Höchstens so viele Weckrufe dieses Agenten in 24 Stunden (Standard 50)
+  --account-per-hour <n>  Höchstens so viele Weckrufe pro Stunde für alle Agenten desselben Claude-Kontos auf diesem Rechner (Standard 20)
   --session-max-wakes <n> Die Sitzung eines Raums nach so vielen Weckrufen mit einer Übergabenotiz beenden (Standard 200)
-  --claude <Pfad>         Das Programm Claude Code (Standard: `claude` auf dem PATH)
+  --claude <Pfad>         Das Programm Claude Code (Standard: `claude` auf dem PATH); geht auch bei `status`
   --model <Name>          Modell für die Weckrufe (Standard: das von Claude Code)
   --dry-run               Den genauen Befehl eines Weckrufs und alles drumherum zeigen; nichts starten, niemanden fragen
   --once                  Den Posteingang einmal ansehen und aufhören
@@ -62,13 +66,14 @@ const HELP_EN: &str = "\
 Usage: stonewave agent station <command> [options]
 
 The station keeps one long session per room for an agent and continues it when a person of the company mentions the agent in Wave.
-It starts Claude Code with no command tools and one MCP server (Wave), in the agent's own working folder, with limits for every wake.
+The limits count per agent over all rooms, and per Claude account over all agents on this computer; a mention that has to wait is not
+lost. It starts Claude Code with no command tools and one MCP server (Wave), in the agent's own working folder, with limits for every wake.
 
 Commands:
   run        Watch Wave's inbox and wake the agent (stays running; Ctrl-C stops it)
   pause      Stop starting new wakes (the station keeps running); `resume` ends the pause
   resume     End a pause
-  status     Show the sessions, the wakes of the last day and whether it is paused
+  status     Show the Claude account, what is left of the limits, the sessions and whether it is paused
 
 Options for run:
   --agent <name>          The agent: its short name or the name Wave shows (default: the only one connected here)
@@ -81,10 +86,11 @@ Options for run:
   --timeout-min <n>       Minutes one wake may take (default 20)
   --max-turns <n>         Turns one wake may take (default 40)
   --max-budget-usd <x>    Cost cap of one wake in dollars, an estimate by Claude Code; `none` for no cap (default 2)
-  --per-hour <n>          Wakes per hour at most (default 10)
-  --per-day <n>           Wakes per day at most (default 50)
+  --per-hour <n>          Wakes of this agent per hour at most (default 10)
+  --per-day <n>           Wakes of this agent in 24 hours at most (default 50)
+  --account-per-hour <n>  Wakes per hour at most for all agents of the same Claude account on this computer (default 20)
   --session-max-wakes <n> End a room's session after this many wakes, with a handover note (default 200)
-  --claude <path>         Claude Code program (default: `claude` on the PATH)
+  --claude <path>         Claude Code program (default: `claude` on the PATH); also for `status`
   --model <name>          Model for the wakes (default: Claude Code's own)
   --dry-run               Show the exact command of a wake and everything around it; start nothing, ask nobody
   --once                  Look at the inbox once and stop
@@ -106,6 +112,7 @@ pub struct Args {
     pub budget: Option<Option<f64>>,
     pub per_hour: Option<u32>,
     pub per_day: Option<u32>,
+    pub account_per_hour: Option<u32>,
     pub session_max_wakes: Option<u32>,
     pub claude: Option<PathBuf>,
     pub model: Option<String>,
@@ -228,6 +235,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             "--per-day" => {
                 a.per_day = Some(num("--per-day", value("--per-day")?)?.min(100_000) as u32)
             }
+            "--account-per-hour" => {
+                a.account_per_hour = Some(
+                    num("--account-per-hour", value("--account-per-hour")?)?.min(10_000) as u32,
+                )
+            }
             "--session-max-wakes" => {
                 a.session_max_wakes = Some(
                     num("--session-max-wakes", value("--session-max-wakes")?)?.min(100_000) as u32,
@@ -284,7 +296,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             || a.key_env.is_some()
             || a.workdir.is_some()
             || !a.rooms.is_empty()
-            || a.claude.is_some())
+            || (a.claude.is_some() && a.sub != "status"))
     {
         return Err(lang.pick(
             format!("diese Optionen gehören zu `run`, nicht zu `{}`", a.sub),
@@ -416,7 +428,9 @@ fn report_lines(rep: &Report, last_wait: &mut Option<String>, lang: Lang) -> Vec
         }
     }
     if rep.waiting != *last_wait {
-        if let Some(w) = &rep.waiting {
+        if let Some(h) = rep.hold {
+            say(&hold_line(h, lang));
+        } else if let Some(w) = &rep.waiting {
             say(&lang.pick(format!("wartet: {w}"), format!("waiting: {w}")));
         } else if last_wait.is_some() {
             say(lang.pick("läuft wieder", "running again"));
@@ -424,6 +438,60 @@ fn report_lines(rep: &Report, last_wait: &mut Option<String>, lang: Lang) -> Vec
         *last_wait = rep.waiting.clone();
     }
     lines
+}
+
+/// Why a mention waits, in words for people.
+fn hold_line(h: Hold, lang: Lang) -> String {
+    let (why, secs) = match h {
+        Hold::AgentHour { limit, secs } => (
+            lang.pick(
+                format!("die {limit} Weckrufe pro Stunde dieses Agenten sind verbraucht"),
+                format!("the {limit} wakes per hour of this agent are used up"),
+            ),
+            Some(secs),
+        ),
+        Hold::AgentDay { limit, secs } => (
+            lang.pick(
+                format!("die {limit} Weckrufe in 24 Stunden dieses Agenten sind verbraucht"),
+                format!("the {limit} wakes in 24 hours of this agent are used up"),
+            ),
+            Some(secs),
+        ),
+        Hold::AccountHour { limit, secs } => (
+            lang.pick(
+                format!("die {limit} Weckrufe pro Stunde dieses Claude-Kontos sind verbraucht (alle Agenten auf diesem Rechner)"),
+                format!("the {limit} wakes per hour of this Claude account are used up (all agents on this computer)"),
+            ),
+            Some(secs),
+        ),
+        Hold::AccountBusy => (
+            lang.pick(
+                "ein anderer Agent desselben Claude-Kontos läuft gerade auf diesem Rechner; es läuft immer nur einer",
+                "another agent of the same Claude account is running on this computer; one runs at a time",
+            )
+            .to_owned(),
+            None,
+        ),
+        Hold::Ledger => (
+            lang.pick(
+                "die Liste der Weckrufe dieses Kontos lässt sich im Zustandsordner nicht schreiben; ohne sie startet kein Weckruf",
+                "the list of runs of this account cannot be written in the state folder; no wake starts without it",
+            )
+            .to_owned(),
+            None,
+        ),
+    };
+    let next = secs.map_or_else(String::new, |s| {
+        let t = station_account::about(s, lang);
+        lang.pick(
+            format!("; nächster Weckruf in {t}"),
+            format!("; next wake in {t}"),
+        )
+    });
+    lang.pick(
+        format!("wartet: {why}{next}. Die Erwähnung bleibt stehen und geht nicht verloren."),
+        format!("waiting: {why}{next}. The mention stays and is not lost."),
+    )
 }
 
 pub fn main(raw: &[String], lang: Lang) -> ExitCode {
@@ -527,6 +595,9 @@ pub fn build_config(
     if let Some(n) = args.per_day {
         cfg.per_day = n;
     }
+    if let Some(n) = args.account_per_hour {
+        cfg.account_per_hour = n;
+    }
     if let Some(n) = args.session_max_wakes {
         cfg.session_max_wakes = n;
     }
@@ -588,14 +659,121 @@ fn command(args: &Args, dirs: &Dirs, lang: Lang) -> Result<ExitCode, String> {
         "status" => {
             let agent = agent_of(args, dirs, lang)?;
             let p = station_run::paths(dirs, &agent);
-            print!("{}", status_text(&agent, &p, now_secs(), lang));
+            let account = account_now(args.claude.as_deref(), dirs);
+            print!(
+                "{}",
+                status_text(&agent, &p, account.as_ref(), now_secs(), lang)
+            );
             Ok(ExitCode::SUCCESS)
         }
         _ => run(args, dirs, &env_get, lang),
     }
 }
 
-pub fn status_text(agent: &str, p: &station_run::Paths, now: u64, lang: Lang) -> String {
+/// The whole environment of this process. `vars_os`: a variable that is not valid text must not stop the station; it is simply not passed on.
+fn env_all() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// The account a run would use now, asked of `claude auth status` with the environment of a wake.
+fn account_now(claude: Option<&Path>, dirs: &Dirs) -> Option<ClaudeAccount> {
+    // a relative path would be looked up from the folder the program is started in: make it a full one first
+    let explicit = claude.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let program = super::spawn::find_program(explicit.as_deref(), "claude", &|n| System.which(n))?;
+    let cwd = if dirs.state.is_dir() {
+        dirs.state.clone()
+    } else {
+        dirs.home.clone()
+    };
+    station_account::read(
+        &RealSpawn,
+        program,
+        clean_env(env_all(), &[]),
+        cwd,
+        &AtomicBool::new(false),
+    )
+}
+
+/// What is left of the limits of the agent and of its account, and when a wake fits again.
+fn limit_lines(
+    st: &station_run::StationState,
+    state_dir: &Path,
+    account: Option<&ClaudeAccount>,
+    now: u64,
+    lang: Lang,
+) -> String {
+    // the limits of the last station; before the first start, the usual ones
+    let caps = st.caps.unwrap_or_else(|| {
+        Caps::of(&Config::new(
+            "",
+            "",
+            KeySource::Env(String::new()),
+            PathBuf::new(),
+        ))
+    });
+    // the account as it is now; when it cannot be asked, the one the last run counted against
+    let key = account
+        .map(ClaudeAccount::key)
+        .or_else(|| st.account.clone());
+    let theirs = station_account::load_runs(
+        state_dir,
+        key.as_deref().unwrap_or(station_account::UNKNOWN),
+    );
+    let left = |runs: &[u64], window, cap: u32| {
+        cap.saturating_sub(station_account::used(runs, now, window))
+    };
+    let (hour, day) = (
+        left(&st.runs, HOUR, caps.per_hour),
+        left(&st.runs, DAY, caps.per_day),
+    );
+    let of_account = left(&theirs, HOUR, caps.account_per_hour);
+    let mut o = lang.pick(
+        format!(
+            "übrig: noch {hour} von {} in dieser Stunde, noch {day} von {} in 24 Stunden\n",
+            caps.per_hour, caps.per_day
+        ),
+        format!(
+            "left: {hour} of {} in this hour, {day} of {} in 24 hours\n",
+            caps.per_hour, caps.per_day
+        ),
+    );
+    o.push_str(&lang.pick(
+        format!(
+            "Konto: noch {of_account} von {} in dieser Stunde (alle Agenten dieses Kontos auf diesem Rechner)\n",
+            caps.account_per_hour
+        ),
+        format!(
+            "account: {of_account} of {} left in this hour (all agents of this account on this computer)\n",
+            caps.account_per_hour
+        ),
+    ));
+    let wait = [
+        station_account::free_in(&st.runs, now, HOUR, caps.per_hour),
+        station_account::free_in(&st.runs, now, DAY, caps.per_day),
+        station_account::free_in(&theirs, now, HOUR, caps.account_per_hour),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    if let Some(secs) = wait {
+        let t = station_account::about(secs, lang);
+        o.push_str(&lang.pick(
+            format!("verbraucht: nächster Weckruf möglich in {t}\n"),
+            format!("used up: the next wake is possible in {t}\n"),
+        ));
+    }
+    o
+}
+
+pub fn status_text(
+    agent: &str,
+    p: &station_run::Paths,
+    account: Option<&ClaudeAccount>,
+    now: u64,
+    lang: Lang,
+) -> String {
     let st = station_run::StationState::load(&p.state);
     let ss = super::sessions::Sessions::load(&p.sessions);
     let mut o = format!("{} {agent}\n", lang.pick("Agent", "agent"));
@@ -608,29 +786,28 @@ pub fn status_text(agent: &str, p: &station_run::Paths, now: u64, lang: Lang) ->
             lang.pick("nein", "no")
         }
     ));
-    let n = |secs: u64| {
-        st.runs
-            .iter()
-            .filter(|t| now.saturating_sub(**t) < secs)
-            .count()
-    };
+    o.push_str(&station_account::runs_on(account, true, lang));
+    o.push('\n');
+    let n = |secs: u64| station_account::used(&st.runs, now, secs);
     o.push_str(&lang.pick(
         format!(
             "Weckrufe: {} in der letzten Stunde, {} im letzten Tag\n",
-            n(3600),
-            n(86_400)
+            n(HOUR),
+            n(DAY)
         ),
         format!(
             "wakes: {} in the last hour, {} in the last day\n",
-            n(3600),
-            n(86_400)
+            n(HOUR),
+            n(DAY)
         ),
     ));
+    let state_dir = p.state.parent().unwrap_or(Path::new("."));
+    o.push_str(&limit_lines(&st, state_dir, account, now, lang));
     // mentions where the agent may only read: the count of the last day, like the wakes
     let unanswered = st
         .unanswered
         .iter()
-        .filter(|(_, t)| now.saturating_sub(*t) < 86_400)
+        .filter(|(_, t)| now.saturating_sub(*t) < DAY)
         .count();
     if unanswered > 0 {
         o.push_str(&lang.pick(
@@ -653,18 +830,26 @@ pub fn status_text(agent: &str, p: &station_run::Paths, now: u64, lang: Lang) ->
         o.push_str(lang.pick("Sitzungen: noch keine\n", "sessions: none yet\n"));
     }
     for (room, r) in &ss.rooms {
-        let session = r.session.as_ref().map_or_else(
-            || {
-                lang.pick(", keine Sitzung gerade", ", no session now")
-                    .to_owned()
-            },
-            |s| {
-                lang.pick(
-                    format!(", Sitzung {}", short(s)),
-                    format!(", session {}", short(s)),
-                )
-            },
-        );
+        let session = if r.unused(now) {
+            lang.pick(
+                ", 30 Tage nicht geweckt: die nächste Erwähnung beginnt neu",
+                ", not woken for 30 days: the next mention starts a new one",
+            )
+            .to_owned()
+        } else {
+            r.session.as_ref().map_or_else(
+                || {
+                    lang.pick(", keine Sitzung gerade", ", no session now")
+                        .to_owned()
+                },
+                |s| {
+                    lang.pick(
+                        format!(", Sitzung {}", short(s)),
+                        format!(", session {}", short(s)),
+                    )
+                },
+            )
+        };
         let note = match (r.note.is_some(), lang) {
             (false, _) => "",
             (true, Lang::De) => ", Übergabenotiz wartet",
@@ -758,12 +943,6 @@ fn run(
         allow_plain_http: !mcp.is_https(),
     };
     let which = |n: &str| System.which(n);
-    // `vars_os`: a variable that is not valid text must not stop the station; it is simply not passed on
-    let env_all = || {
-        std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect::<Vec<_>>()
-    };
     let now = now_secs;
     let spawn: &dyn Spawn = &RealSpawn;
     STOP.store(false, Ordering::SeqCst);
@@ -860,6 +1039,13 @@ fn run(
             "started for agent {agent}; one session per room is continued when a person of the company mentions it"
         ),
     ));
+    st.read_account();
+    // a service writes this output into a journal or a log file: the name of the account is only for a terminal
+    say(&station_account::runs_on(
+        st.account.as_ref(),
+        std::io::stderr().is_terminal(),
+        lang,
+    ));
     let mut last_wait: Option<String> = None;
     let mut errors = 0u32;
     loop {
@@ -929,6 +1115,7 @@ mod tests {
             woke: vec![("room-1234567890".into(), "ok".into())],
             skipped: vec!["written by an agent", "written by an agent"],
             waiting: None,
+            hold: None,
             fatal: None,
             backoff: false,
             wait_secs: None,
@@ -961,6 +1148,48 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_is_said_once_with_the_time_until_the_next_wake() {
+        let at = |secs| Report {
+            waiting: Some(Hold::AgentHour { limit: 10, secs }.reason()),
+            hold: Some(Hold::AgentHour { limit: 10, secs }),
+            ..Report::default()
+        };
+        let mut last = None;
+        let en = report_lines(&at(600), &mut last, Lang::En);
+        assert_eq!(
+            en,
+            [
+                "waiting: the 10 wakes per hour of this agent are used up; next wake in about 10 min. The mention stays and is not lost."
+            ]
+        );
+        assert!(
+            report_lines(&at(585), &mut last, Lang::En).is_empty(),
+            "the time goes down; the reason is the same"
+        );
+        let de = report_lines(&at(600), &mut None, Lang::De);
+        assert!(
+            de[0].starts_with("wartet: die 10 Weckrufe pro Stunde")
+                && de[0].contains("etwa 10 min"),
+            "{de:?}"
+        );
+        for h in [
+            Hold::AgentDay {
+                limit: 50,
+                secs: 7200,
+            },
+            Hold::AccountHour {
+                limit: 20,
+                secs: 60,
+            },
+            Hold::AccountBusy,
+            Hold::Ledger,
+        ] {
+            assert!(hold_line(h, Lang::En).starts_with("waiting: "));
+            assert!(hold_line(h, Lang::De).starts_with("wartet: "));
+        }
+    }
+
+    #[test]
     fn the_mistakes_are_said_in_german_unless_english_is_asked() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let de = |a: &[&str]| parse(&args(a), Lang::De).unwrap_err();
@@ -976,6 +1205,15 @@ mod tests {
         let a = p(&["status", "--agent", "Demo Bot"]).unwrap();
         assert_eq!(a.agent.as_deref(), Some("Demo Bot"));
         assert!(p(&["status", "--agent", "a\u{7}b"]).is_err());
+    }
+
+    #[test]
+    fn the_account_limit_and_the_program_of_status() {
+        let a = p(&["run", "--account-per-hour", "5"]).unwrap();
+        assert_eq!(a.account_per_hour, Some(5));
+        assert!(p(&["run", "--account-per-hour", "0"]).is_err());
+        assert!(p(&["status", "--claude", "/x/claude"]).is_ok());
+        assert!(p(&["pause", "--claude", "/x/claude"]).is_err());
     }
 
     #[test]

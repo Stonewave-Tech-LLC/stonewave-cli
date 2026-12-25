@@ -30,7 +30,7 @@ pub const DENIED_TOOLS: &str = "Bash,PowerShell,WebFetch,WebSearch,Agent,Write(.
 
 /// Settings given on the command line. `--restricted` already ignores the user, project and local settings files; this says it a second time for the part
 /// that matters most: no hook runs, whatever a file in the folder says. (A hook would run as a shell command with the key in its environment.)
-pub const SETTINGS_JSON: &str = r#"{"disableAllHooks":true}"#;
+pub const SETTINGS_JSON: &str = r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(after("--max-turns").as_deref(), Some("40"));
         assert_eq!(
             after("--settings").as_deref(),
-            Some(r#"{"disableAllHooks":true}"#)
+            Some(r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#)
         );
         let denied_all = after("--disallowedTools").unwrap();
         for planted in [
