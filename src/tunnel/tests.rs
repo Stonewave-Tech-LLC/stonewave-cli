@@ -908,7 +908,7 @@ impl Daemon {
         let (wave, settings, stop) = (self.wave.clone(), self.settings.clone(), self.stop.clone());
         let (server, refused) = (self.server.clone(), self.refused.clone());
         let services = Services {
-            report: Box::new(move || server.look()),
+            report: Box::new(move || Some(server.look())),
             refused: Box::new(move || {
                 refused.fetch_add(1, Ordering::SeqCst);
             }),
@@ -1274,7 +1274,7 @@ fn the_real_curl_transport_carries_the_largest_report_and_reads_bad_frame() {
     let (r2, stop3, settings) = (refused.clone(), stop.clone(), quick());
     let run = thread::spawn(move || {
         let services = Services {
-            report: Box::new(move || report.clone()),
+            report: Box::new(move || Some(report.clone())),
             refused: Box::new(move || {
                 r2.fetch_add(1, Ordering::SeqCst);
             }),

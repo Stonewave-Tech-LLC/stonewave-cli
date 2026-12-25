@@ -362,3 +362,40 @@ fn the_largest_report_is_far_below_what_one_request_may_carry() {
     assert_eq!(v["items"].as_array().unwrap().len(), 64);
     assert!(v.to_string().len() < 160 * 1024, "{}", v.to_string().len());
 }
+
+#[test]
+fn a_look_that_sees_less_than_the_last_one_waits() {
+    let whole = |gaps: Vec<Gap>| {
+        let mut r = report(Vec::new(), gaps);
+        r.systemd_read = true;
+        r
+    };
+    let always = || vec![gap("ports", "needs root".into())];
+    let failed = || {
+        vec![
+            gap("ports", "needs root".into()),
+            gap("docker", "failed".into()),
+        ]
+    };
+    let mut settled = Settled::default();
+    // a gap that was there from the start holds nothing back
+    assert!(settled.passes(&whole(always())));
+    assert!(settled.passes(&whole(always())));
+    // one command that fails once
+    assert!(!settled.passes(&whole(failed())));
+    assert!(settled.passes(&whole(always())));
+    // it stays that way: passed on after the held looks, and from then on
+    for _ in 0..BLIND_LOOKS_HELD {
+        assert!(!settled.passes(&whole(failed())));
+    }
+    assert!(settled.passes(&whole(failed())));
+    assert!(settled.passes(&whole(failed())));
+    // no service list at all is held back too, also as the first look
+    let mut blind = report(Vec::new(), vec![gap("systemd units", "failed".into())]);
+    blind.systemd_read = false;
+    let mut fresh = Settled::default();
+    for _ in 0..BLIND_LOOKS_HELD {
+        assert!(!fresh.passes(&blind));
+    }
+    assert!(fresh.passes(&blind));
+}

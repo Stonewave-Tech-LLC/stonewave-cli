@@ -9,6 +9,7 @@
 //! `pc_health.rs`) and refuses every `open` (`tunnel::Settings::pc`); it keeps its files and its log in the private folders of the user,
 //! and it stays off for good once Wave has cut the PC off (the marker file `revoked`).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,7 +104,7 @@ struct Mode {
     /// How long the loop that waits for a key sleeps between two looks.
     key_wait: Duration,
     /// What looks at the services of this machine for the report to Wave. `None` on a PC: `server services` is for Linux servers.
-    services: Option<fn() -> serde_json::Value>,
+    services: Option<fn() -> crate::services::Report>,
 }
 
 impl Mode {
@@ -115,7 +116,7 @@ impl Mode {
             settings: Settings::default(),
             pc: None,
             key_wait: Duration::from_secs(60),
-            services: Some(services_value),
+            services: Some(services_look),
         }
     }
 
@@ -132,9 +133,21 @@ impl Mode {
     }
 }
 
-/// The `v` of a services frame: what `server services` finds with the rights the daemon has, made to fit what Wave accepts.
-fn services_value() -> serde_json::Value {
-    crate::services_frame::value(now_secs(), &crate::services::collect(&doctor::SYSTEM))
+/// What `server services` finds with the rights the daemon has.
+fn services_look() -> crate::services::Report {
+    crate::services::collect(&doctor::SYSTEM)
+}
+
+/// The `v` of a services frame made of a look, fitted to what Wave accepts; nothing for a look that is held back.
+fn services_value(
+    look: fn() -> crate::services::Report,
+    settled: &RefCell<crate::services_frame::Settled>,
+) -> Option<serde_json::Value> {
+    let r = look();
+    settled
+        .borrow_mut()
+        .passes(&r)
+        .then(|| crate::services_frame::value(now_secs(), &r))
 }
 
 /// The text of the health report of this machine.
@@ -243,13 +256,16 @@ fn serve<T: Transport>(
         }
         say!("stonewaved: {state} {detail}");
     };
-    let services = m.services.map(|look| tunnel::Services {
-        report: Box::new(look),
-        refused: Box::new(|| {
-            say!(
-                "stonewaved: Wave does not take the services report; not sending it again until the daemon restarts"
-            );
-        }),
+    let services = m.services.map(|look| {
+        let settled = RefCell::default();
+        tunnel::Services {
+            report: Box::new(move || services_value(look, &settled)),
+            refused: Box::new(|| {
+                say!(
+                    "stonewaved: Wave does not take the services report; not sending it again until the daemon restarts"
+                );
+            }),
+        }
     });
     match tunnel::run_forever(transport, &m.settings, report, services, &status, stop) {
         End::Revoked => {

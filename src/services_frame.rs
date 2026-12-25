@@ -5,6 +5,8 @@
 //! and what was left out of a list is said under `not_collected`, so that a cut list is never taken for a complete one. Nothing is
 //! read here; the input is what `server services` found. The rules are written down in `docs/relay-protocol.md`.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 
 use crate::services::{Item, Report, SCHEMA, Scope};
@@ -250,6 +252,37 @@ pub fn value(ts: u64, r: &Report) -> Value {
         "items": items,
         "not_collected": bounded(gaps),
     })
+}
+
+/// Looks in a row that are held back because they see less than the last one passed on (or no service list at all). A report
+/// replaces what Wave knows, so one command that fails once would tell it that services are gone. What stays that way is passed on
+/// after these looks, with the reason under `not_collected`: about 15 minutes at the daemon's one look a minute.
+pub const BLIND_LOOKS_HELD: u32 = 15;
+
+/// Which looks of the daemon are passed on to Wave.
+#[derive(Default)]
+pub struct Settled {
+    held: u32,
+    /// What the last report passed on could not look at. `None`: none was passed on yet.
+    not_seen: Option<BTreeSet<&'static str>>,
+}
+
+impl Settled {
+    pub fn passes(&mut self, r: &Report) -> bool {
+        let not_seen: BTreeSet<&'static str> = r.gaps.iter().map(|g| g.what).collect();
+        let sees_less = !r.systemd_read
+            || self
+                .not_seen
+                .as_ref()
+                .is_some_and(|before| !not_seen.is_subset(before));
+        if sees_less && self.held < BLIND_LOOKS_HELD {
+            self.held += 1;
+            return false;
+        }
+        self.held = 0;
+        self.not_seen = Some(not_seen);
+        true
+    }
 }
 
 #[cfg(test)]

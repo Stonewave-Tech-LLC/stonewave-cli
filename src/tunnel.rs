@@ -86,8 +86,9 @@ impl Settings {
 /// The services of the server, as the daemon tells Wave about them: a `services` frame, always in a POST of its own and beside the
 /// line. Nothing about it ends the line, holds up a byte or a health report.
 pub struct Services {
-    /// Looks at the server and returns the `v` of the frame (see `services_frame.rs`). May be slow: it runs commands.
-    pub report: Box<dyn Fn() -> Value + Send>,
+    /// Looks at the server and returns the `v` of the frame (see `services_frame.rs`), or nothing when this look is not to be
+    /// passed on. May be slow: it runs commands.
+    pub report: Box<dyn Fn() -> Option<Value> + Send>,
     /// Called once, when Wave refused the frame and no more are sent until the daemon starts anew.
     pub refused: Box<dyn Fn() + Send>,
 }
@@ -479,8 +480,11 @@ fn services_loop<T: Transport>(
         if Instant::now() < next || current_line(line).is_none() {
             continue;
         }
-        let report = (services.report)();
+        let look = (services.report)();
         next = Instant::now() + s.services_every;
+        let Some(report) = look else {
+            continue;
+        };
         let mut content = report.clone();
         if let Some(o) = content.as_object_mut() {
             o.remove("ts");
