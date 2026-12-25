@@ -386,6 +386,9 @@ pub struct StationState {
     pub done: Vec<String>,
     /// The working folders a station of this agent has used (paths only): `agent disconnect` names them.
     pub workdirs: Vec<String>,
+    /// Folders that were not there and the station made itself (working folder, `rooms`, room folders, their `notes`): the only things in a
+    /// working folder that `agent disconnect` may remove, and only while they are empty.
+    pub made: Vec<String>,
     /// Mentions of the last day in rooms the agent may only read, as (entry id, when seen): counted for `station status`, never answered.
     pub unanswered: Vec<(String, u64)>,
 }
@@ -418,6 +421,11 @@ impl StationState {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect(),
+            made: list("made")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
             unanswered: list("unanswered")
                 .iter()
                 .filter_map(|e| {
@@ -436,6 +444,7 @@ impl StationState {
                 "runs": self.runs,
                 "done": self.done,
                 "workdirs": self.workdirs,
+                "made": self.made,
                 "unanswered": self.unanswered,
             })
             .to_string()
@@ -1080,6 +1089,22 @@ impl<'a> Station<'a> {
         let _ = self.state.save(&self.paths.state);
     }
 
+    /// Notes a folder the station has just made.
+    fn note_made(&mut self, dir: &Path) {
+        let dir = super::dirs::text(dir);
+        if !self.state.made.contains(&dir) {
+            self.state.made.push(dir);
+        }
+    }
+
+    /// Writes down right away what `prepare` made, so it is known even if the station ends before its first look at Wave. For the holder of the
+    /// lock only.
+    pub fn keep_made(&self) {
+        if !self.state.made.is_empty() {
+            self.save_state();
+        }
+    }
+
     /// The first look at the rooms: the names of `--rooms` become ids, once. Without `--rooms` every room the agent may write in is served.
     fn resolve_rooms(&mut self) -> Result<(), RoomsErr> {
         let d = match self.call("rooms", writable_only()) {
@@ -1277,7 +1302,10 @@ impl<'a> Station<'a> {
         }
         let note = dir.join(NOTE);
         let _ = fs::remove_file(&note);
-        let _ = fs::create_dir_all(dir.join("notes"));
+        let notes = dir.join("notes");
+        if fs::symlink_metadata(&notes).is_err() && fs::create_dir_all(&notes).is_ok() {
+            self.note_made(&notes);
+        }
         let prompt = format!("{} The file: {NOTE}", claude::HANDOVER_PROMPT);
         let ran = self
             .run_once(room, dir, &prompt, s.session.as_deref())
@@ -1326,12 +1354,25 @@ impl<'a> Station<'a> {
             KeySource::Env(_) => None,
         };
         // a folder that is not acceptable (a link that leads out, say) stops THIS room, not the whole station
-        if check_workdir(&self.cfg.workdir, &self.dirs, key_file.as_deref()).is_err() {
+        let work = self.cfg.workdir.clone();
+        let new_work = fs::symlink_metadata(&work).is_err();
+        if check_workdir(&work, &self.dirs, key_file.as_deref()).is_err() {
             return Ok(Outcome::FolderRefused);
         }
+        if new_work {
+            self.note_made(&work);
+        }
         let dir = self.room_dir(room);
+        let around = work.join("rooms");
+        let new: Vec<&Path> = [around.as_path(), dir.as_path()]
+            .into_iter()
+            .filter(|d| fs::symlink_metadata(d).is_err())
+            .collect();
         fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create the room folder: {}", e.kind()))?;
+        for d in new {
+            self.note_made(d);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1811,7 +1852,7 @@ fn shell_words(program: &Path, args: &[String]) -> String {
 }
 
 /// Sets the paths and the MCP file up and checks the folder. Called before the first cycle.
-pub fn prepare(st: &Station<'_>) -> Result<Vec<String>, String> {
+pub fn prepare(st: &mut Station<'_>) -> Result<Vec<String>, String> {
     fs::create_dir_all(&st.dirs.state).map_err(|e| {
         format!(
             "cannot create {}: {}",
@@ -1823,7 +1864,12 @@ pub fn prepare(st: &Station<'_>) -> Result<Vec<String>, String> {
         KeySource::File(p) => Some(p.as_path()),
         KeySource::Env(_) => None,
     };
+    let new_work = fs::symlink_metadata(&st.cfg.workdir).is_err();
     let warnings = check_workdir(&st.cfg.workdir, &st.dirs, key_file)?;
+    if new_work {
+        let work = st.cfg.workdir.clone();
+        st.note_made(&work);
+    }
     st.write_mcp_file()
         .map_err(|e| format!("cannot write the MCP file: {}", e.kind()))?;
     Ok(warnings)

@@ -115,7 +115,7 @@ All in the same private folders as the key (`~/.config/wave`, `~/.local/state/wa
 
 | File | Holds |
 |---|---|
-| `<agent>.station.json` | the inbox position, the times of the wakes of the last day (for the limits), the ids of the entries already woken for (so a page that is read again does not wake twice), the ids of the last day's mentions in rooms the agent may only read, and the working folders used (paths) |
+| `<agent>.station.json` | the inbox position, the times of the wakes of the last day (for the limits), the ids of the entries already woken for (so a page that is read again does not wake twice), the ids of the last day's mentions in rooms the agent may only read, the working folders used and the folders the station made (paths) |
 | `<agent>.sessions.json` | per room: session id, number of wakes, handover note path. **No text.** |
 | `<agent>.mcp.json` | the MCP file of a wake: the address and the *name* of the key variable. **No key** |
 | `<agent>.runs.log` | one line per run: time, room, how it ended, seconds, turns, estimated cost. **No text** |
@@ -123,9 +123,16 @@ All in the same private folders as the key (`~/.config/wave`, `~/.local/state/wa
 | `<agent>.station.lock` | held by the running station (locked at the system, so it is free again however the station ends) and removed when it ends; holds the process id |
 | `<agent>.station.child` | the process id of the wake that is going; a new station refuses to start while that process is still alive |
 
-`stonewave agent disconnect` removes these files of the agent (and its profile), and refuses while its station runs. It then names the working
-folder and Claude Code's session history of that folder and asks before deleting each; the default is No, and with `--yes` or without a terminal
-both are kept. A station service set up by the menu is not removed by `disconnect`.
+`stonewave agent disconnect` removes these files of the agent (and its profile), and refuses while its station runs. In the working
+folder it removes no file at all: the station writes none there, so whatever is in it was written by the agent's runs or by someone else. It
+offers to remove only folders that the station itself created, recorded, and that are empty now (default No; kept with `--yes` or without a
+terminal). A folder that was there before, a link or junction, and a folder another agent works in are never removed. The working folder that
+stays and Claude Code's session history are named, so you can delete them yourself. A station of an earlier version recorded nothing: then
+nothing in the folder is touched. The entry `wave` stays in the
+engine while another agent on this computer uses the same program.
+
+A station service set up by the menu is not removed by the command `disconnect`. The menu's own "disconnect" stops that service first (and starts
+it again if disconnecting fails), then removes it.
 
 ## What was tested, and what was not
 

@@ -541,8 +541,9 @@ configuration, and every text shown passes a filter that cuts out anything shape
 extends it: `status` shows the date and warns 14 days before, and then you run `stonewave agent connect` again. `rotate` replaces a key
 you fear is exposed (a new key with the old one, **the same expiry**; the old one stops working) and restarts the wake service.
 `disconnect` revokes the key in Wave **first** (without a connection it refuses, unless `--keep-remote`; a 401 means it was
-already dead), then removes exactly what this tool made, including the files of the agent's station. It refuses while that station runs, and
-asks before it deletes the agent's working folder or Claude Code's history of it (default No; kept with `--yes`).
+already dead), then removes exactly what this tool made, including the files of the agent's station; the entry `wave` stays in the engine while
+another agent uses the same program. It refuses while that station runs. It deletes no file in the agent's working folder: it only offers to remove empty folders the station
+itself created (default No; kept with `--yes`), and names what stays, including Claude Code's history of it.
 
 **Files.** `~/.config/wave/<agent>.key`, `~/.config/wave/<agent>.json` (what was created, for `disconnect`; no key inside),
 `~/.config/wave/fleet-watch.mjs` and `~/.local/state/wave/<agent>.wake.log` (on Windows all of them are in `%LOCALAPPDATA%\wave\`), plus the engine's own

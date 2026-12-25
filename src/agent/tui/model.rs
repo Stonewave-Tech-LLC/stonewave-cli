@@ -297,8 +297,12 @@ pub enum Await {
     /// Something that just needs a line saying it worked.
     Told(String),
     Foreground,
-    /// `agent disconnect` is running; what is left of the agent is removed after it.
-    Disconnect(String),
+    /// The station service is being stopped, because `agent disconnect` refuses while the station runs; `bool`: it was running.
+    StopForDisconnect(String, bool),
+    /// `agent disconnect` is running; what is left of the agent is removed after it. `bool`: start the service again if it fails.
+    Disconnect(String, bool),
+    /// The disconnect failed and the service stopped for it is being started again.
+    RestartAfterDisconnect,
     /// A command of the server area whose output becomes a page in the style of the demos.
     Report(ReportKind),
     /// The `setup --dry-run` preview is running; the question follows.
@@ -311,6 +315,18 @@ pub enum Await {
     UpdateCheck,
     /// `update` ran with the terminal; this is said afterwards.
     UpdateRan,
+}
+
+const DISCONNECT_FAILED: &str = "Das Trennen ist nicht gelungen; es wurde nichts weiter gelöscht.";
+
+/// The command the menu disconnects a connected agent with.
+fn disconnect_command(agent: &str) -> Effect {
+    Effect::Interactive {
+        args: ["agent", "disconnect", "--agent", agent, "--yes"]
+            .iter()
+            .map(|w| (*w).to_owned())
+            .collect(),
+    }
 }
 
 // ------------------------------------------------------------------ screens
@@ -2328,12 +2344,20 @@ impl App {
                 }
                 let (yes, await_) = if row.connected {
                     lines.push("Der Agent wird in Wave abgemeldet und sein Schlüssel auf diesem Computer gelöscht (`stonewave agent disconnect`). Danach wird alles Übrige gelöscht.".to_owned());
-                    (
-                        Effect::Interactive {
-                            args: words(&["agent", "disconnect", "--agent", &name, "--yes"]),
-                        },
-                        Await::Disconnect(name.clone()),
-                    )
+                    if let ServiceState::Installed { active } = row.service {
+                        (
+                            Effect::ServiceControl {
+                                agent: name.clone(),
+                                what: "stop",
+                            },
+                            Await::StopForDisconnect(name.clone(), active),
+                        )
+                    } else {
+                        (
+                            disconnect_command(&name),
+                            Await::Disconnect(name.clone(), false),
+                        )
+                    }
                 } else {
                     lines.push("Die Einrichtung des Agenten auf diesem Computer wird gelöscht. In Wave und im Secret-Store bleibt er unverändert.".to_owned());
                     (
@@ -3113,17 +3137,22 @@ impl App {
                     );
                     return vec![Effect::Refresh];
                 }
-                Await::Disconnect(agent) => {
+                Await::Disconnect(agent, restart) => {
                     if code == 0 {
                         // what is left of the agent here goes after the sign-off in Wave
                         self.awaiting = Await::Told(format!("{agent} ist getrennt."));
                         self.busy = Some("Einen Moment …".into());
                         return vec![Effect::Forget { agent }];
                     }
-                    self.say(
-                        Level::Bad,
-                        "Das Trennen ist nicht gelungen; es wurde nichts weiter gelöscht.",
-                    );
+                    if restart {
+                        self.awaiting = Await::RestartAfterDisconnect;
+                        self.busy = Some("Einen Moment …".into());
+                        return vec![Effect::ServiceControl {
+                            agent,
+                            what: "start",
+                        }];
+                    }
+                    self.say(Level::Bad, DISCONNECT_FAILED);
                     return vec![Effect::Refresh];
                 }
                 _ => {}
@@ -3159,6 +3188,20 @@ impl App {
                 }
             }
             Event::Done(r) => match awaiting {
+                // whether or not the stop worked: the command itself refuses, and changes nothing, while the station runs
+                Await::StopForDisconnect(agent, active) => {
+                    let command = disconnect_command(&agent);
+                    self.awaiting = Await::Disconnect(agent, active);
+                    return vec![command];
+                }
+                Await::RestartAfterDisconnect => {
+                    let after = match r {
+                        Ok(_) => "Der Dienst läuft wieder.".to_owned(),
+                        Err(e) => format!("Der Dienst ließ sich nicht wieder starten: {e}"),
+                    };
+                    self.say(Level::Bad, &format!("{DISCONNECT_FAILED} {after}"));
+                    return vec![Effect::Refresh];
+                }
                 Await::Install => {
                     if let Some(w) = self.wizard() {
                         match r {

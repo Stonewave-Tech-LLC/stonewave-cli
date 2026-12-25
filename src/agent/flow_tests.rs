@@ -1188,12 +1188,25 @@ fn disconnect(rig: &Rig, exec: &Fake, ui: &mut TestUi, yes: bool, keep_remote: b
     .unwrap()
 }
 
-/// What a station of `agent-demo` leaves behind: its files, a working folder with one room and Claude Code's history of that room.
+/// What a station of `agent-demo` leaves behind: its files, a working folder it made with one room, and Claude Code's history of that room.
 struct StationLeftovers {
     files: Vec<PathBuf>,
     others: PathBuf,
     work: PathBuf,
     history: PathBuf,
+}
+
+/// Writes what the station of `agent` noted: the folders it worked in and the ones it made.
+fn station_noted(rig: &Rig, agent: &str, workdirs: &[&Path], made: &[&Path]) {
+    std::fs::create_dir_all(&rig.dirs.state).unwrap();
+    let text = |all: &[&Path]| all.iter().map(|p| super::dirs::text(p)).collect();
+    station_run::StationState {
+        workdirs: text(workdirs),
+        made: text(made),
+        ..Default::default()
+    }
+    .save(&station_run::paths(&rig.dirs, agent).state)
+    .unwrap();
 }
 
 fn station_leftovers(rig: &Rig) -> StationLeftovers {
@@ -1211,12 +1224,20 @@ fn station_leftovers(rig: &Rig) -> StationLeftovers {
     for f in &files {
         std::fs::write(f, "{}").unwrap();
     }
+    let mut sessions = super::sessions::Sessions::default();
+    sessions.put("r-1", Default::default());
+    sessions.save(&files[1]).unwrap();
     let others = station_run::paths(&rig.dirs, "agent-demo2").runs_log;
     std::fs::write(&others, "another agent's").unwrap();
     let work = rig.dirs.home.join("wave-agents").join("agent-demo");
     let room = work.join("rooms").join("r-1");
     std::fs::create_dir_all(&room).unwrap();
-    std::fs::write(room.join("notes.md"), "written by the agent").unwrap();
+    station_noted(
+        rig,
+        "agent-demo",
+        &[&work],
+        &[&work, &work.join("rooms"), &room],
+    );
     let name: String = super::dirs::text(&room)
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -1232,21 +1253,37 @@ fn station_leftovers(rig: &Rig) -> StationLeftovers {
     }
 }
 
+/// `disconnect` of `agent-demo` with a yes to every question: the rig, and what was said and asked.
+fn disconnect_saying_yes(rig: &Rig) -> TestUi {
+    let mut ui = TestUi::new(&[true, true, true]);
+    let out = disconnect_named(rig, &mut ui);
+    assert!(matches!(out, Outcome::Done), "{}", ui.text());
+    ui
+}
+
+fn demo_rig() -> (Rig, StationLeftovers) {
+    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
+    connected(&rig, false);
+    let left = station_leftovers(&rig);
+    (rig, left)
+}
+
 #[test]
 fn disconnect_removes_the_station_files_and_only_names_the_folders_without_a_yes() {
     for yes in [true, false] {
-        let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
-        connected(&rig, false);
-        let left = station_leftovers(&rig);
-        // with --yes nothing is asked about folders; else the person confirms the disconnect and says nothing more
-        let mut ui = TestUi::new(if yes { &[] } else { &[true] });
+        let (rig, left) = demo_rig();
+        let mut ui = if yes {
+            TestUi::new(&[])
+        } else {
+            // yes to disconnecting, no to the folders
+            TestUi::new(&[true, false])
+        };
         let out = disconnect(&rig, &Fake::new(&[]), &mut ui, yes, false);
         assert!(matches!(out, Outcome::Done), "{}", ui.text());
         for f in &left.files {
             assert!(!f.exists(), "{}", f.display());
         }
-        assert!(!station_run::paths(&rig.dirs, "agent-demo").lock.exists());
-        assert!(left.others.exists(), "only this agent's files");
+        assert!(left.others.exists(), "another agent's file stays");
         assert!(left.work.join("rooms").join("r-1").exists());
         assert!(left.history.exists());
         let text = ui.text();
@@ -1255,41 +1292,157 @@ fn disconnect_removes_the_station_files_and_only_names_the_folders_without_a_yes
                 && text.contains(&super::dirs::text(&left.history)),
             "{text}"
         );
-        assert_eq!(ui.asked.len(), if yes { 0 } else { 3 });
+        assert_eq!(ui.asked.len(), if yes { 0 } else { 2 });
     }
 }
 
 #[test]
-fn disconnect_deletes_the_folders_when_the_person_says_so() {
-    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
-    connected(&rig, false);
-    let left = station_leftovers(&rig);
-    let mut ui = TestUi::new(&[true, true, true]);
-    let out = disconnect(&rig, &Fake::new(&[]), &mut ui, false, false);
-    assert!(matches!(out, Outcome::Done), "{}", ui.text());
-    assert!(!left.work.exists() && !left.history.exists());
-    assert!(rig.dirs.claude_home.join("projects").exists());
+fn disconnect_removes_the_empty_folders_the_station_made_after_a_yes_and_no_history() {
+    let (rig, left) = demo_rig();
+    let ui = disconnect_saying_yes(&rig);
+    assert!(!left.work.exists(), "{}", ui.text());
+    assert_eq!(ui.asked.len(), 2);
+    // the history is Claude Code's, not the station's: only named
+    assert!(left.history.join("s.jsonl").exists());
+    assert!(ui.text().contains(&super::dirs::text(&left.history)));
 }
 
 #[test]
-fn disconnect_does_not_offer_a_folder_another_agent_works_in() {
-    let rig = Rig::new(Os::Linux, vec![], vec![reply(200, r#"{"revoked":1}"#)]);
-    connected(&rig, false);
-    let left = station_leftovers(&rig);
-    station_run::StationState {
-        workdirs: vec![super::dirs::text(&left.work)],
-        ..Default::default()
-    }
-    .save(&station_run::paths(&rig.dirs, "agent-other").state)
-    .unwrap();
+fn disconnect_never_removes_a_folder_that_was_there_before_or_a_file_in_it() {
+    let (rig, _) = demo_rig();
+    // `station run --workdir Documents`: the station made only what is under `rooms`
+    let docs = rig.dirs.home.join("Documents");
+    let rooms = docs.join("rooms");
+    let (empty, written) = (rooms.join("r-1"), rooms.join("r-2"));
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&written).unwrap();
+    std::fs::write(docs.join("letter.txt"), "mine").unwrap();
+    std::fs::write(written.join("notes.md"), "written by the agent").unwrap();
+    station_noted(&rig, "agent-demo", &[&docs], &[&rooms, &empty, &written]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(!empty.exists(), "{}", ui.text());
+    assert!(docs.join("letter.txt").exists() && written.join("notes.md").exists());
+    assert!(
+        ui.text().contains(&super::dirs::text(&docs)),
+        "{}",
+        ui.text()
+    );
+
+    // nothing but the station's own empty folders inside: they go, the person's folder stays
+    let (rig, _) = demo_rig();
+    let docs = rig.dirs.home.join("Documents");
+    let room = docs.join("rooms").join("r-1");
+    std::fs::create_dir_all(&room).unwrap();
+    station_noted(&rig, "agent-demo", &[&docs], &[&docs.join("rooms"), &room]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        docs.exists() && !docs.join("rooms").exists(),
+        "{}",
+        ui.text()
+    );
+}
+
+#[test]
+fn disconnect_keeps_a_folder_the_station_made_once_something_else_is_in_it() {
+    let (rig, left) = demo_rig();
+    let rooms = left.work.join("rooms");
+    let empty = rooms.join("r-2");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::write(rooms.join("r-1").join("mine.txt"), "added later").unwrap();
+    station_noted(
+        &rig,
+        "agent-demo",
+        &[&left.work],
+        &[&left.work, &rooms, &rooms.join("r-1"), &empty],
+    );
+    let ui = disconnect_saying_yes(&rig);
+    assert!(rooms.join("r-1").join("mine.txt").exists(), "{}", ui.text());
+    assert!(!empty.exists(), "{}", ui.text());
+}
+
+#[test]
+fn disconnect_only_says_where_a_working_folder_is_when_nothing_was_noted_as_made() {
+    let (rig, left) = demo_rig();
+    // the state of an earlier version
+    station_noted(&rig, "agent-demo", &[&left.work], &[]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        left.work.join("rooms").join("r-1").exists(),
+        "{}",
+        ui.text()
+    );
+    assert!(ui.text().contains(&super::dirs::text(&left.work)));
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+#[test]
+fn disconnect_leaves_the_folder_of_a_second_agent_inside_alone() {
+    let (rig, left) = demo_rig();
+    let inner = left.work.join("rooms").join("r-1").join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    station_noted(&rig, "agent-other", &[&inner], &[&inner]);
     state::sample("agent-other")
         .save(&rig.dirs.state_file("agent-other"))
         .unwrap();
-    let mut ui = TestUi::new(&[true, true, true]);
-    let out = disconnect_named(&rig, &mut ui);
-    assert!(matches!(out, Outcome::Done), "{}", ui.text());
-    assert!(left.work.exists() && left.history.exists());
+    let ui = disconnect_saying_yes(&rig);
+    assert!(inner.exists(), "{}", ui.text());
     assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+    assert!(ui.text().contains("agent-other"));
+}
+
+#[test]
+fn disconnect_counts_an_agent_that_has_only_a_station_file_as_a_user_of_a_folder() {
+    let (rig, left) = demo_rig();
+    // run with `--key-env`: no key file, no connection, no profile
+    station_noted(&rig, "agent-env", &[&left.work], &[]);
+    let ui = disconnect_saying_yes(&rig);
+    assert!(
+        left.work.join("rooms").join("r-1").exists(),
+        "{}",
+        ui.text()
+    );
+    assert_eq!(ui.asked.len(), 1, "only the disconnect itself is asked");
+}
+
+/// A symlink to a folder (on Windows a junction, which needs no rights).
+fn link_folder(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn disconnect_never_follows_or_removes_a_link_inside() {
+    let (rig, left) = demo_rig();
+    let rooms = left.work.join("rooms");
+    let (outside, empty_outside) = (rig.dirs.home.join("outside"), rig.dirs.home.join("bare"));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&empty_outside).unwrap();
+    std::fs::write(outside.join("theirs.txt"), "not ours").unwrap();
+    // one link where the station once made a room folder, one that something else put there
+    let (was_a_room, foreign) = (rooms.join("r-2"), rooms.join("r-1").join("elsewhere"));
+    link_folder(&was_a_room, &empty_outside);
+    link_folder(&foreign, &outside);
+    station_noted(
+        &rig,
+        "agent-demo",
+        &[&left.work],
+        &[&left.work, &rooms, &rooms.join("r-1"), &was_a_room],
+    );
+    let ui = disconnect_saying_yes(&rig);
+    assert!(outside.join("theirs.txt").exists(), "{}", ui.text());
+    assert!(empty_outside.exists());
+    assert!(std::fs::symlink_metadata(&was_a_room).is_ok());
+    assert!(std::fs::symlink_metadata(&foreign).is_ok());
 }
 
 fn disconnect_named(rig: &Rig, ui: &mut TestUi) -> Outcome {

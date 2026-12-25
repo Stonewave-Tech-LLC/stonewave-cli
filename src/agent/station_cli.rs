@@ -833,7 +833,7 @@ fn run(
         });
     }
     check_claude(&st.cfg, &which, lang)?;
-    let warnings = station_run::prepare(&st)?;
+    let warnings = station_run::prepare(&mut st)?;
     for w in &warnings {
         say(&format!("{}: {w}", lang.pick("Warnung", "warning")));
     }
@@ -841,6 +841,7 @@ fn run(
     let _signals = Signals::install();
     // one station per agent: a second one would share the inbox position and wake twice
     let _lock = station_run::Lock::acquire(&st.paths.lock)?;
+    st.keep_made();
     if let Some(pid) = station_run::previous_wake_running(&st.paths.child) {
         return Err(lang.pick(
             format!(

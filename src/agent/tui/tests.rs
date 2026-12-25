@@ -773,6 +773,35 @@ fn disconnecting_signs_off_first_and_only_then_forgets_the_rest() {
     assert!(r.screen().contains("nicht gelungen"));
 }
 
+#[test]
+fn disconnecting_an_agent_with_a_service_stops_the_station_first() {
+    for (active, code) in [(true, 0), (true, 1), (false, 1)] {
+        let mut a = with_profile(row("claude"));
+        a.service = ServiceState::Installed { active };
+        let mut s = snap();
+        s.agents = vec![a.clone()];
+        let mut r = Rig::with(s);
+        r.world.interactive_code = code;
+        open_action(&mut r, &a, AgentAction::Disconnect);
+        r.keys(&[Key::Down, Key::Enter]);
+        let mut expected = vec![
+            "service stop claude",
+            "interactive agent disconnect --agent claude --yes",
+        ];
+        if code == 0 {
+            expected.push("forget claude");
+            assert!(r.screen().contains("getrennt"), "{}", r.screen());
+        } else {
+            // a service that was running runs again when the disconnect failed
+            if active {
+                expected.push("service start claude");
+            }
+            assert!(r.screen().contains("nicht gelungen"), "{}", r.screen());
+        }
+        assert_eq!(r.calls(), expected, "active={active} code={code}");
+    }
+}
+
 // ------------------------------------------------------------------ "Agent hinzufügen"
 
 fn add(r: &mut Rig) -> &Add {

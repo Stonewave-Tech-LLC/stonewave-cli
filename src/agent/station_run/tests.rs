@@ -1058,7 +1058,7 @@ fn the_first_start_answers_what_was_written_since_the_agent_was_connected_once_p
         inbox(
             vec![
                 said("e-0", "r-1", 41, "2026-12-01T09:59:59Z"),
-                said("e-1", "r-1", 42, "2026-12-01T10:00:01Z"),
+                said("e-1", "r-1", 42, "2026-12-01T10:00:00.000Z"),
                 // the same moment as the connection, written with an offset
                 said("e-2", "r-2", 43, "2026-12-01T11:00:00+01:00"),
                 said("e-3", "r-1", 44, "2026-12-02T08:00:00.123Z"),
@@ -1546,6 +1546,7 @@ fn the_status_text_says_sessions_and_counts_without_any_text() {
         runs: vec![1_000, 1_100],
         done: vec![],
         workdirs: vec![],
+        made: vec![],
         unanswered: vec![],
     }
     .save(&p.state)
@@ -1764,4 +1765,45 @@ fn the_wake_writes_its_process_id_where_a_new_station_can_find_it() {
     let st = make(&r, cfg(&r), &wave, &spawn, &no_program);
     let req = st.plan("x", None, &st.cfg.workdir).unwrap();
     assert_eq!(req.pid_file, Some(st.paths.child.clone()));
+}
+
+#[test]
+fn only_the_folders_the_station_makes_itself_are_noted_as_made() {
+    let r = rig("made");
+    let wave = Wave::new();
+    let spawn = Recorder::new(vec![ok_run(SID1)]);
+    // the working folder is not there yet: the station makes it
+    let mut c = cfg(&r);
+    c.workdir = r.root.join("home").join("new-folder");
+    let work = c.workdir.clone();
+    let mut st = make(&r, c, &wave, &spawn, &no_program);
+    prepare(&mut st).unwrap();
+    st.keep_made();
+    let text = crate::agent::dirs::text(&work);
+    assert_eq!(
+        StationState::load(&r.dirs.state.join("demo.station.json")).made,
+        vec![text.clone()]
+    );
+    wave.say("inbox", inbox(vec![], 1));
+    st.cycle();
+    wave.say(
+        "inbox",
+        inbox(vec![item("e-1", "r-1", 2, "member", false, "hello")], 2),
+    );
+    st.cycle();
+    let below = |p: PathBuf| crate::agent::dirs::text(&p);
+    assert_eq!(
+        st.state.made,
+        vec![
+            text,
+            below(work.join("rooms")),
+            below(work.join("rooms").join("r-1"))
+        ]
+    );
+
+    // a folder that was already there is the person's: not noted
+    let r = rig("notmade");
+    let mut st = make(&r, cfg(&r), &wave, &spawn, &no_program);
+    prepare(&mut st).unwrap();
+    assert!(st.state.made.is_empty());
 }

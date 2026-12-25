@@ -1,5 +1,6 @@
 //! `stonewave agent status | rotate | disconnect | run`: everything after the connect.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -841,8 +842,31 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
 
     // ---- exactly what was recorded
     let mut problems = 0;
+    // the entry `wave` is one per program: it stays while another agent on this computer uses it
+    let also_uses = st.mcp_entry.as_ref().and_then(|entry| {
+        state::list(&ctx.dirs.config)
+            .into_iter()
+            .filter(|(n, _)| *n != name)
+            .find_map(|(n, p)| {
+                let other = State::load(&p).ok()?.mcp_entry?;
+                (other.kind == entry.kind).then_some(n)
+            })
+    });
     if let Some(entry) = &st.mcp_entry {
         match Engine::parse(&entry.kind) {
+            Some(e) if also_uses.is_some() => {
+                let other = also_uses.as_deref().unwrap_or_default();
+                ui.ok(
+                    lang.pick("Eintrag im Programm", "Engine entry"),
+                    &lang.pick(
+                        format!(
+                            "`wave` bleibt in {}: auch der Agent {other} nutzt ihn",
+                            e.label()
+                        ),
+                        format!("`wave` stays in {}: agent {other} uses it too", e.label()),
+                    ),
+                );
+            }
             Some(e) => {
                 let program = e.program().and_then(|p| ctx.exec.which(p));
                 match engine::unregister(e, ctx.exec, program.as_deref(), ctx.dirs) {
@@ -1005,7 +1029,6 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
     }
     ui.blank();
     ui.heading(lang.pick("Getrennt", "Disconnected"));
-    let mut all_well = true;
     for (other, folder) in &left.shared {
         ui.note(&lang.pick(
             format!(
@@ -1015,26 +1038,23 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
             format!("Kept: {} is also used by agent {other}.", folder.display()),
         ));
     }
-    all_well &= offer_to_remove(
+    let all_well = offer_to_remove(ui, o.yes, lang, &left.empty)?;
+    name_kept(
         ui,
-        o.yes,
-        lang,
         lang.pick(
-            "Der Arbeitsordner des Agenten (was er dort geschrieben hat):",
-            "The working folder of the agent (what it wrote there):",
+            "Bleibt liegen, mit allem, was darin ist (der Arbeitsordner):",
+            "Stays, with everything in it (the working folder):",
         ),
-        &left.folders,
-    )?;
-    all_well &= offer_to_remove(
+        &left.stays,
+    );
+    name_kept(
         ui,
-        o.yes,
-        lang,
         lang.pick(
-            "Die Sitzungen von Claude Code zu diesem Ordner (was gesprochen wurde):",
-            "Claude Code's session history for that folder (what was said):",
+            "Die Sitzungen von Claude Code dazu bleiben liegen (was gesprochen wurde):",
+            "Claude Code's session history for it stays (what was said):",
         ),
         &left.history,
-    )?;
+    );
     ui.flush()?;
     Ok(if all_well {
         Outcome::Done
@@ -1043,32 +1063,42 @@ pub fn disconnect(ctx: &Ctx<'_>, ui: &mut dyn Ui, o: &DisconnectOpts<'_>) -> Res
     })
 }
 
-/// Names the folders and asks; they stay unless the person says yes. With `--yes`, or with nobody to ask, they are only named.
-fn offer_to_remove(
-    ui: &mut dyn Ui,
-    yes: bool,
-    lang: Lang,
-    what: &str,
-    folders: &[PathBuf],
-) -> Result<bool> {
+/// Names what `disconnect` does not touch, so the person can remove it themselves.
+fn name_kept(ui: &mut dyn Ui, what: &str, folders: &[PathBuf]) {
     if folders.is_empty() {
-        return Ok(true);
+        return;
     }
     ui.blank();
     ui.note(what);
     for f in folders {
         ui.note(&super::dirs::text(f));
     }
-    if yes || !ui.can_ask() || !ui.ask(lang.pick("Auch das löschen?", "Delete this too?"))? {
+}
+
+/// Offers the empty folders the station made (deepest first). They stay unless the person says yes; with `--yes`, or with nobody to ask, they
+/// are only named. `remove_dir` refuses a folder with anything in it, so nothing that was written meanwhile can go with them.
+fn offer_to_remove(ui: &mut dyn Ui, yes: bool, lang: Lang, empty: &[PathBuf]) -> Result<bool> {
+    if empty.is_empty() {
+        return Ok(true);
+    }
+    name_kept(
+        ui,
+        lang.pick(
+            "Leere Ordner, die die Station angelegt hat:",
+            "Empty folders the station made:",
+        ),
+        empty,
+    );
+    if yes || !ui.can_ask() || !ui.ask(lang.pick("Diese auch löschen?", "Delete these too?"))? {
         ui.note(lang.pick(
-            "Behalten. Du kannst es selbst löschen.",
-            "Kept. You can delete it yourself.",
+            "Behalten. Du kannst sie selbst löschen.",
+            "Kept. You can delete them yourself.",
         ));
         return Ok(true);
     }
     let mut all_well = true;
-    for f in folders {
-        match std::fs::remove_dir_all(f) {
+    for f in empty {
+        match std::fs::remove_dir(f) {
             Ok(()) => ui.ok(lang.pick("Gelöscht", "Deleted"), &super::dirs::text(f)),
             Err(e) => {
                 all_well = false;
@@ -1085,9 +1115,11 @@ fn offer_to_remove(
 /// What a station of an agent leaves outside this program's own files.
 #[derive(Debug, Default)]
 struct StationLeft {
-    /// Working folders that exist and belong to this agent alone.
-    folders: Vec<PathBuf>,
-    /// Claude Code's session history of the room folders inside them.
+    /// Folders the station made that hold nothing but each other, deepest first: all that may be removed.
+    empty: Vec<PathBuf>,
+    /// Working folders of this agent alone that stay.
+    stays: Vec<PathBuf>,
+    /// Claude Code's session history of the room folders inside them: only named.
     history: Vec<PathBuf>,
     /// Folders another agent uses too: `(that agent, the folder)`.
     shared: Vec<(String, PathBuf)>,
@@ -1121,6 +1153,14 @@ impl StationLeft {
         let mut others: Vec<String> = state::list_keys(&dirs.config);
         others.extend(state::list(&dirs.config).into_iter().map(|x| x.0));
         others.extend(profile::list(dirs).into_iter().map(|p| p.agent));
+        // an agent whose key comes from the environment may have left nothing but what its station noted
+        if let Ok(rd) = std::fs::read_dir(&dirs.state) {
+            others.extend(rd.flatten().filter_map(|e| {
+                let file = e.file_name().into_string().ok()?;
+                let agent = file.strip_suffix(".station.json")?;
+                crate::connect::is_agent_slug(agent).then(|| agent.to_owned())
+            }));
+        }
         others.sort();
         others.dedup();
         others.retain(|o| o != agent);
@@ -1135,6 +1175,11 @@ impl StationLeft {
 
         let mut left = StationLeft::default();
         let rooms = Sessions::load(&files.sessions).rooms;
+        let made: Vec<PathBuf> = StationState::load(&files.state)
+            .made
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         let mut seen: Vec<PathBuf> = Vec::new();
         for work in workdirs_of(dirs, agent, &files.state) {
             // only a place a station would work in: never the home folder, a root or a folder with keys or logins
@@ -1143,7 +1188,8 @@ impl StationLeft {
                 continue;
             }
             seen.push(work.clone());
-            let exists = std::fs::symlink_metadata(&work).is_ok_and(|m| m.is_dir());
+            // a link is never taken for a folder of the station
+            let exists = real_folder(&work);
             let here = station_run::real(&work);
             let overlaps = |w: &Path| {
                 let w = station_run::real(w);
@@ -1156,15 +1202,17 @@ impl StationLeft {
                 }
                 continue;
             }
-            let mut ids: Vec<String> = rooms.keys().cloned().collect();
-            if let Ok(rd) = std::fs::read_dir(work.join("rooms")) {
-                ids.extend(
-                    rd.flatten()
-                        .filter_map(|e| e.file_name().into_string().ok()),
-                );
-            }
-            for id in ids.iter().filter(|id| profile::plain_id(id)) {
-                let room = work.join("rooms").join(id);
+            // the rooms the station has used here
+            let around = work.join("rooms");
+            let mut ids: BTreeSet<String> = rooms.keys().cloned().collect();
+            ids.extend(
+                made.iter()
+                    .filter(|m| m.parent() == Some(around.as_path()))
+                    .filter_map(|m| m.file_name()?.to_str().map(str::to_owned)),
+            );
+            ids.retain(|id| profile::plain_id(id));
+            for id in &ids {
+                let room = around.join(id);
                 // Claude Code names the folder after the place as the system says it (links followed)
                 let real = std::fs::canonicalize(&room).ok().map(|p| {
                     let t = super::dirs::text(&p);
@@ -1180,12 +1228,48 @@ impl StationLeft {
                     }
                 }
             }
-            if exists {
-                left.folders.push(work);
+            if !exists {
+                continue;
+            }
+            left.empty.extend(empty_made(&work, &made));
+            if !left.empty.contains(&work) {
+                left.stays.push(work);
             }
         }
         left
     }
+}
+
+/// A folder that is really one: not a link, not a junction.
+fn real_folder(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// Of the folders the station made in `work` (or `work` itself), those that hold nothing but each other, deepest first. A folder reached
+/// through a link does not count.
+fn empty_made(work: &Path, made: &[PathBuf]) -> Vec<PathBuf> {
+    let plain = |dir: &Path| {
+        let Ok(rest) = dir.strip_prefix(work) else {
+            return false;
+        };
+        let mut at = work.to_path_buf();
+        real_folder(&at)
+            && rest.components().all(|c| {
+                at.push(c);
+                matches!(c, std::path::Component::Normal(_)) && real_folder(&at)
+            })
+    };
+    let mut candidates: Vec<&PathBuf> = made.iter().filter(|d| plain(d)).collect();
+    candidates.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut empty: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        let nothing_else = std::fs::read_dir(dir)
+            .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| empty.contains(&e.path()))));
+        if nothing_else && !empty.contains(dir) {
+            empty.push(dir.clone());
+        }
+    }
+    empty
 }
 
 // ------------------------------------------------------------------ run
