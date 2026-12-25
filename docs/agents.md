@@ -101,7 +101,8 @@ only when a person told you to.
 ## What only a person may do
 
 The table in `src/actions.rs` is the one list. A new action is for people only unless someone releases it on purpose. In agent mode the CLI
-checks the table before anything happens. A command that is not in the table is refused too.
+checks, before anything happens, the command the program is about to run. A command that is not in the table is refused too, and so is a command line
+the program cannot read.
 
 The groups, in plain words:
 

@@ -109,6 +109,7 @@ pub struct Args {
     pub model: Option<String>,
     pub dry_run: bool,
     pub once: bool,
+    pub json: bool,
 }
 
 pub(crate) fn env_name_ok(s: &str) -> bool {
@@ -119,7 +120,15 @@ pub(crate) fn env_name_ok(s: &str) -> bool {
 }
 
 /// The words after `stonewave agent station`, or what is wrong with them in words of `lang`.
+#[cfg(test)]
 pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
+    let a = read(raw, lang)?;
+    check(&a, lang)?;
+    Ok(a)
+}
+
+/// The words and options. Whether they go together is [`check`]'s.
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = raw.iter().cloned();
     while let Some(arg) = it.next() {
@@ -149,8 +158,11 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         };
         match flag.as_str() {
             "-h" | "--help" | "help" => {
-                a.sub = "help".into();
-                return Ok(a);
+                // help carries nothing else
+                return Ok(Args {
+                    sub: "help".into(),
+                    ..Args::default()
+                });
             }
             "--agent" => {
                 let v = value("--agent")?;
@@ -249,6 +261,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             }
             "--dry-run" => a.dry_run = true,
             "--once" => a.once = true,
+            "--json" => a.json = true,
             s if s.starts_with('-') => {
                 return Err(lang.pick(
                     format!("unbekannte Option {s}"),
@@ -277,6 +290,18 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     if a.sub.is_empty() {
         a.sub = "help".into();
     }
+    Ok(a)
+}
+
+/// Whether the options fit the command.
+pub(crate) fn check(a: &Args, lang: Lang) -> Result<(), String> {
+    // there is no JSON form; it is turned down here, after the command is known
+    if a.json {
+        return Err(lang.pick(
+            "unbekannte Option --json".into(),
+            "unknown option --json".into(),
+        ));
+    }
     if a.sub != "run"
         && (a.dry_run
             || a.once
@@ -291,7 +316,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             format!("these options belong to `run`, not to `{}`", a.sub),
         ));
     }
-    Ok(a)
+    Ok(())
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -398,20 +423,7 @@ fn report_lines(rep: &Report, last_wait: &mut Option<String>, lang: Lang) -> Vec
     lines
 }
 
-pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    let args = match parse(raw, lang) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!(
-                "stonewave agent station: {e}\n{}",
-                lang.pick(
-                    "Hilfe: `stonewave agent station --help`.",
-                    "Try `stonewave agent station --help`."
-                )
-            );
-            return ExitCode::from(2);
-        }
-    };
+pub(crate) fn run_args(args: Args, lang: Lang) -> ExitCode {
     if args.sub == "help" {
         print!("{}", help(lang));
         return ExitCode::SUCCESS;

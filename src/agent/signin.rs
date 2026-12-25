@@ -962,16 +962,16 @@ pub fn help(lang: Lang) -> &'static str {
 }
 
 #[derive(Debug)]
-struct Args {
-    cmd: Cmd,
-    json: bool,
-    account: Option<String>,
-    wave: Option<String>,
-    no_browser: bool,
+pub(crate) struct Args {
+    pub(crate) cmd: Cmd,
+    pub(crate) json: bool,
+    pub(crate) account: Option<String>,
+    pub(crate) wave: Option<String>,
+    pub(crate) no_browser: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Cmd {
+pub(crate) enum Cmd {
     Login,
     Logout,
     Whoami,
@@ -987,7 +987,15 @@ pub(crate) fn accepts(raw: &[String]) -> bool {
     parse(raw, Lang::En).is_ok()
 }
 
+#[cfg(test)]
 fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
+    let a = read(raw, lang)?;
+    check(&a, lang)?;
+    Ok(a)
+}
+
+/// The words and options of one of these commands.
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<Args, String> {
     let mut a = Args {
         cmd: Cmd::Help,
         json: false,
@@ -1052,7 +1060,13 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
                 .into());
         }
     };
-    if a.json
+    Ok(a)
+}
+
+/// Whether the options fit the command.
+pub(crate) fn check(a: &Args, lang: Lang) -> Result<(), String> {
+    if a.cmd != Cmd::Help
+        && a.json
         && !matches!(
             a.cmd,
             Cmd::Whoami | Cmd::CompanyShow | Cmd::Fleet | Cmd::Account
@@ -1065,7 +1079,7 @@ fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             )
             .into());
     }
-    Ok(a)
+    Ok(())
 }
 
 fn env_url(name: &str) -> Option<String> {
@@ -1084,20 +1098,7 @@ fn may_sign_in_inline(json: bool, person_present: bool, no_input: bool) -> bool 
     !json && person_present && !no_input
 }
 
-pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    let args = match parse(raw, lang) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!(
-                "stonewave: {e}\n{}",
-                lang.pick(
-                    "Hilfe: `stonewave login --help`.",
-                    "Try `stonewave login --help`."
-                )
-            );
-            return ExitCode::from(2);
-        }
-    };
+pub(crate) fn run(args: Args, lang: Lang) -> ExitCode {
     if args.cmd == Cmd::Help {
         print!("{}", help(lang));
         return ExitCode::SUCCESS;

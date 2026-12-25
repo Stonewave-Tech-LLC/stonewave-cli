@@ -839,6 +839,7 @@ pub static ACTIONS: &[Action] = &[
 
 /// Commands that are not in the table on purpose: `banner` plays a demo, `daemon` is the service part of a connected machine and `agent-shell`
 /// is the forced command of the agent's ssh; none is something a user does. (`connect --demo` and `status --demo` are demos of listed commands.)
+#[cfg(test)]
 pub const NOT_ACTIONS: &[&str] = &["banner", "daemon", "agent-shell"];
 
 /// The actions that are released for agents, on purpose. Everything not in this list is for people only. These only read: this computer's
@@ -1163,13 +1164,13 @@ Options:
 ";
 
 #[derive(Debug, PartialEq, Eq)]
-struct Opts {
+pub(crate) struct Opts {
     json: bool,
     area: Option<Area>,
-    help: bool,
+    pub(crate) help: bool,
 }
 
-fn parse(raw: &[String], lang: Lang) -> Result<Opts, String> {
+pub(crate) fn parse(raw: &[String], lang: Lang) -> Result<Opts, String> {
     let mut o = Opts {
         json: false,
         area: None,
@@ -1218,20 +1219,7 @@ fn parse(raw: &[String], lang: Lang) -> Result<Opts, String> {
 }
 
 /// `stonewave actions [--json] [--area <area>]`. Exit code 0; 2 is a wrong command line.
-pub fn main(raw: &[String], lang: Lang) -> ExitCode {
-    let o = match parse(raw, lang) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!(
-                "stonewave actions: {e}\n{}",
-                lang.pick(
-                    "Hilfe: `stonewave actions --help`.",
-                    "Try `stonewave actions --help`."
-                )
-            );
-            return ExitCode::from(2);
-        }
-    };
+pub(crate) fn run(o: Opts, lang: Lang) -> ExitCode {
     if o.help {
         print!("{}", lang.pick(HELP_DE, HELP_EN));
         return ExitCode::SUCCESS;

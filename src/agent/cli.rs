@@ -150,7 +150,15 @@ fn slug_ok(s: &str) -> bool {
 }
 
 /// The words after `stonewave agent`, or what is wrong with them in words of `lang` (German unless `--lang en`; exit code 2 either way).
+#[cfg(test)]
 pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
+    let (mut a, used) = read(raw, lang)?;
+    check(&mut a, &used, lang)?;
+    Ok(a)
+}
+
+/// The words and options, and which of the options were given. Whether they go together is [`check`]'s.
+pub(crate) fn read(raw: &[String], lang: Lang) -> Result<(Args, Vec<&'static str>), String> {
     let mut a = Args {
         sub: Sub::Help,
         engine: None,
@@ -201,7 +209,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         match flag.as_str() {
             "-h" | "--help" | "help" => {
                 a.sub = Sub::Help;
-                return Ok(a);
+                return Ok((a, used));
             }
             "--engine" => {
                 let v = value("--engine")?;
@@ -338,7 +346,14 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
     }
     if !sub_set {
         a.sub = Sub::Help;
-        return Ok(a);
+    }
+    Ok((a, used))
+}
+
+/// Whether the options fit the command.
+pub(crate) fn check(a: &mut Args, used: &[&'static str], lang: Lang) -> Result<(), String> {
+    if a.sub == Sub::Help {
+        return Ok(());
     }
     let allowed: &[&str] = match a.sub {
         Sub::Connect => &[
@@ -362,7 +377,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
         Sub::Inbox | Sub::Call => &["--agent"],
         Sub::Help => &[],
     };
-    for u in used {
+    for &u in used {
         if !allowed.contains(&u) {
             return Err(lang.pick(
                 format!("{u} geht nicht mit `{}`", sub_name(a.sub)),
@@ -429,7 +444,7 @@ pub fn parse(raw: &[String], lang: Lang) -> Result<Args, String> {
             )
             .into());
     }
-    Ok(a)
+    Ok(())
 }
 
 fn sub_name(s: Sub) -> &'static str {
