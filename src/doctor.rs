@@ -436,12 +436,22 @@ pub(crate) fn output_within(mut command: Command, timeout: Duration, tree: bool)
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    // Windows: a script leaves its program running when it is ended, so such a command gets a job. What it leaves behind after a normal
+    // end stays.
+    #[cfg(windows)]
+    let (mut child, job) = if tree {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let (child, job) = crate::winjob::Job::spawn(&mut command, CREATE_NO_WINDOW, false).ok()?;
+        (child, Some(job))
+    } else {
+        (command.spawn().ok()?, None)
+    };
+    #[cfg(not(windows))]
+    let (mut child, _) = (command.spawn().ok()?, tree);
     let out = drain(child.stdout.take()?);
     let err = drain(child.stderr.take()?);
     let started = Instant::now();
@@ -453,8 +463,9 @@ pub(crate) fn output_within(mut command: Command, timeout: Duration, tree: bool)
             }
             _ => {
                 // The readers end when the pipes close; they are left to finish on their own.
-                if tree {
-                    end_tree(child.id());
+                #[cfg(windows)]
+                if let Some(job) = &job {
+                    job.end();
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -468,23 +479,6 @@ pub(crate) fn output_within(mut command: Command, timeout: Duration, tree: bool)
         stdout: out.finish(deadline),
         stderr: err.finish(deadline),
     })
-}
-
-/// Ends the processes a child of ours has started, by the child's id (on Windows ending a script leaves its program running).
-fn end_tree(pid: u32) {
-    #[cfg(windows)]
-    if let Some(dir) = crate::update::system_directory() {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new(dir.join("taskkill.exe"))
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    let _ = pid;
 }
 
 // ---------------------------------------------------------------- parsers

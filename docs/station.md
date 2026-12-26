@@ -224,8 +224,8 @@ Tested (`cargo test`; the Linux row also ran in a throw-away WSL as a normal use
   `mcp__wave` admits Wave's tools, that `--restricted` still finds a subscription login, and that `${WAVE_AGENT_KEY}` is expanded inside a file given with
   `--mcp-config`. The first real run on a real machine decides these. The same holds for what `claude auth status` prints (the station reads it as
   the documentation describes it; tests use a stand-in).
-- macOS and Windows: the station builds and its unit tests pass on Windows; the process-ending code on Windows (`taskkill` of the child's tree) and every
-  wake on macOS have not run.
+- macOS and Windows: the station builds and its unit tests pass on Windows; the process-ending code on Windows (one job object per run) is tested with stand-in programs, and every
+  wake on macOS has not run.
 - The live line to Wave's doorbell (a wake in about a second instead of up to 15): slice 2.
 - Codex, Grok, Gemini: slice 2.
 - Commands for a wake (git, tests), the key proxy and a separate user or sandbox: slice 3. Until then a wake cannot run a command at all.
