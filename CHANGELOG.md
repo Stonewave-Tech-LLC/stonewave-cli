@@ -6,13 +6,14 @@
 
 - Stopping an agent run, or a run reaching its time limit, now ends exactly that run: the agent and everything it started.
 - Something a run leaves running after it has finished is now closed with it, as was already so on Linux and macOS.
-- A station that is running keeps the old behaviour until it is restarted. Before updating: `stonewave agent station pause`, wait until no run
-  is going, update, then start the station again.
+- A station that is running keeps the old behaviour until it is restarted. Before updating: `stonewave agent station pause` and wait until
+  no run is going. Then update, start the station again and run `stonewave agent station resume`; without `resume` it stays paused. With more
+  than one agent, add `--agent <name>` to each of these commands.
 
 **Agents that wake up on a mention**
 
 - There is now also a limit per Claude account: 20 runs an hour across all agents on the computer. A mention that has to wait is answered later.
-- The wake service and `stonewave agent inbox` can now get past an inbox entry that is too large. (`station run` can not yet.)
+- `stonewave agent inbox` can now get past an inbox entry that is too large. (`station run` can not yet.)
 
 **Servers**
 
