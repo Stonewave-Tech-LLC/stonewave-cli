@@ -152,6 +152,7 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList,
         EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, OpenProcess,
@@ -224,15 +225,23 @@ mod tests {
         out
     }
 
-    /// The `ping` that `parent` started, other than `not`. `parent` is a child whose handle the caller holds.
-    fn ping_started_by(parent: u32, not: u32) -> Held {
+    /// Is `process` in `job`? Asked of Windows, not worked out from ids.
+    fn in_job(process: HANDLE, job: &Job) -> bool {
+        let mut inside = 0;
+        // SAFETY: both handles are open.
+        unsafe { IsProcessInJob(process, job.0, &mut inside) != 0 && inside != 0 }
+    }
+
+    /// The `ping` that `parent` started. `parent` is a child whose handle the caller holds, and is in `job`. A parent id alone does not make
+    /// a process this test's own, so only a member of the job is taken: nothing else is ever ended.
+    fn ping_in_job(job: &Job, parent: u32) -> Held {
         let until = Instant::now() + Duration::from_secs(20);
         loop {
-            let found = processes().into_iter().find(|(pid, pp, name)| {
-                *pp == parent && *pid != not && name.eq_ignore_ascii_case("ping.exe")
-            });
-            if let Some((pid, _, _)) = found {
-                // SAFETY: the returned handle is checked.
+            for (pid, pp, name) in processes() {
+                if pp != parent || !name.eq_ignore_ascii_case("ping.exe") {
+                    continue;
+                }
+                // SAFETY: the returned handle is checked, and closed below unless it is kept.
                 let h = unsafe {
                     OpenProcess(
                         PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -240,8 +249,16 @@ mod tests {
                         pid,
                     )
                 };
-                assert!(!h.is_null(), "open the grandchild");
-                return Held(h);
+                if h.is_null() {
+                    continue;
+                }
+                if in_job(h, job) {
+                    return Held(h);
+                }
+                // SAFETY: opened above and not kept.
+                unsafe {
+                    CloseHandle(h);
+                }
             }
             assert!(Instant::now() < until, "the grandchild did not start");
             std::thread::sleep(Duration::from_millis(50));
@@ -313,7 +330,8 @@ mod tests {
                 .any(|(pid, pp, _)| *pid == outsider_id && *pp == child.id()),
             "the outsider names the child as its parent"
         );
-        let grandchild = ping_started_by(child.id(), outsider_id);
+        assert!(!in_job(outsider.0, &job));
+        let grandchild = ping_in_job(&job, child.id());
 
         job.end();
 
@@ -328,7 +346,7 @@ mod tests {
     #[test]
     fn dropping_a_job_that_kills_on_close_ends_the_grandchild() {
         let (mut child, job) = Job::spawn(&mut parent_of_a_ping(), CREATE_NO_WINDOW, true).unwrap();
-        let grandchild = ping_started_by(child.id(), 0);
+        let grandchild = ping_in_job(&job, child.id());
         drop(job);
         assert!(grandchild.ends_within(Duration::from_secs(10)));
         child.wait().unwrap();
@@ -338,17 +356,46 @@ mod tests {
     fn a_job_without_kill_on_close_leaves_its_processes_when_dropped() {
         let (mut child, job) =
             Job::spawn(&mut parent_of_a_ping(), CREATE_NO_WINDOW, false).unwrap();
-        let grandchild = ping_started_by(child.id(), 0);
+        let grandchild = ping_in_job(&job, child.id());
         drop(job);
         assert!(!grandchild.ends_within(Duration::from_secs(1)));
         drop(grandchild);
         child.wait().unwrap();
     }
 
+    /// What `doctor` runs for a script: on time out the program the script started ends too. The `ping` holds the file open, which can only
+    /// be removed once it is gone.
+    #[test]
+    fn a_script_that_takes_too_long_is_ended_with_its_program() {
+        let file = std::env::temp_dir().join(format!("stonewave-job-{}.txt", std::process::id()));
+        let mut command = Command::new(system("cmd.exe"));
+        command
+            .args(["/d", "/c"])
+            .arg(system("PING.EXE"))
+            .args(["-n", "30", "127.0.0.1", ">"])
+            .arg(&file);
+        assert!(crate::doctor::output_within(command, Duration::from_secs(2), true).is_none());
+        assert!(file.exists(), "the program had started");
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::remove_file(&file).is_err() {
+            assert!(Instant::now() < until, "something still holds the file");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     #[test]
     fn no_place_ends_processes_by_following_parent_ids() {
-        for source in [include_str!("agent/spawn.rs"), include_str!("doctor.rs")] {
-            assert!(!source.contains("\"/T\""));
+        fn look(folder: &std::path::Path) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    look(&path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    assert!(!source.contains("\"/T\""), "{}", path.display());
+                }
+            }
         }
+        look(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     }
 }

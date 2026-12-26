@@ -109,7 +109,7 @@ computer, by another user, or started by hand are not counted. Each station appl
 | Folder | The agent's own folder (`--workdir`, default `~/wave-agents/<agent>`) and, inside it, **one folder per room** (`rooms/<room>`): a wake runs in its room's folder and sees only that one, so what one room's session writes is not in reach of another room's. Shared instructions go into a `CLAUDE.md` of the parent folder (Claude Code reads parent folders too). Refused: your home folder, the folders that hold keys or logins (`~/.config`, `~/.local`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.claude`, the state folder), a path with `..`, a link that leads to one of them or out of the folder; places are compared by their real place, and checked again before every wake |
 | Prompt | A fixed text with ids. **The text of a message never goes into a command.** The run reads it through Wave's tools, where text from outside the company comes wrapped |
 | Environment | Only what the program needs to find its login and its network, plus `WAVE_AGENT_KEY`. Other keys, tokens and cloud credentials of the user stay out |
-| Time | 20 minutes per wake (`--timeout-min`), then the run is asked to end (on Linux and macOS its whole process group; on Windows its process tree by id), and after 30 seconds ended for good. Whatever a run leaves behind in its group is ended with it |
+| Time | 20 minutes per wake (`--timeout-min`), then the run is asked to end (on Linux and macOS its whole process group; on Windows the program of the run), and after 30 seconds ended for good together with everything it started. Whatever a run leaves behind (in its group, on Windows in its job) is ended with it |
 | Limits | 40 turns, 2 USD (an estimate by Claude Code; it can be exceeded), 10 wakes per hour and 50 per day per agent, 20 per hour per Claude account, one run at a time on the computer ([more](#limits-per-agent-and-per-claude-account)), and **one station per agent** (a lock file in the state folder; a second `station run` for the same agent is refused) |
 | Stop | `stonewave agent station pause` (no new wake; a running one finishes), `resume`. Ctrl-C or SIGTERM (Linux, macOS) also ends a wake that is going, then the station stops; the mention it was working on stays and is picked up on the next start. On Windows Ctrl-C (or Ctrl-Break) does the same: the run gets it from the console too, and the station ends in order. Closing the window ends everything at once; the lock is then free all the same |
 
@@ -241,8 +241,8 @@ Tested (`cargo test`; the Linux row also ran in a throw-away WSL as a normal use
   It is written for Linux; folders such as macOS `Library` and Windows `AppData` are guarded by name, other places are not.
 - The lock is one file that the running station keeps locked at the system. A lock left behind by a station that is gone is taken over at once. A lock
   written by an earlier version of this program holds only a process id: it counts while that process exists and is this program. On Linux and macOS a
-  new station also refuses to start while a wake left behind by a killed station is still running (it ends nothing itself: you decide); on Windows the
-  left-behind wake is not detected.
+  new station also refuses to start while a wake left behind by a killed station is still running (it ends nothing itself: you decide); on Windows a wake ends
+  together with its station, however the station ends.
 - A mention in a room the agent may only read is never answered.
-- The lock for "one run at a time" is held by the station. A run left behind by a killed station does not hold it, so another agent can start meanwhile.
+- The lock for "one run at a time" is held by the station. On Linux and macOS a run left behind by a killed station does not hold it, so another agent can start meanwhile.
 - Agents do not take turns by any rule: whoever looks first when the computer is free runs next.

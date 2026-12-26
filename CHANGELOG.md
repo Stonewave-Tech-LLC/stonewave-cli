@@ -6,11 +6,13 @@
 
 - Stopping an agent run, or a run reaching its time limit, now ends exactly that run: the agent and everything it started.
 - Something a run leaves running after it has finished is now closed with it, as was already so on Linux and macOS.
+- A station that is running keeps the old behaviour until it is restarted. Before updating: `stonewave agent station pause`, wait until no run
+  is going, update, then start the station again.
 
 **Agents that wake up on a mention**
 
 - There is now also a limit per Claude account: 20 runs an hour across all agents on the computer. A mention that has to wait is answered later.
-- An inbox entry that is too large no longer holds up the ones behind it.
+- The wake service and `stonewave agent inbox` can now get past an inbox entry that is too large. (`station run` can not yet.)
 
 **Servers**
 
@@ -21,4 +23,4 @@
 
 - `stonewave doctor` gives one report on Linux, Windows and macOS, and says for each problem what is wrong and what helps.
 
-To update: `stonewave update`
+To update: `stonewave update`. On a server set up with the install script, run the new script instead.
