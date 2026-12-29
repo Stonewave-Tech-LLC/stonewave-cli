@@ -2,15 +2,18 @@
 //!
 //! The station never goes through a shell and never hands a run the whole environment of the user: [`clean_env`] lets through only what
 //! the program needs to find its own login and its network, plus the one variable the station adds (the agent's key).
-//! A run that takes longer than its time limit, or that the station is told to stop for, is ended: the whole group first politely, then for good.
+//! A run that takes longer than its time limit, or that the station is told to stop for, is ended with everything it started: first asked politely, then for good.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use crate::winjob::Job;
 
 /// At most this much of a run's output is kept (the rest is read and thrown away so the program never blocks on a full pipe).
 pub const OUT_MAX: usize = 4 * 1024 * 1024;
@@ -161,45 +164,71 @@ fn signal_group(pid: u32, sig: i32) {
     }
 }
 
-#[cfg(unix)]
-fn ask_to_end(child: &mut std::process::Child) {
-    signal_group(child.id(), libc::SIGTERM);
+/// A started run: the program, and with it everything it starts (Unix: its process group; Windows: its job).
+struct Started {
+    child: Child,
+    #[cfg(windows)]
+    job: Job,
 }
 
 #[cfg(unix)]
-fn end_for_good(child: &mut std::process::Child) {
-    signal_group(child.id(), libc::SIGKILL);
-    let _ = child.kill();
+impl Started {
+    fn new(mut cmd: Command) -> io::Result<Started> {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        Ok(Started {
+            child: cmd.spawn()?,
+        })
+    }
+
+    fn ask_to_end(&mut self) {
+        signal_group(self.child.id(), libc::SIGTERM);
+    }
+
+    fn end_for_good(&mut self) {
+        signal_group(self.child.id(), libc::SIGKILL);
+        let _ = self.child.kill();
+    }
+
+    /// What a run left behind (a grandchild that kept the pipes open) is ended too.
+    fn end_leftovers(&self) {
+        signal_group(self.child.id(), libc::SIGKILL);
+    }
 }
 
-/// What a run left behind in its group (a grandchild that kept the pipes open) is ended too.
-#[cfg(unix)]
-fn clean_up_group(child: &std::process::Child) {
-    signal_group(child.id(), libc::SIGKILL);
-}
+#[cfg(windows)]
+impl Started {
+    fn new(mut cmd: Command) -> io::Result<Started> {
+        let (child, job) = Job::spawn(&mut cmd, 0, true)?;
+        Ok(Started { child, job })
+    }
 
-#[cfg(not(unix))]
-fn clean_up_group(_: &std::process::Child) {}
+    /// Asks the program itself, by its process id, which is its own for as long as its handle is held. Nothing follows parent ids from
+    /// there. This only reaches a program with a window; the job ends everything after the grace period.
+    fn ask_to_end(&mut self) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Some(system) = crate::update::system_directory() else {
+            return;
+        };
+        let _ = Command::new(system.join("taskkill.exe"))
+            .args(["/PID", &self.child.id().to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 
-#[cfg(not(unix))]
-fn ask_to_end(child: &mut std::process::Child) {
-    // the child's own tree, by its process id; nothing is ended by name. Without /F this only works for programs with a window or console;
-    // the hard end after the grace period is the one that always works.
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child.id().to_string(), "/T"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
+    fn end_for_good(&mut self) {
+        self.job.end();
+        let _ = self.child.kill();
+    }
 
-#[cfg(not(unix))]
-fn end_for_good(child: &mut std::process::Child) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
+    /// What a run left behind (a grandchild that kept the pipes open) is ended too.
+    fn end_leftovers(&self) {
+        self.job.end();
+    }
 }
 
 impl Spawn for RealSpawn {
@@ -213,13 +242,8 @@ impl Spawn for RealSpawn {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        let mut run = match Started::new(cmd) {
+            Ok(r) => r,
             Err(e) => {
                 return RunOut {
                     ended: Ended::CouldNotStart(e.kind().to_string()),
@@ -230,14 +254,14 @@ impl Spawn for RealSpawn {
             }
         };
         if let Some(p) = &req.pid_file {
-            let _ = std::fs::write(p, child.id().to_string());
+            let _ = std::fs::write(p, run.child.id().to_string());
         }
-        let out = child.stdout.take().map(drain);
-        let err = child.stderr.take().map(drain);
+        let out = run.child.stdout.take().map(drain);
+        let err = run.child.stderr.take().map(drain);
         let mut asked: Option<Instant> = None;
         let mut why: Option<Ended> = None;
         let status = loop {
-            match child.try_wait() {
+            match run.child.try_wait() {
                 Ok(Some(s)) => break Some(s),
                 Ok(None) => {}
                 Err(_) => break None,
@@ -251,18 +275,18 @@ impl Spawn for RealSpawn {
                 }
                 if why.is_some() {
                     asked = Some(now);
-                    ask_to_end(&mut child);
+                    run.ask_to_end();
                 }
             } else if let Some(t) = asked
                 && now.duration_since(t) >= req.grace
             {
-                end_for_good(&mut child);
-                break child.wait().ok();
+                run.end_for_good();
+                break run.child.wait().ok();
             }
             thread::sleep(Duration::from_millis(50));
         };
         // a program that left a helper behind holding the pipes open must not keep the station waiting
-        clean_up_group(&child);
+        run.end_leftovers();
         if let Some(p) = &req.pid_file {
             let _ = std::fs::remove_file(p);
         }
@@ -523,6 +547,68 @@ mod tests {
         assert_eq!(o.stdout.len(), OUT_MAX);
         let o = go(&req(dir.join("nope"), &dir, Duration::from_secs(5)));
         assert!(matches!(o.ended, Ended::CouldNotStart(_)));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// A run of `cmd` with `line`; only what a system program needs is in its environment.
+    fn req(line: &[&str], timeout: Duration) -> RunReq {
+        let system = crate::update::system_directory().expect("system folder");
+        let mut args = vec!["/d".to_owned(), "/c".to_owned()];
+        args.extend(line.iter().map(|s| (*s).to_owned()));
+        RunReq {
+            program: system.join("cmd.exe"),
+            args,
+            env: clean_env(std::env::vars(), &[]),
+            cwd: std::env::temp_dir(),
+            timeout,
+            grace: Duration::from_millis(300),
+            pid_file: None,
+        }
+    }
+
+    /// The `ping` started by `cmd` holds the run's output open: a run that returns soon has ended it too.
+    #[test]
+    fn a_run_that_is_too_slow_is_ended_with_its_children() {
+        let r = req(&["ping", "-n", "120", "127.0.0.1"], Duration::from_secs(1));
+        let t = Instant::now();
+        let o = RealSpawn.run(&r, &AtomicBool::new(false));
+        assert_eq!(o.ended, Ended::TimedOut);
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "ended in time: {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_helper_that_outlives_the_run_does_not_keep_the_station_waiting() {
+        let r = req(
+            &[
+                "start",
+                "/b",
+                "ping",
+                "-n",
+                "120",
+                "127.0.0.1",
+                "&",
+                "echo",
+                "done",
+            ],
+            Duration::from_secs(60),
+        );
+        let t = Instant::now();
+        let o = RealSpawn.run(&r, &AtomicBool::new(false));
+        assert_eq!(o.ended, Ended::Exited(Some(0)));
+        assert!(o.stdout.contains("done"), "{}", o.stdout);
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "did not wait for the helper: {:?}",
+            t.elapsed()
+        );
     }
 }
 

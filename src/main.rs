@@ -45,6 +45,8 @@ mod tunnel;
 mod ui;
 mod update;
 mod updates;
+#[cfg(windows)]
+mod winjob;
 
 use std::process::ExitCode;
 
