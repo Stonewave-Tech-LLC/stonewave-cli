@@ -1060,6 +1060,8 @@ fn every_code_that_can_be_yellow_or_red_has_one_sentence_for_the_problem_and_one
         "arch_unsupported",
         "arch_unknown",
         "systemd_missing",
+        "agent_ssh_port_taken",
+        "agent_ssh_down",
         "openssh_missing",
         "openssh_old",
         "openssh_unknown",

@@ -401,7 +401,7 @@ With `sudo stonewave connect` that sign-in is the first step of the whole connec
    machine; the account of Stonewave goes with the relay of Stonewave only), proving with a signature that the key is ours and for this sign-in only,
 3. run the base setup (below), which starts the daemon,
 4. the daemon holds one **outbound** HTTPS line to Wave, reports health once a minute, reports which services run on the server
-   (as `server services` finds them) and hands byte streams to the agent SSH on `127.0.0.1:2222`. A new server starts with no rights for the agent. See [docs/relay-protocol.md](docs/relay-protocol.md).
+   (as `server services` finds them) and hands byte streams to the agent SSH on `127.0.0.1:2222` (or the port setup took instead). A new server starts with no rights for the agent. See [docs/relay-protocol.md](docs/relay-protocol.md).
 
 Nothing on the machine changes before Wave has accepted the key. `--trust-file <file>` trusts admin device keys right away
 (until Wave hands them over); `--yes` skips the question. `stonewave status` shows the line, the agent SSH and the last
@@ -630,7 +630,7 @@ they write, the audit log and the daemon's own log lines are English in both: th
 | 0 Precheck | the `doctor` checks; a failed one stops, outbound access is only needed later | – |
 | 1 Users | `stonewave-agent` (no password, no sudo, never in `sudo`, `admin`, `wheel`, `docker`...) and `stonewave` for the daemon | user there? |
 | 2 Admin keys | `/etc/stonewave/ssh/trusted_admin_cas`: keys are added, never removed here. Only `ssh-ed25519` and `ecdsa-sha2-nistp256`, one per line, no options | key already in? |
-| 3 Agent SSH | a second `sshd` on `127.0.0.1:2222` only: certificates only, user `stonewave-agent` only, forced command `stonewave agent-shell`, no forwarding, no terminal, its own host key and revocation list. Allowed principals: `sw.read`, `sw.logs`, `sw.health`. A new config is tested with `sshd -t` before it replaces the old one. **The server's own sshd is not touched** | config the same? |
+| 3 Agent SSH | a second `sshd` on `127.0.0.1:2222` only (where another program holds that port, the next free one; `setup` says who holds it and keeps the port it took): certificates only, user `stonewave-agent` only, forced command `stonewave agent-shell`, no forwarding, no terminal, its own host key and revocation list. Allowed principals: `sw.read`, `sw.logs`, `sw.health`. A new config is tested with `sshd -t` before it replaces the old one. **The server's own sshd is not touched** | config the same? |
 | 4 Daemon | `stonewaved.service` as user `stonewave`, in a systemd cage (no capabilities, `ProtectSystem=strict`, only IPv4/IPv6/Unix sockets) | running, right version? |
 | 5 Firewall | reports only. This build never changes a firewall: a wrong rule can lock the admin out | – |
 | 6 Logbook | `/var/log/stonewave/audit.jsonl` and logrotate | there? |

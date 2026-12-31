@@ -10,6 +10,7 @@
 //! and it stays off for good once Wave has cut the PC off (the marker file `revoked`).
 
 use std::cell::RefCell;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,7 @@ use crate::connect::Account;
 use crate::pc_service::{self, Layout, PcLog};
 use crate::relay::{self, Identity, Paths, ServerKey};
 use crate::tunnel::{self, CurlTransport, EXIT_REVOKED, End, Settings, Transport};
-use crate::{doctor, health};
+use crate::{doctor, health, setup, sshport};
 
 /// Where the lines of the daemon go: the log file of a PC (see [`install_log`]), else standard error (the journal of a Linux server).
 static LOG: Mutex<Option<PcLog>> = Mutex::new(None);
@@ -113,7 +114,14 @@ impl Mode {
             paths: Paths::system(),
             health_file: PathBuf::from(HEALTH_FILE),
             tunnel_file: PathBuf::from(TUNNEL_FILE),
-            settings: Settings::default(),
+            settings: Settings {
+                // setup takes another port where the usual one is taken, and writes it into the configuration of the agent sshd
+                agent_addr: Some(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    sshport::in_config(std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref()),
+                ))),
+                ..Settings::default()
+            },
             pc: None,
             key_wait: Duration::from_secs(60),
             services: Some(services_look),

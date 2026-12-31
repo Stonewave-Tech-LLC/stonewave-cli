@@ -210,6 +210,8 @@ fn classify(c: &Check) -> Option<(&'static str, Value)> {
         "arch" if d.starts_with("unknown") => ("arch_unknown", Value::Null),
         "arch" => ("arch_unsupported", json!({"arch": first(d)})),
         "systemd" => ("systemd_missing", Value::Null),
+        "agent_ssh" if d.starts_with("port ") => ("agent_ssh_port_taken", Value::Null),
+        "agent_ssh" => ("agent_ssh_down", Value::Null),
         "openssh" if d.starts_with("no sshd") => ("openssh_missing", Value::Null),
         "openssh" if d.contains("needs") => ("openssh_old", Value::Null),
         "openssh" => ("openssh_unknown", Value::Null),
@@ -942,6 +944,26 @@ pub fn advice_for(code: &str, facts: &Value) -> Option<Advice> {
                 "Nimm einen Server, auf dem systemd läuft.",
             ),
         ),
+        "agent_ssh_port_taken" => say(
+            text(
+                "Another program holds the port of the agent SSH, so it cannot start.",
+                "Ein anderes Programm hat den Port des SSH-Zugangs der Agenten, darum startet er nicht.",
+            ),
+            text(
+                "Run `sudo stonewave setup`: it takes a free port.",
+                "Starte `sudo stonewave setup`: Es nimmt einen freien Port.",
+            ),
+        ),
+        "agent_ssh_down" => say(
+            text(
+                "The agent SSH is not running.",
+                "Der SSH-Zugang der Agenten läuft nicht.",
+            ),
+            text(
+                "Run `sudo stonewave setup`, and look at `stonewave server logs` if it stops again.",
+                "Starte `sudo stonewave setup` und sieh in `stonewave server logs` nach, falls er wieder stehen bleibt.",
+            ),
+        ),
         "openssh_missing" => say(
             text(
                 "There is no SSH server on this machine.",
@@ -1364,6 +1386,7 @@ pub fn plan(env: &Env<'_>) -> Vec<Step> {
             linux("systemd", Machine),
             linux("openssh", Machine),
             linux("firewall", Machine),
+            doctor::has_agent_ssh(env.probe).then_some(Step::Old(Machine, doctor::AGENT_SSH_CHECK)),
             Some(Step::Disk),
             Some(Step::Restart),
             linux("clock", Machine),
