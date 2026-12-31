@@ -12,6 +12,7 @@
 use crate::b64;
 use crate::doctor::{Check, Level};
 use crate::lang::Lang;
+use crate::sshport;
 
 pub const BIN: &str = "/usr/local/bin/stonewave";
 pub const ETC: &str = "/etc/stonewave";
@@ -21,6 +22,7 @@ pub const VAR_LOG: &str = "/var/log/stonewave";
 pub const AGENT_USER: &str = "stonewave-agent";
 pub const AGENT_HOME: &str = "/var/lib/stonewave-agent";
 pub const DAEMON_USER: &str = "stonewave";
+/// The usual port of the agent sshd. Where somebody else holds it, setup takes another one (see [`crate::sshport`]).
 pub const AGENT_PORT: u16 = 2222;
 
 pub const TRUST: &str = "/etc/stonewave/ssh/trusted_admin_cas";
@@ -474,11 +476,11 @@ pub(crate) fn render_trust(keys: &[TrustKey]) -> String {
 
 // ------------------------------------------------------------------ generated files
 
-pub fn sshd_config() -> String {
+pub fn sshd_config(port: u16) -> String {
     format!(
         "# Stonewave agent SSH. Written by `stonewave setup`; changes are overwritten.\n\
          # Only listens on this machine; the daemon connects outbound and hands connections to it.\n\
-         Port {AGENT_PORT}\n\
+         Port {port}\n\
          ListenAddress 127.0.0.1\n\
          HostKey {HOST_KEY}\n\
          PidFile /run/stonewave-sshd.pid\n\
@@ -528,6 +530,8 @@ pub fn sshd_unit() -> String {
         "[Unit]\n\
          Description=Stonewave agent SSH (127.0.0.1 only, certificates only)\n\
          After=network.target\n\
+         StartLimitIntervalSec=300\n\
+         StartLimitBurst=10\n\
          \n\
          [Service]\n\
          ExecStartPre=/usr/bin/install -d -m 0755 /run/sshd\n\
@@ -612,12 +616,12 @@ pub fn logrotate_own() -> String {
     )
 }
 
-pub fn state_json(version: &str, revoked: bool) -> String {
+pub fn state_json(version: &str, revoked: bool, port: u16) -> String {
     serde_json::json!({
         "version": version,
         "revoked": revoked,
         "agent_user": AGENT_USER,
-        "agent_port": AGENT_PORT,
+        "agent_port": port,
     })
     .to_string()
         + "\n"
@@ -880,6 +884,57 @@ fn is_enabled(sys: &dyn Sys, unit: &str) -> bool {
     sys.run("systemctl", &["is-enabled", "--quiet", unit]).ok
 }
 
+/// The port of the agent sshd as it is configured now.
+fn agent_port(sys: &dyn Sys) -> u16 {
+    sshport::in_config(sys.read(SSHD_CONFIG).as_deref())
+}
+
+/// Whether what listens on the port is our own sshd. Only asked while its unit is up; who may not see process ids takes the unit's word.
+fn own_listener(sys: &dyn Sys, port: u16) -> bool {
+    if !is_active(sys, "stonewave-sshd") {
+        return false;
+    }
+    let run = |cmd: &str, args: &[&str]| {
+        let r = sys.run(cmd, args);
+        r.ok.then_some(r.out)
+    };
+    let pids = sshport::pids(&run, port);
+    let main = run(
+        "systemctl",
+        &["show", "-p", "MainPID", "--value", "stonewave-sshd"],
+    )
+    .and_then(|out| out.trim().parse::<u32>().ok());
+    pids.is_empty() || main.is_none_or(|main| pids.contains(&main))
+}
+
+/// How many ports from the usual one on are looked at for a free one.
+const PORTS_TRIED: u16 = 100;
+
+/// The port the agent sshd gets: the one it has, as long as it can have it, else the next free one, with the name of who holds the old one.
+fn choose_port(sys: &dyn Sys, had: Option<u16>, lang: Lang) -> R<(u16, Option<String>)> {
+    let wanted = had.unwrap_or(AGENT_PORT);
+    if !sys.listening(wanted) || (had.is_some() && own_listener(sys, wanted)) {
+        return Ok((wanted, None));
+    }
+    let free = (AGENT_PORT..AGENT_PORT + PORTS_TRIED)
+        .find(|port| *port != wanted && !sys.listening(*port))
+        .ok_or_else(|| {
+            lang.pick(
+                format!("kein freier Port für den SSH-Zugang der Agenten ab {AGENT_PORT}"),
+                format!("no free port for the agent sshd from {AGENT_PORT} on"),
+            )
+        })?;
+    let run = |cmd: &str, args: &[&str]| {
+        let r = sys.run(cmd, args);
+        r.ok.then_some(r.out)
+    };
+    let holder = sshport::holder(&run, wanted).unwrap_or_else(|| {
+        lang.pick("einem anderen Programm", "another program")
+            .to_owned()
+    });
+    Ok((free, Some(holder)))
+}
+
 /// Step 3: the agent sshd on 127.0.0.1, with its own host key, principals file, revocation list and unit.
 pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
     let mut ctx = Ctx::new(sys, dry, lang);
@@ -926,16 +981,36 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
             &["-q", "-k", "-f", KRL],
         )?;
     }
+    let had = sys.read(SSHD_CONFIG).map(|c| sshport::in_config(Some(&c)));
+    let (port, holder) = choose_port(sys, had, lang)?;
+    let before = had.unwrap_or(AGENT_PORT);
+    if let Some(holder) = holder {
+        ctx.note(lang.pick(
+            format!("Port {before} gehört schon {holder}: der SSH-Zugang der Agenten nimmt {port}"),
+            format!("port {before} already belongs to {holder}: the agent sshd takes {port}"),
+        ));
+    }
     // `sshd -t` needs its privilege separation folder. The server's own ssh service makes it only while it runs, and
     // our unit makes it at start (`install -d`), so a first setup has to make it for the check (found on a real Ubuntu).
     ctx.dir("/run/sshd", 0o755, ("root", "root"))?;
     let config_changed = ctx.file_checked(
         SSHD_CONFIG,
-        &sshd_config(),
+        &sshd_config(port),
         0o644,
         ("root", "root"),
         &|path| sys.run(SSHD_BIN, &["-t", "-f", path]),
     )?;
+    // The daemon reads the port when it starts: one that runs already has to start again.
+    if port != before && sys.exists(DAEMON_UNIT) {
+        ctx.act(
+            lang.pick(
+                "stonewaved neu starten, falls er läuft (anderer Port)",
+                "restart stonewaved if it runs (other port)",
+            ),
+            "systemctl",
+            &["try-restart", "stonewaved"],
+        )?;
+    }
     let unit_changed = ctx.file(SSHD_UNIT, &sshd_unit(), 0o644, ("root", "root"))?;
     if unit_changed {
         ctx.act(
@@ -953,6 +1028,10 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
             ctx.note(lang.pick(format!("{name} starten"), format!("start {name}")));
         }
         if !dry {
+            // one that failed too often in a row stays down until that is forgotten
+            if sys.run("systemctl", &["is-failed", "--quiet", name]).ok {
+                sys.run("systemctl", &["reset-failed", name]);
+            }
             let r = sys.run("systemctl", &["enable", "--now", name]);
             if !r.ok {
                 return Err(lang.pick(
@@ -973,9 +1052,9 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
     }
     Ok(finish(
         ctx,
-        lang.pick(
-            "SSH-Zugang der Agenten ist eingerichtet auf 127.0.0.1:2222",
-            "agent sshd in place on 127.0.0.1:2222",
+        &lang.pick(
+            format!("SSH-Zugang der Agenten ist eingerichtet auf 127.0.0.1:{port}"),
+            format!("agent sshd in place on 127.0.0.1:{port}"),
         ),
     ))
 }
@@ -1298,10 +1377,11 @@ pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
             ));
         }
     }
-    if !listens_soon(sys, AGENT_PORT) {
+    let port = agent_port(sys);
+    if !listens_soon(sys, port) {
         problems.push(lang.pick(
-            format!("nichts lauscht auf 127.0.0.1:{AGENT_PORT}"),
-            format!("nothing listens on 127.0.0.1:{AGENT_PORT}"),
+            format!("nichts lauscht auf 127.0.0.1:{port}"),
+            format!("nothing listens on 127.0.0.1:{port}"),
         ));
     }
     if !sys.run(SSHD_BIN, &["-t", "-f", SSHD_CONFIG]).ok {
@@ -1339,7 +1419,7 @@ pub fn write_state(sys: &dyn Sys, version: &str, lang: Lang) -> R<()> {
     let mut ctx = Ctx::new(sys, false, lang);
     ctx.file(
         STATE,
-        &state_json(version, false),
+        &state_json(version, false, agent_port(sys)),
         0o640,
         (DAEMON_USER, DAEMON_USER),
     )?;
@@ -1605,7 +1685,7 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>, lang: Lang) -> R<V
             .unwrap_or_default();
         ctx.file(
             STATE,
-            &state_json(&version, true),
+            &state_json(&version, true, agent_port(sys)),
             0o640,
             (DAEMON_USER, DAEMON_USER),
         )?;
@@ -2031,6 +2111,10 @@ pub mod fake {
         pub listen_after: RefCell<u32>,
         /// How often health paused to wait for the port.
         pub pauses: RefCell<u32>,
+        /// Ports other socket units listen on: port -> unit.
+        pub taken: RefCell<BTreeMap<u16, String>>,
+        /// Units that failed too often in a row.
+        pub failed: RefCell<BTreeSet<String>>,
     }
 
     impl Fake {
@@ -2138,7 +2222,10 @@ pub mod fake {
                 *self.listen_after.borrow_mut() -= 1;
                 return false;
             }
-            port == AGENT_PORT && self.active.borrow().contains("stonewave-sshd")
+            let own =
+                sshport::in_config(self.files.borrow().get(SSHD_CONFIG).map(|f| f.0.as_str()));
+            self.taken.borrow().contains_key(&port)
+                || (port == own && self.active.borrow().contains("stonewave-sshd"))
         }
         fn pause(&self, _ms: u64) {
             *self.pauses.borrow_mut() += 1;
@@ -2158,9 +2245,12 @@ pub mod fake {
                 ok: false,
                 out: out.into(),
             };
-            let readonly = matches!(cmd, "id" | "getent" | "chage" | "pgrep")
+            let readonly = matches!(cmd, "id" | "getent" | "chage" | "pgrep" | "ss")
                 || cmd == SSHD_BIN
-                || (cmd == "systemctl" && args.first().is_some_and(|a| a.starts_with("is-")))
+                || (cmd == "systemctl"
+                    && args.first().is_some_and(|a| {
+                        a.starts_with("is-") || *a == "show" || *a == "list-sockets"
+                    }))
                 || cmd == "sleep"
                 || (cmd == "loginctl" && args.first() == Some(&"list-sessions"));
             if !readonly {
@@ -2169,6 +2259,23 @@ pub mod fake {
                     .push(format!("{cmd} {}", args.join(" ")));
             }
             match (cmd, args) {
+                ("systemctl", ["list-sockets", ..]) => ok(&self
+                    .taken
+                    .borrow()
+                    .iter()
+                    .map(|(port, unit)| format!("[::]:{port} {unit}.socket {unit}.service\n"))
+                    .collect::<String>()),
+                ("systemctl", ["is-failed", _, name]) => {
+                    if self.failed.borrow().contains(*name) {
+                        ok("")
+                    } else {
+                        no("")
+                    }
+                }
+                ("systemctl", ["reset-failed", name]) => {
+                    self.failed.borrow_mut().remove(*name);
+                    ok("")
+                }
                 ("id", ["-u", name]) => {
                     if self.users.borrow().contains_key(*name) {
                         ok("1000")
@@ -2465,7 +2572,7 @@ mod tests {
                 .unwrap()
                 .contains("stonewave-device:Office PC")
         );
-        assert_eq!(fake.file(SSHD_CONFIG).unwrap(), sshd_config());
+        assert_eq!(fake.file(SSHD_CONFIG).unwrap(), sshd_config(AGENT_PORT));
         assert!(fake.file(HOST_KEY).is_some());
         assert!(fake.file(KRL).is_some());
         assert!(fake.file(STATE).unwrap().contains("\"revoked\":false"));
@@ -2634,6 +2741,75 @@ mod tests {
             Err((_, msg)) => assert!(msg.contains("Users"), "{msg}"),
             Ok(_) => panic!("must stop"),
         }
+    }
+
+    #[test]
+    fn a_port_somebody_else_holds_is_left_to_them_and_the_next_free_one_is_kept() {
+        let fake = Fake::new();
+        fake.taken
+            .borrow_mut()
+            .insert(AGENT_PORT, "git-proxy".into());
+        fake.taken
+            .borrow_mut()
+            .insert(AGENT_PORT + 1, "other".into());
+        let plan = run(&fake, true, vec![]);
+        let said = format!("{plan:?}");
+        assert!(
+            said.contains("port 2222 already belongs to git-proxy: the agent sshd takes 2224"),
+            "{said}"
+        );
+        assert!(fake.file(SSHD_CONFIG).is_none(), "a dry run writes nothing");
+
+        run(&fake, false, vec![]);
+        assert_eq!(fake.file(SSHD_CONFIG).unwrap(), sshd_config(2224));
+        assert!(fake.file(STATE).unwrap().contains("\"agent_port\":2224"));
+        // it stays with the port it took, also once the usual one is free again
+        fake.taken.borrow_mut().clear();
+        fake.clear_log();
+        let again = run(&fake, false, vec![]);
+        assert_eq!(fake.file(SSHD_CONFIG).unwrap(), sshd_config(2224));
+        assert!(!has_changes(&again), "{again:?}");
+    }
+
+    #[test]
+    fn an_install_that_lost_its_port_moves_and_the_daemon_starts_again() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        // the port in the configuration belongs to a socket unit, so our unit only crashes and starts again
+        fake.active.borrow_mut().remove("stonewave-sshd");
+        fake.failed.borrow_mut().insert("stonewave-sshd".into());
+        fake.taken
+            .borrow_mut()
+            .insert(AGENT_PORT, "git-proxy".into());
+        fake.clear_log();
+        run(&fake, false, vec![]);
+        assert_eq!(fake.file(SSHD_CONFIG).unwrap(), sshd_config(2223));
+        let commands = fake.commands();
+        for must in [
+            "systemctl try-restart stonewaved",
+            "systemctl reset-failed stonewave-sshd",
+            "systemctl enable --now stonewave-sshd",
+        ] {
+            assert!(commands.iter().any(|c| c == must), "{must}: {commands:?}");
+        }
+    }
+
+    #[test]
+    fn our_own_sshd_on_its_port_is_not_somebody_else() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        fake.clear_log();
+        let again = run(&fake, false, vec![]);
+        assert_eq!(fake.file(SSHD_CONFIG).unwrap(), sshd_config(AGENT_PORT));
+        assert!(!has_changes(&again), "{again:?}");
+    }
+
+    #[test]
+    fn the_agent_sshd_stops_trying_after_a_while() {
+        let unit = sshd_unit();
+        let head = unit.split("[Service]").next().unwrap();
+        assert!(head.contains("StartLimitIntervalSec=300\n"), "{unit}");
+        assert!(head.contains("StartLimitBurst=10\n"), "{unit}");
     }
 
     #[test]
@@ -3161,7 +3337,7 @@ ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ some-old-ca
 
     #[test]
     fn generated_files_keep_the_promises_of_the_concept() {
-        let c = sshd_config();
+        let c = sshd_config(AGENT_PORT);
         for must in [
             "ListenAddress 127.0.0.1",
             "AuthenticationMethods publickey",

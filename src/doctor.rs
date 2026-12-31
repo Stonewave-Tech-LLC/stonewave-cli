@@ -15,6 +15,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::{setup, sshport};
+
 /// Host the daemon will talk to; doctor only checks that port 443 answers.
 pub const OUTBOUND_HOST: &str = "account.stonewavetech.com";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -937,7 +939,65 @@ fn to_check(
 }
 
 pub fn run_all(p: &dyn Probe) -> Vec<Check> {
-    run_defs(p, &CHECKS)
+    let mut checks = run_defs(p, &CHECKS);
+    if has_agent_ssh(p) {
+        checks.extend(run_defs(p, &[AGENT_SSH_CHECK]));
+    }
+    checks
+}
+
+/// Only on a server that is set up, and not after `revoke` switched the agent sshd off.
+pub(crate) fn has_agent_ssh(p: &dyn Probe) -> bool {
+    p.exists(setup::SSHD_CONFIG)
+        && p.run("systemctl", &["is-enabled", "stonewave-sshd"])
+            .is_some_and(|s| s.trim() == "enabled")
+}
+
+pub(crate) const AGENT_SSH_CHECK: Def = ("agent_ssh", "Agent SSH", "SSH der Agenten", agent_ssh);
+
+/// Whether the agent sshd runs, and if not, who holds its port.
+fn agent_ssh(p: &dyn Probe) -> Finding {
+    let port = sshport::in_config(p.read(setup::SSHD_CONFIG).as_deref());
+    let state = p.run("systemctl", &["is-active", "stonewave-sshd"]);
+    if state.is_some_and(|s| s.trim() == "active") {
+        return (
+            Level::Ok,
+            format!("runs on 127.0.0.1:{port}"),
+            format!("läuft auf 127.0.0.1:{port}"),
+        );
+    }
+    let run = |cmd: &str, args: &[&str]| p.run(cmd, args);
+    // the socket list first: connecting to the port would wake what is behind it
+    let taken = sshport::socket_unit(&run, port).map(Some).or_else(|| {
+        p.connect("127.0.0.1", port)
+            .is_ok()
+            .then(|| sshport::holder(&run, port))
+    });
+    match taken {
+        Some(holder) => {
+            let (en, de) = match holder {
+                Some(name) => (name.clone(), name),
+                None => (
+                    "another program".to_owned(),
+                    "einem anderen Programm".to_owned(),
+                ),
+            };
+            (
+                Level::Warn,
+                format!(
+                    "port {port} already belongs to {en} · the agent SSH cannot start · sudo stonewave setup takes another port"
+                ),
+                format!(
+                    "Port {port} gehört schon {de} · der SSH-Zugang der Agenten kann nicht starten · sudo stonewave setup nimmt einen anderen Port"
+                ),
+            )
+        }
+        None => (
+            Level::Warn,
+            format!("not running (port {port}) · sudo stonewave setup starts it"),
+            format!("läuft nicht (Port {port}) · sudo stonewave setup startet ihn"),
+        ),
+    }
 }
 
 /// Runs the checks of one list, in its order.
@@ -958,6 +1018,33 @@ pub fn detail_de(id: &str, en: &str) -> Option<String> {
             .map(|(_, d)| (*d).to_owned())
     };
     match id {
+        "agent_ssh" => {
+            if let Some(at) = en.strip_prefix("runs on ") {
+                Some(format!("läuft auf {at}"))
+            } else if let Some(port) = en
+                .strip_prefix("not running (port ")
+                .and_then(|r| r.strip_suffix(") · sudo stonewave setup starts it"))
+            {
+                Some(format!(
+                    "läuft nicht (Port {port}) · sudo stonewave setup startet ihn"
+                ))
+            } else {
+                let (port, holder) = en
+                    .strip_prefix("port ")?
+                    .strip_suffix(
+                        " · the agent SSH cannot start · sudo stonewave setup takes another port",
+                    )?
+                    .split_once(" already belongs to ")?;
+                let holder = if holder == "another program" {
+                    "einem anderen Programm"
+                } else {
+                    holder
+                };
+                Some(format!(
+                    "Port {port} gehört schon {holder} · der SSH-Zugang der Agenten kann nicht starten · sudo stonewave setup nimmt einen anderen Port"
+                ))
+            }
+        }
         "os" => exact(&[(
             "no /etc/os-release: not a Linux server",
             "/etc/os-release fehlt: kein Linux-Server",
@@ -1676,6 +1763,54 @@ PRETTY_NAME=\"Fedora 41\"
             t.detail.contains("relay"),
             "the English words stay: {}",
             t.detail
+        );
+    }
+
+    #[test]
+    fn a_set_up_server_says_who_holds_the_port_of_the_agent_ssh() {
+        let mut s = good_server();
+        assert!(
+            run_all(&s).iter().all(|c| c.id != "agent_ssh"),
+            "not set up: no row"
+        );
+        s.files
+            .insert("/etc/stonewave/ssh/sshd_config", "Port 2222\n");
+        s.cmds
+            .insert("systemctl is-enabled stonewave-sshd", "enabled\n");
+        s.cmds
+            .insert("systemctl is-active stonewave-sshd", "activating\n");
+        s.cmds.insert(
+            "systemctl list-sockets --no-legend --no-pager",
+            "[::]:2222 git-proxy.socket git-proxy.service\n",
+        );
+        let check = get(&run_all(&s), "agent_ssh").clone();
+        assert_eq!(check.level, Level::Warn, "setup must not be stopped by it");
+        assert_eq!(
+            check.detail,
+            "port 2222 already belongs to git-proxy · the agent SSH cannot start · sudo stonewave setup takes another port"
+        );
+        assert_eq!(
+            detail_de("agent_ssh", &check.detail).as_deref(),
+            Some(check.detail_de.as_str())
+        );
+
+        s.cmds
+            .insert("systemctl is-active stonewave-sshd", "active\n");
+        let check = get(&run_all(&s), "agent_ssh").clone();
+        assert_eq!(
+            (check.level, check.detail.as_str()),
+            (Level::Ok, "runs on 127.0.0.1:2222")
+        );
+        assert_eq!(
+            detail_de("agent_ssh", &check.detail).as_deref(),
+            Some(check.detail_de.as_str())
+        );
+
+        s.cmds
+            .insert("systemctl is-enabled stonewave-sshd", "disabled\n");
+        assert!(
+            run_all(&s).iter().all(|c| c.id != "agent_ssh"),
+            "switched off: no row"
         );
     }
 }

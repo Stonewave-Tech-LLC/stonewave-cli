@@ -2,7 +2,7 @@
 
 How the Stonewave daemon (`stonewaved`, started as `stonewave daemon`) on your server talks to Wave. The daemon only connects **outbound** (HTTPS, port 443). Nothing listens for Wave on your server.
 
-What the relay can do with this line: carry bytes to the **agent SSH on `127.0.0.1:2222`** of your server, and cut the line. What the agent may then do is decided by that SSH with certificates, not by Wave. The relay holds no key that is trusted on your server. The daemon cannot run a command; it opens a TCP connection to its fixed local address and copies bytes.
+What the relay can do with this line: carry bytes to the **agent SSH on `127.0.0.1:2222`** of your server (or the free port `setup` took where that one was taken), and cut the line. What the agent may then do is decided by that SSH with certificates, not by Wave. The relay holds no key that is trusted on your server. The daemon cannot run a command; it opens a TCP connection to its fixed local address and copies bytes.
 
 ## The server key
 

@@ -9,6 +9,7 @@ use crate::lang::Lang;
 use crate::realsys::RealSys;
 use crate::relay::{IDENTITY_FILE, Identity};
 use crate::setup::{self, Sys};
+use crate::sshport;
 use crate::style::{ColorMode, pal};
 use crate::term::{Result, Term};
 use crate::ui::{DETAIL, INDENT, kv};
@@ -349,7 +350,7 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
         &format!(
             "{} · 127.0.0.1:{} · {trusted}",
             unit_word(&i.agent_ssh, lang),
-            setup::AGENT_PORT
+            i.agent_port
         ),
     ));
     let health = lang.pick("Zustand", "Health");
@@ -455,6 +456,8 @@ pub struct Inputs {
     pub tunnel: Option<Value>,
     pub health: Option<Value>,
     pub trusted_devices: usize,
+    /// The port of the agent sshd, as its configuration says.
+    pub agent_port: u16,
     /// `systemctl is-active` of the agent sshd and of the daemon ("active", "inactive", "failed", ...).
     pub agent_ssh: String,
     pub daemon: String,
@@ -482,6 +485,7 @@ pub fn gather() -> Inputs {
         trusted_devices: std::fs::read_to_string(setup::TRUST)
             .map(|t| setup::read_trust(&t).len())
             .unwrap_or(0),
+        agent_port: sshport::in_config(std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref()),
         agent_ssh: if set_up {
             unit_state("stonewave-sshd")
         } else {
@@ -597,7 +601,7 @@ pub fn report_json(i: &Inputs) -> Value {
     v["daemon"] = json!(i.daemon);
     v["agent_ssh"] = json!({
         "state": i.agent_ssh,
-        "address": format!("127.0.0.1:{}", setup::AGENT_PORT),
+        "address": format!("127.0.0.1:{}", i.agent_port),
         "trusted_devices": i.trusted_devices,
     });
     // "connected" must not rest on a stale file: the daemon has to be running too.
@@ -661,6 +665,7 @@ mod tests {
                 },
             })),
             trusted_devices: 2,
+            agent_port: setup::AGENT_PORT,
             agent_ssh: "active".into(),
             daemon: "active".into(),
         }

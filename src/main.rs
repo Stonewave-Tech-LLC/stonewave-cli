@@ -37,6 +37,7 @@ mod services_frame;
 mod setup;
 mod setup_flow;
 mod ssh_cert;
+mod sshport;
 mod status;
 mod style;
 mod templates;
