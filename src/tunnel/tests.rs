@@ -1327,3 +1327,31 @@ fn the_real_curl_transport_carries_the_largest_report_and_reads_bad_frame() {
     assert_eq!(sent.len(), 1);
     assert!(sent[0] == want, "{} bytes of {}", sent[0].len(), want.len());
 }
+
+#[test]
+fn a_server_is_asked_on_every_open_whether_and_where_the_agent_ssh_is() {
+    let dir = crate::agent::key::testdir::TempDir::new("tunnel-door");
+    let (closed, config) = (dir.path().join("closed"), dir.path().join("sshd_config"));
+    let settings = Settings {
+        agent_setup: Some((closed.clone(), config.clone())),
+        ..Settings::default()
+    };
+    let port = |s: &Settings| agent_address(s).map(|a| a.port());
+
+    assert_eq!(
+        port(&settings),
+        Some(crate::setup::AGENT_PORT),
+        "nothing configured yet"
+    );
+    std::fs::write(&config, "Port 2225\n").unwrap();
+    assert_eq!(port(&settings), Some(2225), "setup moved the agent sshd");
+    std::fs::write(&closed, "").unwrap();
+    assert_eq!(
+        port(&settings),
+        None,
+        "the door was closed: nothing is connected"
+    );
+    std::fs::remove_file(&closed).unwrap();
+    assert_eq!(port(&settings), Some(2225));
+    assert_eq!(port(&Settings::pc()), None, "a PC never connects");
+}

@@ -959,6 +959,19 @@ pub(crate) const AGENT_SSH_CHECK: Def = ("agent_ssh", "Agent SSH", "SSH der Agen
 /// Whether the agent sshd runs, and if not, who holds its port.
 fn agent_ssh(p: &dyn Probe) -> Finding {
     if p.exists(setup::NO_AGENT_SSH) {
+        let says =
+            |args: &[&str], word: &str| p.run("systemctl", args).is_some_and(|s| s.trim() == word);
+        if says(&["is-active", "stonewave-sshd"], "active")
+            || says(&["is-enabled", "stonewave-sshd"], "enabled")
+        {
+            return (
+                Level::Warn,
+                "meant to be off, but stonewave-sshd is still on · sudo stonewave setup switches it off"
+                    .to_owned(),
+                "soll aus sein, aber stonewave-sshd ist noch an · sudo stonewave setup schaltet ihn aus"
+                    .to_owned(),
+            );
+        }
         return (
             Level::Info,
             "switched off on this server · sudo stonewave setup --agent-ssh brings it back"
@@ -1029,7 +1042,9 @@ pub fn detail_de(id: &str, en: &str) -> Option<String> {
     };
     match id {
         "agent_ssh" => {
-            if en.starts_with("switched off on this server") {
+            if en.starts_with("meant to be off") {
+                Some("soll aus sein, aber stonewave-sshd ist noch an · sudo stonewave setup schaltet ihn aus".to_owned())
+            } else if en.starts_with("switched off on this server") {
                 Some("auf diesem Server ausgeschaltet · sudo stonewave setup --agent-ssh schaltet ihn ein".to_owned())
             } else if let Some(at) = en.strip_prefix("runs on ") {
                 Some(format!("läuft auf {at}"))
@@ -1819,6 +1834,22 @@ PRETTY_NAME=\"Fedora 41\"
         );
 
         s.files.insert("/etc/stonewave/ssh/no_agent_ssh", "");
+        let check = get(&run_all(&s), "agent_ssh").clone();
+        assert_eq!(check.level, Level::Warn, "it still runs: that is not off");
+        assert!(
+            check.detail.starts_with("meant to be off"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(
+            detail_de("agent_ssh", &check.detail).as_deref(),
+            Some(check.detail_de.as_str())
+        );
+
+        s.cmds
+            .insert("systemctl is-active stonewave-sshd", "inactive\n");
+        s.cmds
+            .insert("systemctl is-enabled stonewave-sshd", "disabled\n");
         let check = get(&run_all(&s), "agent_ssh").clone();
         assert_eq!(check.level, Level::Info);
         assert_eq!(

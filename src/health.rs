@@ -83,8 +83,9 @@ pub fn report(p: &dyn Probe, ts: u64) -> Value {
     let ssh_active = active(p, "ssh") || active(p, "sshd");
     let mut units = json!({ "sshd": ssh_active });
     // closed on purpose is not the same as down: Wave shows a row for each unit that is named
-    if !p.exists(setup::NO_AGENT_SSH) {
-        units["stonewave-sshd"] = json!(active(p, "stonewave-sshd"));
+    let sshd = active(p, "stonewave-sshd");
+    if sshd || !p.exists(setup::NO_AGENT_SSH) {
+        units["stonewave-sshd"] = json!(sshd);
     }
     json!({
         "ts": ts,

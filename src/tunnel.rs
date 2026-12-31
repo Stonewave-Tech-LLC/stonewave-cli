@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -29,6 +30,7 @@ use serde_json::{Value, json};
 
 use crate::connect::cfg_quote as quote;
 use crate::relay::{Down, MAX_DATA, ServerKey, Up, now_ms, parse_down, signed_headers};
+use crate::sshport;
 
 pub const AGENT_ADDR: ([u8; 4], u16) = ([127, 0, 0, 1], crate::setup::AGENT_PORT);
 /// systemd must not restart a daemon whose server was revoked (`RestartPreventExitStatus=78`).
@@ -38,6 +40,9 @@ pub const EXIT_REVOKED: u8 = 78;
 pub struct Settings {
     /// Where an `open` frame is connected to. `None` on a Windows PC: nothing is connected, ever (see [`Settings::pc`]).
     pub agent_addr: Option<SocketAddr>,
+    /// On a server: the note that closes the agent SSH and the configuration of the agent sshd. Read on every `open`, so that a door
+    /// that was closed or moved is closed or followed at once, whether or not the daemon was started again. Wins over `agent_addr`.
+    pub agent_setup: Option<(PathBuf, PathBuf)>,
     pub health_every: Duration,
     /// How often the services of the server are looked at (only with [`Services`]).
     pub services_every: Duration,
@@ -59,6 +64,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             agent_addr: Some(SocketAddr::from(AGENT_ADDR)),
+            agent_setup: None,
             health_every: Duration::from_secs(60),
             services_every: Duration::from_secs(60),
             services_again: Duration::from_secs(15 * 60),
@@ -285,6 +291,16 @@ fn end_channel(chans: &Chans, tx: &SyncSender<Up>, ch: u32) {
 }
 
 /// `open`: connect to the agent sshd (the fixed address) on a side thread, then answer.
+fn agent_address(s: &Settings) -> Option<SocketAddr> {
+    let Some((closed, config)) = &s.agent_setup else {
+        return s.agent_addr;
+    };
+    (!closed.exists()).then(|| {
+        let port = sshport::in_config(std::fs::read_to_string(config).ok().as_deref());
+        SocketAddr::from(([127, 0, 0, 1], port))
+    })
+}
+
 fn open_channel(
     s: &Settings,
     chans: &Chans,
@@ -292,8 +308,8 @@ fn open_channel(
     tx: &SyncSender<Up>,
     ch: u32,
 ) {
-    // No address (a PC): there is nothing to connect to, whatever Wave asks.
-    let Some(addr) = s.agent_addr else {
+    // No address (a PC, or a server without agent SSH): there is nothing to connect to, whatever Wave asks.
+    let Some(addr) = agent_address(s) else {
         let _ = tx.try_send(Up::OpenFailed(ch));
         return;
     };

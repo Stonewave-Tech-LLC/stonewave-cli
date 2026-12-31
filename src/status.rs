@@ -484,6 +484,13 @@ pub fn gather() -> Inputs {
         &std::fs::read_to_string(format!("{}/{IDENTITY_FILE}", setup::VAR_LIB)).unwrap_or_default(),
     );
     let set_up = matches!(state, Access::Found(_));
+    let agent_ssh = if set_up {
+        unit_state("stonewave-sshd")
+    } else {
+        String::new()
+    };
+    // closed means closed: a unit that still runs is shown as what it is
+    let closed = std::path::Path::new(setup::NO_AGENT_SSH).exists() && agent_ssh != "active";
     Inputs {
         now: crate::daemon::now_secs(),
         identity,
@@ -492,14 +499,10 @@ pub fn gather() -> Inputs {
         trusted_devices: std::fs::read_to_string(setup::TRUST)
             .map(|t| setup::read_trust(&t).len())
             .unwrap_or(0),
-        agent_port: (!std::path::Path::new(setup::NO_AGENT_SSH).exists()).then(|| {
+        agent_port: (!closed).then(|| {
             sshport::in_config(std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref())
         }),
-        agent_ssh: if set_up {
-            unit_state("stonewave-sshd")
-        } else {
-            String::new()
-        },
+        agent_ssh,
         daemon: if set_up {
             unit_state("stonewaved")
         } else {

@@ -617,6 +617,14 @@ fn check(args: &Args, lang: Lang) -> Result<(), String> {
             )
             .into());
     }
+    if args.agent_ssh.is_some() && args.sign_in_only {
+        return Err(lang
+            .pick(
+                "--sign-in-only richtet nichts ein: ohne --agent-ssh und --no-agent-ssh",
+                "--sign-in-only sets nothing up: leave out --agent-ssh and --no-agent-ssh",
+            )
+            .into());
+    }
     if args.own_logs && args.command != Command::Setup {
         return Err(lang
             .pick(
