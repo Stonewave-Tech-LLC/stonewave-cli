@@ -786,7 +786,7 @@ pub fn status(lines: &[String]) -> Option<Report> {
     let ssh = v["agent_ssh"]["state"].as_str().unwrap_or("");
     let devices = v["agent_ssh"]["trusted_devices"].as_u64().unwrap_or(0);
     rows.push(Row {
-        mark: if ssh == "active" {
+        mark: if ssh == "active" || ssh == "off" {
             Mark::Ok
         } else {
             Mark::Warn
@@ -794,10 +794,10 @@ pub fn status(lines: &[String]) -> Option<Report> {
         label: "Agent-SSH".into(),
         detail: format!(
             "{} · {}",
-            if ssh == "active" {
-                "läuft"
-            } else {
-                "läuft nicht"
+            match ssh {
+                "active" => "läuft",
+                "off" => "ausgeschaltet (so eingerichtet)",
+                _ => "läuft nicht",
             },
             if devices == 1 {
                 "1 vertrautes Gerät".to_owned()

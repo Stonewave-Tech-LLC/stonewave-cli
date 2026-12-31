@@ -347,11 +347,18 @@ pub fn render(m: ColorMode, i: &Inputs, lang: Lang) -> Vec<String> {
         m,
         lang,
         lang.pick("Zugang für Agenten (SSH)", "Agent SSH"),
-        &format!(
-            "{} · 127.0.0.1:{} · {trusted}",
-            unit_word(&i.agent_ssh, lang),
-            i.agent_port
-        ),
+        &match i.agent_port {
+            Some(port) => format!(
+                "{} · 127.0.0.1:{port} · {trusted}",
+                unit_word(&i.agent_ssh, lang)
+            ),
+            None => lang
+                .pick(
+                    "ausgeschaltet (so eingerichtet)",
+                    "switched off (set up this way)",
+                )
+                .to_owned(),
+        },
     ));
     let health = lang.pick("Zustand", "Health");
     match &i.health {
@@ -456,8 +463,8 @@ pub struct Inputs {
     pub tunnel: Option<Value>,
     pub health: Option<Value>,
     pub trusted_devices: usize,
-    /// The port of the agent sshd, as its configuration says.
-    pub agent_port: u16,
+    /// The port of the agent sshd, as its configuration says; `None` where the server was set up without it.
+    pub agent_port: Option<u16>,
     /// `systemctl is-active` of the agent sshd and of the daemon ("active", "inactive", "failed", ...).
     pub agent_ssh: String,
     pub daemon: String,
@@ -477,6 +484,13 @@ pub fn gather() -> Inputs {
         &std::fs::read_to_string(format!("{}/{IDENTITY_FILE}", setup::VAR_LIB)).unwrap_or_default(),
     );
     let set_up = matches!(state, Access::Found(_));
+    let agent_ssh = if set_up {
+        unit_state("stonewave-sshd")
+    } else {
+        String::new()
+    };
+    // closed means closed: a unit that still runs is shown as what it is
+    let closed = std::path::Path::new(setup::NO_AGENT_SSH).exists() && agent_ssh != "active";
     Inputs {
         now: crate::daemon::now_secs(),
         identity,
@@ -485,12 +499,10 @@ pub fn gather() -> Inputs {
         trusted_devices: std::fs::read_to_string(setup::TRUST)
             .map(|t| setup::read_trust(&t).len())
             .unwrap_or(0),
-        agent_port: sshport::in_config(std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref()),
-        agent_ssh: if set_up {
-            unit_state("stonewave-sshd")
-        } else {
-            String::new()
-        },
+        agent_port: (!closed).then(|| {
+            sshport::in_config(std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref())
+        }),
+        agent_ssh,
         daemon: if set_up {
             unit_state("stonewaved")
         } else {
@@ -600,8 +612,8 @@ pub fn report_json(i: &Inputs) -> Value {
     }
     v["daemon"] = json!(i.daemon);
     v["agent_ssh"] = json!({
-        "state": i.agent_ssh,
-        "address": format!("127.0.0.1:{}", i.agent_port),
+        "state": if i.agent_port.is_some() { i.agent_ssh.as_str() } else { "off" },
+        "address": i.agent_port.map(|port| format!("127.0.0.1:{port}")),
         "trusted_devices": i.trusted_devices,
     });
     // "connected" must not rest on a stale file: the daemon has to be running too.
@@ -665,7 +677,7 @@ mod tests {
                 },
             })),
             trusted_devices: 2,
-            agent_port: setup::AGENT_PORT,
+            agent_port: Some(setup::AGENT_PORT),
             agent_ssh: "active".into(),
             daemon: "active".into(),
         }

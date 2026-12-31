@@ -114,6 +114,8 @@ struct Args {
     yes: bool,
     /// `--own-logs`: setup: say yes to the optional own-logs step without asking.
     own_logs: bool,
+    /// `--no-agent-ssh` (`Some(false)`) and `--agent-ssh` (`Some(true)`): setup and connect, whether agents get an SSH door.
+    agent_ssh: Option<bool>,
     /// `--trust-file <file>`: setup: admin device keys to trust.
     trust_files: Vec<String>,
     /// `--device <name>`: revoke: only this admin device.
@@ -186,6 +188,8 @@ Optionen:
   --dry-run      setup, revoke, module apply|remove: zeigen, was sich ändern würde, nichts ändern
   --yes          connect, setup, revoke: ohne Nachfrage ausführen
   --trust-file <Datei>  connect, setup: öffentliche Schlüssel der Admin-Geräte, denen vertraut wird (einer pro Zeile)
+  --no-agent-ssh connect, setup: kein SSH-Zugang für Agenten; der Server meldet nur an Wave (bleibt so, bis --agent-ssh)
+  --agent-ssh    connect, setup: den SSH-Zugang der Agenten wieder einschalten
   --own-logs     setup: dem Agenten erlauben, die Logs unseres eigenen Dienstes zu lesen (der Daemon und der Agenten-sshd schreiben nach /var/log/stonewave/); ohne das fragt setup, und die Antwort ist nein
   --device <Name>      revoke: nur dieses Admin-Gerät entfernen
   --no-anim      Nur die Endzustände (auch NO_COLOR, STONEWAVE_NO_ANIM=1, TERM=dumb, Pipes)
@@ -256,6 +260,8 @@ Options:
   --dry-run      setup, revoke, module apply|remove: show what would change, change nothing
   --yes          connect, setup, revoke: do it without asking
   --trust-file <file>  connect, setup: public keys of admin devices to trust (one per line)
+  --no-agent-ssh connect, setup: no SSH for agents; the server only reports to Wave (stays so until --agent-ssh)
+  --agent-ssh    connect, setup: switch the SSH for agents on again
   --own-logs     setup: let the agent read the logs of our own service (the daemon and the agent sshd write to /var/log/stonewave/); without it setup asks, and the answer is no
   --device <name>      revoke: only remove this admin device
   --no-anim      Final states only (also NO_COLOR, STONEWAVE_NO_ANIM=1, TERM=dumb, pipes)
@@ -317,6 +323,7 @@ fn read(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Strin
         dry_run: false,
         yes: false,
         own_logs: false,
+        agent_ssh: None,
         trust_files: Vec::new(),
         device: None,
         unit: None,
@@ -355,6 +362,18 @@ fn read(raw: impl IntoIterator<Item = String>, lang: Lang) -> Result<Args, Strin
             "--dry-run" => args.dry_run = true,
             "--yes" => args.yes = true,
             "--own-logs" => args.own_logs = true,
+            "--no-agent-ssh" | "--agent-ssh" => {
+                let on = flag == "--agent-ssh";
+                if args.agent_ssh.is_some_and(|was| was != on) {
+                    return Err(lang
+                        .pick(
+                            "--agent-ssh und --no-agent-ssh gehen nicht zusammen",
+                            "--agent-ssh and --no-agent-ssh do not go together",
+                        )
+                        .into());
+                }
+                args.agent_ssh = Some(on);
+            }
             "--trust-file" => args.trust_files.push(value("--trust-file")?),
             "--device" => args.device = Some(value("--device")?),
             "--since" => args.since = Some(value("--since")?),
@@ -587,6 +606,22 @@ fn check(args: &Args, lang: Lang) -> Result<(), String> {
             .pick(
                 "--trust-file geht nur mit connect und setup",
                 "--trust-file only works with connect and setup",
+            )
+            .into());
+    }
+    if args.agent_ssh.is_some() && !matches!(args.command, Command::Setup | Command::Connect) {
+        return Err(lang
+            .pick(
+                "--agent-ssh und --no-agent-ssh gehen nur mit connect und setup",
+                "--agent-ssh and --no-agent-ssh only work with connect and setup",
+            )
+            .into());
+    }
+    if args.agent_ssh.is_some() && args.sign_in_only {
+        return Err(lang
+            .pick(
+                "--sign-in-only richtet nichts ein: ohne --agent-ssh und --no-agent-ssh",
+                "--sign-in-only sets nothing up: leave out --agent-ssh and --no-agent-ssh",
             )
             .into());
     }
@@ -1202,6 +1237,7 @@ fn run_main(args: Args, lang: Lang) -> ExitCode {
                 http: &relay_http,
                 yes: args.yes,
                 trust: Vec::new(),
+                agent_ssh: args.agent_ssh,
             };
             let trust = match flow::load_trust_files(&mut term, &args.trust_files, lang) {
                 Ok(t) => t,
@@ -1240,6 +1276,7 @@ fn run_main(args: Args, lang: Lang) -> ExitCode {
                 dry_run: args.dry_run,
                 yes: args.yes,
                 own_logs: args.own_logs,
+                agent_ssh: args.agent_ssh,
                 trust_files: args.trust_files,
             },
             lang,

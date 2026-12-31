@@ -25,6 +25,8 @@ pub const DAEMON_USER: &str = "stonewave";
 /// The usual port of the agent sshd. Where somebody else holds it, setup takes another one (see [`crate::sshport`]).
 pub const AGENT_PORT: u16 = 2222;
 
+/// Root's note that this server has no SSH for agents (`setup --no-agent-ssh`). Only root can write the folder.
+pub const NO_AGENT_SSH: &str = "/etc/stonewave/ssh/no_agent_ssh";
 pub const TRUST: &str = "/etc/stonewave/ssh/trusted_admin_cas";
 pub const SSHD_CONFIG: &str = "/etc/stonewave/ssh/sshd_config";
 pub const PRINCIPALS_DIR: &str = "/etc/stonewave/ssh/principals";
@@ -638,6 +640,8 @@ pub struct Config<'a> {
     pub trust: Vec<TrustKey>,
     /// The server key or identity was just replaced (`connect`): a running daemon has the old ones in memory and must restart.
     pub restart_daemon: bool,
+    /// `--no-agent-ssh` is `Some(false)`, `--agent-ssh` is `Some(true)`; `None` keeps what this server was set up with.
+    pub agent_ssh: Option<bool>,
 }
 
 pub const STEP_NAMES: [&str; 8] = [
@@ -727,7 +731,32 @@ fn passwd_field(sys: &dyn Sys, name: &str, index: usize) -> Option<String> {
 }
 
 /// Step 1: the agent user (no password, no sudo) and the daemon user.
-pub fn users(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+/// No shell and an expired account: nothing lets the agent user in any more, whatever it may have left in its home.
+fn lock_agent_user(ctx: &mut Ctx<'_>) -> R<()> {
+    if user_exists(ctx.sys, AGENT_USER)
+        && passwd_field(ctx.sys, AGENT_USER, 6).is_none_or(|s| s != "/usr/sbin/nologin")
+    {
+        ctx.act(
+            ctx.lang.pick(
+                format!("{AGENT_USER} sperren (keine Shell, Konto abgelaufen)"),
+                format!("lock {AGENT_USER} (no shell, account expired)"),
+            ),
+            "usermod",
+            &[
+                "--shell",
+                "/usr/sbin/nologin",
+                "--expiredate",
+                "1",
+                "--lock",
+                AGENT_USER,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// `door`: whether this server has SSH for agents. Without it the agent user is kept locked.
+pub fn users(sys: &dyn Sys, dry: bool, door: bool, lang: Lang) -> R<Outcome> {
     let mut ctx = Ctx::new(sys, dry, lang);
     if !user_exists(sys, DAEMON_USER) {
         ctx.act(
@@ -772,15 +801,13 @@ pub fn users(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
                 AGENT_USER,
             ],
         )?;
-    } else {
-        // A user a revoke locked (nologin shell, expired account) is opened again by a new setup.
+    } else if door {
+        // A locked user (nologin shell, expired account) is opened again by a new setup.
         if passwd_field(sys, AGENT_USER, 6).is_some_and(|s| s != "/bin/sh") {
             ctx.act(
                 lang.pick(
-                    format!(
-                        "Shell von {AGENT_USER} wiederherstellen (ein revoke hatte sie gesperrt)"
-                    ),
-                    format!("restore the shell of {AGENT_USER} (it was locked by a revoke)"),
+                    format!("Shell von {AGENT_USER} wiederherstellen (sie war gesperrt)"),
+                    format!("restore the shell of {AGENT_USER} (it was locked)"),
                 ),
                 "usermod",
                 &["--shell", "/bin/sh", AGENT_USER],
@@ -796,8 +823,8 @@ pub fn users(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
         if expired {
             ctx.act(
                 lang.pick(
-                    format!("Ablaufdatum von {AGENT_USER} löschen (ein revoke hatte es gesetzt)"),
-                    format!("clear the expiry of {AGENT_USER} (it was locked by a revoke)"),
+                    format!("Ablaufdatum von {AGENT_USER} löschen (er war gesperrt)"),
+                    format!("clear the expiry of {AGENT_USER} (it was locked)"),
                 ),
                 "usermod",
                 &["--expiredate", "", AGENT_USER],
@@ -827,6 +854,9 @@ pub fn users(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
     }
     if user_exists(sys, AGENT_USER) || !dry {
         ctx.dir(AGENT_HOME, 0o700, (AGENT_USER, AGENT_USER))?;
+    }
+    if !door {
+        lock_agent_user(&mut ctx)?;
     }
     Ok(finish(
         ctx,
@@ -935,8 +965,68 @@ fn choose_port(sys: &dyn Sys, had: Option<u16>, lang: Lang) -> R<(u16, Option<St
     Ok((free, Some(holder)))
 }
 
+/// The daemon reads how to reach the agent sshd when it starts: one that runs already has to start again.
+fn daemon_starts_again(ctx: &mut Ctx<'_>) -> R<()> {
+    if !ctx.sys.exists(DAEMON_UNIT) {
+        return Ok(());
+    }
+    ctx.act(
+        ctx.lang.pick(
+            "stonewaved neu starten, falls er läuft (anderer SSH-Zugang)",
+            "restart stonewaved if it runs (the agent SSH changed)",
+        ),
+        "systemctl",
+        &["try-restart", "stonewaved"],
+    )
+}
+
+/// Step 3 on a server without SSH for agents: nothing is set up, and what an earlier run set up is switched off.
+fn no_agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
+    let name = "stonewave-sshd";
+    if !dry {
+        ctx.dir(ETC, 0o755, ("root", "root"))?;
+        ctx.dir(ETC_SSH, 0o755, ("root", "root"))?;
+    }
+    let note_is_new = ctx.file(
+        NO_AGENT_SSH,
+        "# Written by `stonewave setup --no-agent-ssh`: this server has no SSH for agents. `stonewave setup --agent-ssh` brings it back.\n",
+        0o644,
+        ("root", "root"),
+    )?;
+    let was_on = is_active(sys, name) || is_enabled(sys, name);
+    if was_on {
+        ctx.act(
+            lang.pick(format!("{name} ausschalten"), format!("switch {name} off")),
+            "systemctl",
+            &["disable", "--now", name],
+        )?;
+    }
+    // also when an earlier run wrote the note and then could not switch the unit off
+    if note_is_new || was_on {
+        daemon_starts_again(&mut ctx)?;
+    }
+    lock_agent_user(&mut ctx)?;
+    // A session that is open would outlive the door it came through. Looked at on every run: one that would not end is tried again.
+    match end_agent_sessions(sys, dry, lang).outcome {
+        Outcome::Changed(changes) => ctx.changes.extend(changes),
+        Outcome::Attention(why) => return Ok(Outcome::Attention(why)),
+        Outcome::Kept(_) => {}
+    }
+    Ok(finish(
+        ctx,
+        lang.pick(
+            "kein SSH-Zugang für Agenten auf diesem Server (so eingerichtet)",
+            "no agent SSH on this server (set up this way)",
+        ),
+    ))
+}
+
 /// Step 3: the agent sshd on 127.0.0.1, with its own host key, principals file, revocation list and unit.
-pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+pub fn agent_ssh(sys: &dyn Sys, dry: bool, wanted: Option<bool>, lang: Lang) -> R<Outcome> {
+    if !wanted.unwrap_or_else(|| !sys.exists(NO_AGENT_SSH)) {
+        return no_agent_ssh(sys, dry, lang);
+    }
     let mut ctx = Ctx::new(sys, dry, lang);
     if !sys.exists(SSHD_BIN) {
         return Ok(Outcome::Attention(
@@ -946,6 +1036,16 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
             )
             .into(),
         ));
+    }
+    if sys.exists(NO_AGENT_SSH) {
+        ctx.note(lang.pick(
+            "SSH-Zugang der Agenten wieder einschalten",
+            "switch the agent SSH on again",
+        ));
+        if !dry {
+            sys.remove(NO_AGENT_SSH);
+        }
+        daemon_starts_again(&mut ctx)?;
     }
     ctx.dir(PRINCIPALS_DIR, 0o755, ("root", "root"))?;
     ctx.file(
@@ -1000,16 +1100,8 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
         ("root", "root"),
         &|path| sys.run(SSHD_BIN, &["-t", "-f", path]),
     )?;
-    // The daemon reads the port when it starts: one that runs already has to start again.
-    if port != before && sys.exists(DAEMON_UNIT) {
-        ctx.act(
-            lang.pick(
-                "stonewaved neu starten, falls er läuft (anderer Port)",
-                "restart stonewaved if it runs (other port)",
-            ),
-            "systemctl",
-            &["try-restart", "stonewaved"],
-        )?;
+    if port != before {
+        daemon_starts_again(&mut ctx)?;
     }
     let unit_changed = ctx.file(SSHD_UNIT, &sshd_unit(), 0o644, ("root", "root"))?;
     if unit_changed {
@@ -1369,8 +1461,9 @@ fn listens_soon(sys: &dyn Sys, port: u16) -> bool {
 /// Step 7: does it work? Reads only (it only waits for the port).
 pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
     let mut problems = Vec::new();
+    let door = !sys.exists(NO_AGENT_SSH);
     for unit in ["stonewave-sshd", "stonewaved"] {
-        if !is_active(sys, unit) {
+        if (door || unit != "stonewave-sshd") && !is_active(sys, unit) {
             problems.push(lang.pick(
                 format!("{unit} läuft nicht"),
                 format!("{unit} is not running"),
@@ -1378,13 +1471,13 @@ pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
         }
     }
     let port = agent_port(sys);
-    if !listens_soon(sys, port) {
+    if door && !listens_soon(sys, port) {
         problems.push(lang.pick(
             format!("nichts lauscht auf 127.0.0.1:{port}"),
             format!("nothing listens on 127.0.0.1:{port}"),
         ));
     }
-    if !sys.run(SSHD_BIN, &["-t", "-f", SSHD_CONFIG]).ok {
+    if door && !sys.run(SSHD_BIN, &["-t", "-f", SSHD_CONFIG]).ok {
         problems.push(
             lang.pick(
                 "die Konfiguration des SSH-Zugangs für Agenten besteht sshd -t nicht",
@@ -1403,10 +1496,17 @@ pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
     }
     if problems.is_empty() {
         Outcome::Kept(
-            lang.pick(
-                "SSH-Zugang der Agenten und Stonewave-Dienst laufen · Festplatte und Uhr in Ordnung",
-                "agent sshd and daemon run · disk and clock fine",
-            )
+            if door {
+                lang.pick(
+                    "SSH-Zugang der Agenten und Stonewave-Dienst laufen · Festplatte und Uhr in Ordnung",
+                    "agent sshd and daemon run · disk and clock fine",
+                )
+            } else {
+                lang.pick(
+                    "Stonewave-Dienst läuft, ohne SSH-Zugang für Agenten · Festplatte und Uhr in Ordnung",
+                    "the daemon runs, without agent SSH · disk and clock fine",
+                )
+            }
             .into(),
         )
     } else {
@@ -1435,6 +1535,16 @@ pub struct StepReport {
 
 /// Runs all steps in order. Stops at the first error (an `Attention` does not stop a dry run, but
 /// a real run stops there as well: later steps depend on it).
+fn needs_a_look_first(lang: Lang, name: &'static str) -> String {
+    lang.pick(
+        format!(
+            "{}: das muss zuerst angesehen werden",
+            step_name(lang, name)
+        ),
+        format!("{name} needs a look first"),
+    )
+}
+
 pub fn run_steps(
     sys: &dyn Sys,
     dry: bool,
@@ -1444,12 +1554,31 @@ pub fn run_steps(
 ) -> Result<Vec<StepReport>, (Vec<StepReport>, String)> {
     let mut reports: Vec<StepReport> = Vec::new();
     let lang = cfg.lang;
+    let door = cfg.agent_ssh.unwrap_or_else(|| !sys.exists(NO_AGENT_SSH));
+    // `--no-agent-ssh` closes before anything that could stop the run: a later plain `setup` must find the note, and an open door
+    // must not wait for an unrelated thing to be sorted out.
+    let closed_first = !dry && cfg.agent_ssh == Some(false);
+    if closed_first {
+        let name = STEP_NAMES[3];
+        let outcome = agent_ssh(sys, false, cfg.agent_ssh, lang)
+            .map_err(|e| (Vec::new(), format!("{}: {e}", step_name(lang, name))))?;
+        let stop = matches!(outcome, Outcome::Attention(_));
+        let r = StepReport { name, outcome };
+        on_step(&r);
+        reports.push(r);
+        if stop {
+            return Err((reports, needs_a_look_first(lang, name)));
+        }
+    }
     for (i, name) in STEP_NAMES.iter().enumerate() {
+        if closed_first && i == 3 {
+            continue;
+        }
         let result = match i {
             0 => Ok(precheck(checks, lang)),
-            1 => users(sys, dry, lang),
+            1 => users(sys, dry, door, lang),
             2 => admin_keys(sys, dry, &cfg.trust, lang),
-            3 => agent_ssh(sys, dry, lang),
+            3 => agent_ssh(sys, dry, cfg.agent_ssh, lang),
             4 => daemon(sys, dry, cfg.version, cfg.restart_daemon, lang),
             5 => Ok(firewall(sys, lang)),
             6 => logbook(sys, dry, lang),
@@ -1472,16 +1601,7 @@ pub fn run_steps(
                 on_step(&r);
                 reports.push(r);
                 if stop {
-                    return Err((
-                        reports,
-                        lang.pick(
-                            format!(
-                                "{}: das muss zuerst angesehen werden",
-                                step_name(lang, name)
-                            ),
-                            format!("{name} needs a look first"),
-                        ),
-                    ));
+                    return Err((reports, needs_a_look_first(lang, name)));
                 }
             }
             Err(e) => return Err((reports, format!("{}: {e}", step_name(lang, name)))),
@@ -1641,25 +1761,7 @@ pub fn revoke(sys: &dyn Sys, dry: bool, device: Option<&str>, lang: Lang) -> R<V
 
     // 3. Lock the agent user.
     let mut ctx = Ctx::new(sys, dry, lang);
-    if user_exists(sys, AGENT_USER)
-        && passwd_field(sys, AGENT_USER, 6).is_none_or(|s| s != "/usr/sbin/nologin")
-    {
-        ctx.act(
-            lang.pick(
-                format!("{AGENT_USER} sperren (keine Shell, Konto abgelaufen)"),
-                format!("lock {AGENT_USER} (no shell, account expired)"),
-            ),
-            "usermod",
-            &[
-                "--shell",
-                "/usr/sbin/nologin",
-                "--expiredate",
-                "1",
-                "--lock",
-                AGENT_USER,
-            ],
-        )?;
-    }
+    lock_agent_user(&mut ctx)?;
     reports.push(StepReport {
         name: "Agent user",
         outcome: finish(
@@ -2501,11 +2603,127 @@ mod tests {
             version: "0.2.0",
             trust,
             restart_daemon: false,
+            agent_ssh: None,
         }
     }
 
     fn run(fake: &Fake, dry: bool, trust: Vec<TrustKey>) -> Vec<StepReport> {
         run_steps(fake, dry, &cfg(trust), &checks(Level::Ok), |_| {}).expect("setup runs")
+    }
+
+    fn run_with(fake: &Fake, agent_ssh: Option<bool>) -> Vec<StepReport> {
+        let cfg = Config {
+            agent_ssh,
+            ..cfg(vec![])
+        };
+        run_steps(fake, false, &cfg, &checks(Level::Ok), |_| {}).expect("setup runs")
+    }
+
+    fn fine(reports: &[StepReport]) {
+        for r in reports {
+            assert!(
+                !matches!(r.outcome, Outcome::Attention(_)),
+                "{}: {:?}",
+                r.name,
+                r.outcome
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_set_up_without_agent_ssh_gets_no_door_and_stays_so() {
+        let fake = Fake::new();
+        let first = run_with(&fake, Some(false));
+        fine(&first);
+        assert!(fake.exists(NO_AGENT_SSH));
+        assert!(!fake.exists(SSHD_CONFIG), "no sshd is configured");
+        assert!(!is_enabled(&fake, "stonewave-sshd"));
+        assert!(
+            is_active(&fake, "stonewaved"),
+            "the daemon reports all the same"
+        );
+        let said = format!("{first:?}");
+        assert!(
+            said.contains("the daemon runs, without agent SSH"),
+            "{said}"
+        );
+
+        // setup run again, as connect does, without any of the two options
+        let again = run_with(&fake, None);
+        fine(&again);
+        assert!(!has_changes(&again), "{again:?}");
+        assert!(!fake.exists(SSHD_CONFIG));
+    }
+
+    #[test]
+    fn the_door_closes_even_when_the_run_stops_before_its_step() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        let cfg = Config {
+            agent_ssh: Some(false),
+            ..cfg(vec![])
+        };
+        let (done, why) = run_steps(&fake, false, &cfg, &checks(Level::Fail), |_| {})
+            .expect_err("the precheck stops the run");
+        assert!(why.contains("Precheck"), "{why}");
+        assert!(
+            format!("{done:?}").contains("switch stonewave-sshd off"),
+            "{done:?}"
+        );
+        assert!(
+            fake.exists(NO_AGENT_SSH),
+            "a later plain setup keeps it closed"
+        );
+        assert!(!is_active(&fake, "stonewave-sshd"));
+        assert!(!is_enabled(&fake, "stonewave-sshd"));
+        assert_eq!(fake.users.borrow()[AGENT_USER], "/usr/sbin/nologin");
+    }
+
+    #[test]
+    fn a_new_server_that_stops_early_still_gets_no_door_later() {
+        let fake = Fake::new();
+        let cfg = Config {
+            agent_ssh: Some(false),
+            ..cfg(vec![])
+        };
+        run_steps(&fake, false, &cfg, &checks(Level::Fail), |_| {}).expect_err("stopped");
+        assert!(fake.exists(NO_AGENT_SSH));
+        fine(&run_with(&fake, None));
+        assert!(!fake.exists(SSHD_CONFIG));
+        assert!(!is_enabled(&fake, "stonewave-sshd"));
+        assert_eq!(fake.users.borrow()[AGENT_USER], "/usr/sbin/nologin");
+    }
+
+    #[test]
+    fn the_agent_ssh_can_be_switched_off_and_on_again() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        assert!(is_active(&fake, "stonewave-sshd"));
+
+        let off = run_with(&fake, Some(false));
+        fine(&off);
+        assert!(!is_active(&fake, "stonewave-sshd"));
+        assert!(!is_enabled(&fake, "stonewave-sshd"));
+        assert!(
+            format!("{off:?}").contains("switch stonewave-sshd off"),
+            "{off:?}"
+        );
+        assert!(format!("{off:?}").contains("restart stonewaved"), "{off:?}");
+        assert_eq!(
+            fake.users.borrow()[AGENT_USER],
+            "/usr/sbin/nologin",
+            "the server's own sshd lets it in no more either"
+        );
+        assert!(!has_changes(&run_with(&fake, None)));
+
+        let on = run_with(&fake, Some(true));
+        fine(&on);
+        assert!(!fake.exists(NO_AGENT_SSH));
+        assert!(is_active(&fake, "stonewave-sshd"));
+        assert!(is_enabled(&fake, "stonewave-sshd"));
+        assert!(format!("{on:?}").contains("restart stonewaved"), "{on:?}");
+        assert_eq!(fake.users.borrow()[AGENT_USER], "/bin/sh");
+        assert!(!has_changes(&run_with(&fake, None)));
     }
 
     #[test]

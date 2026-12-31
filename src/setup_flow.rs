@@ -19,6 +19,8 @@ pub struct SetupArgs {
     pub yes: bool,
     /// `--own-logs`: say yes to the optional own-logs step without asking (`--yes` alone never does).
     pub own_logs: bool,
+    /// `--no-agent-ssh` / `--agent-ssh`, see [`Config::agent_ssh`].
+    pub agent_ssh: Option<bool>,
     pub trust_files: Vec<String>,
 }
 
@@ -180,6 +182,7 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs, lang: Lang) -> Resu
         version: crate::VERSION,
         trust,
         restart_daemon: false,
+        agent_ssh: args.agent_ssh,
     };
     let checks = doctor::run_all(&doctor::SYSTEM);
 
@@ -205,22 +208,36 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs, lang: Lang) -> Resu
         .iter()
         .any(|r| matches!(r.outcome, Outcome::Attention(_)))
     {
+        // closing the agent SSH does not wait for an unrelated thing: it is the first thing the run does
+        let close_anyway = args.agent_ssh == Some(false) && !args.dry_run;
         term.line(&format!(
             "{INDENT}{}",
             m.fg(
                 pal::RED,
-                lang.pick(
-                    "Zuerst muss etwas angesehen werden. Es wurde nichts geändert.",
-                    "Something needs a look first. Nothing was changed."
-                )
+                if close_anyway {
+                    lang.pick(
+                        "Etwas muss angesehen werden. Der SSH-Zugang der Agenten wird trotzdem zuerst geschlossen.",
+                        "Something needs a look. The agent SSH is closed first all the same."
+                    )
+                } else {
+                    lang.pick(
+                        "Zuerst muss etwas angesehen werden. Es wurde nichts geändert.",
+                        "Something needs a look first. Nothing was changed."
+                    )
+                }
             )
         ));
-        term.flush()?;
-        return Ok(FlowOutcome::Failed);
+        if !close_anyway {
+            term.flush()?;
+            return Ok(FlowOutcome::Failed);
+        }
     }
     // The optional step: shown with the plan, a question with *no* as the answer. Already in place: kept up to date, no question.
     let own_logs_on = setup::own_logs_enabled(&sys);
-    let own_logs_plan = if own_logs_on {
+    let agent_ssh = args
+        .agent_ssh
+        .unwrap_or_else(|| !sys.exists(setup::NO_AGENT_SSH));
+    let own_logs_plan = if own_logs_on || !agent_ssh {
         None
     } else {
         match setup::own_logs(&sys, true, true, lang) {

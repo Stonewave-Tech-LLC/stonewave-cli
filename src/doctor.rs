@@ -946,17 +946,40 @@ pub fn run_all(p: &dyn Probe) -> Vec<Check> {
     checks
 }
 
-/// Only on a server that is set up, and not after `revoke` switched the agent sshd off.
+/// Only on a server that is set up, and not after `revoke` switched the agent sshd off. A server set up without it says so.
 pub(crate) fn has_agent_ssh(p: &dyn Probe) -> bool {
-    p.exists(setup::SSHD_CONFIG)
-        && p.run("systemctl", &["is-enabled", "stonewave-sshd"])
-            .is_some_and(|s| s.trim() == "enabled")
+    p.exists(setup::NO_AGENT_SSH)
+        || (p.exists(setup::SSHD_CONFIG)
+            && p.run("systemctl", &["is-enabled", "stonewave-sshd"])
+                .is_some_and(|s| s.trim() == "enabled"))
 }
 
 pub(crate) const AGENT_SSH_CHECK: Def = ("agent_ssh", "Agent SSH", "SSH der Agenten", agent_ssh);
 
 /// Whether the agent sshd runs, and if not, who holds its port.
 fn agent_ssh(p: &dyn Probe) -> Finding {
+    if p.exists(setup::NO_AGENT_SSH) {
+        let says =
+            |args: &[&str], word: &str| p.run("systemctl", args).is_some_and(|s| s.trim() == word);
+        if says(&["is-active", "stonewave-sshd"], "active")
+            || says(&["is-enabled", "stonewave-sshd"], "enabled")
+        {
+            return (
+                Level::Warn,
+                "meant to be off, but stonewave-sshd is still on · sudo stonewave setup switches it off"
+                    .to_owned(),
+                "soll aus sein, aber stonewave-sshd ist noch an · sudo stonewave setup schaltet ihn aus"
+                    .to_owned(),
+            );
+        }
+        return (
+            Level::Info,
+            "switched off on this server · sudo stonewave setup --agent-ssh brings it back"
+                .to_owned(),
+            "auf diesem Server ausgeschaltet · sudo stonewave setup --agent-ssh schaltet ihn ein"
+                .to_owned(),
+        );
+    }
     let port = sshport::in_config(p.read(setup::SSHD_CONFIG).as_deref());
     let state = p.run("systemctl", &["is-active", "stonewave-sshd"]);
     if state.is_some_and(|s| s.trim() == "active") {
@@ -1019,7 +1042,11 @@ pub fn detail_de(id: &str, en: &str) -> Option<String> {
     };
     match id {
         "agent_ssh" => {
-            if let Some(at) = en.strip_prefix("runs on ") {
+            if en.starts_with("meant to be off") {
+                Some("soll aus sein, aber stonewave-sshd ist noch an · sudo stonewave setup schaltet ihn aus".to_owned())
+            } else if en.starts_with("switched off on this server") {
+                Some("auf diesem Server ausgeschaltet · sudo stonewave setup --agent-ssh schaltet ihn ein".to_owned())
+            } else if let Some(at) = en.strip_prefix("runs on ") {
                 Some(format!("läuft auf {at}"))
             } else if let Some(port) = en
                 .strip_prefix("not running (port ")
@@ -1805,6 +1832,31 @@ PRETTY_NAME=\"Fedora 41\"
             detail_de("agent_ssh", &check.detail).as_deref(),
             Some(check.detail_de.as_str())
         );
+
+        s.files.insert("/etc/stonewave/ssh/no_agent_ssh", "");
+        let check = get(&run_all(&s), "agent_ssh").clone();
+        assert_eq!(check.level, Level::Warn, "it still runs: that is not off");
+        assert!(
+            check.detail.starts_with("meant to be off"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(
+            detail_de("agent_ssh", &check.detail).as_deref(),
+            Some(check.detail_de.as_str())
+        );
+
+        s.cmds
+            .insert("systemctl is-active stonewave-sshd", "inactive\n");
+        s.cmds
+            .insert("systemctl is-enabled stonewave-sshd", "disabled\n");
+        let check = get(&run_all(&s), "agent_ssh").clone();
+        assert_eq!(check.level, Level::Info);
+        assert_eq!(
+            detail_de("agent_ssh", &check.detail).as_deref(),
+            Some(check.detail_de.as_str())
+        );
+        s.files.remove("/etc/stonewave/ssh/no_agent_ssh");
 
         s.cmds
             .insert("systemctl is-enabled stonewave-sshd", "disabled\n");

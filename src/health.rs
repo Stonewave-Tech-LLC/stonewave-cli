@@ -7,6 +7,7 @@
 use serde_json::{Value, json};
 
 use crate::doctor::{self, Level, Probe};
+use crate::setup;
 
 fn num(s: &str) -> Option<f64> {
     s.trim()
@@ -80,6 +81,12 @@ pub fn report(p: &dyn Probe, ts: u64) -> Value {
     let df = p.run("df", &["-Pk", "/"]);
     let mem = p.read("/proc/meminfo");
     let ssh_active = active(p, "ssh") || active(p, "sshd");
+    let mut units = json!({ "sshd": ssh_active });
+    // closed on purpose is not the same as down: Wave shows a row for each unit that is named
+    let sshd = active(p, "stonewave-sshd");
+    if sshd || !p.exists(setup::NO_AGENT_SSH) {
+        units["stonewave-sshd"] = json!(sshd);
+    }
     json!({
         "ts": ts,
         "version": crate::VERSION,
@@ -93,10 +100,7 @@ pub fn report(p: &dyn Probe, ts: u64) -> Value {
             "uptime_s": p.read("/proc/uptime").as_deref().and_then(parse_uptime),
             "updates": p.read("/var/lib/update-notifier/updates-available").as_deref().and_then(parse_updates),
         },
-        "units": {
-            "stonewave-sshd": active(p, "stonewave-sshd"),
-            "sshd": ssh_active,
-        },
+        "units": units,
     })
 }
 
@@ -208,6 +212,39 @@ mod tests {
             5,
             "ts, version, checks, metrics, units and nothing else: {keys:?}"
         );
+    }
+
+    #[test]
+    fn a_server_without_agent_ssh_does_not_name_the_unit() {
+        struct NoDoor;
+        impl Probe for NoDoor {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn exists(&self, path: &str) -> bool {
+                path == setup::NO_AGENT_SSH
+            }
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                None
+            }
+            fn connect(&self, _: &str, _: u16) -> std::result::Result<Duration, String> {
+                Err("no".into())
+            }
+            fn env(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let v = report(&NoDoor, 1);
+        assert!(v["units"].get("stonewave-sshd").is_none(), "{}", v["units"]);
+        assert_eq!(v["units"]["sshd"], false);
+        let checks = v["checks"].as_array().unwrap();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["id"] == "agent_ssh" && c["level"] == "info"),
+            "{checks:?}"
+        );
+        assert!(checks.len() <= 20, "the relay refuses a longer list");
     }
 
     #[test]

@@ -211,6 +211,7 @@ fn classify(c: &Check) -> Option<(&'static str, Value)> {
         "arch" => ("arch_unsupported", json!({"arch": first(d)})),
         "systemd" => ("systemd_missing", Value::Null),
         "agent_ssh" if d.starts_with("port ") => ("agent_ssh_port_taken", Value::Null),
+        "agent_ssh" if d.starts_with("meant to be off") => ("agent_ssh_still_on", Value::Null),
         "agent_ssh" => ("agent_ssh_down", Value::Null),
         "openssh" if d.starts_with("no sshd") => ("openssh_missing", Value::Null),
         "openssh" if d.contains("needs") => ("openssh_old", Value::Null),
@@ -962,6 +963,16 @@ pub fn advice_for(code: &str, facts: &Value) -> Option<Advice> {
             text(
                 "Run `sudo stonewave setup`, and look at `stonewave server logs` if it stops again.",
                 "Starte `sudo stonewave setup` und sieh in `stonewave server logs` nach, falls er wieder stehen bleibt.",
+            ),
+        ),
+        "agent_ssh_still_on" => say(
+            text(
+                "The agent SSH is meant to be off on this server, but it is still on.",
+                "Der SSH-Zugang der Agenten soll auf diesem Server aus sein, ist aber noch an.",
+            ),
+            text(
+                "Run `sudo stonewave setup`, which switches it off.",
+                "Starte `sudo stonewave setup`, das schaltet ihn aus.",
             ),
         ),
         "openssh_missing" => say(
