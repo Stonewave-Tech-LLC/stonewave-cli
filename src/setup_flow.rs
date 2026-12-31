@@ -19,6 +19,8 @@ pub struct SetupArgs {
     pub yes: bool,
     /// `--own-logs`: say yes to the optional own-logs step without asking (`--yes` alone never does).
     pub own_logs: bool,
+    /// `--no-agent-ssh` / `--agent-ssh`, see [`Config::agent_ssh`].
+    pub agent_ssh: Option<bool>,
     pub trust_files: Vec<String>,
 }
 
@@ -180,6 +182,7 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs, lang: Lang) -> Resu
         version: crate::VERSION,
         trust,
         restart_daemon: false,
+        agent_ssh: args.agent_ssh,
     };
     let checks = doctor::run_all(&doctor::SYSTEM);
 
@@ -220,7 +223,10 @@ pub fn setup(term: &mut Term, host: &Host, args: &SetupArgs, lang: Lang) -> Resu
     }
     // The optional step: shown with the plan, a question with *no* as the answer. Already in place: kept up to date, no question.
     let own_logs_on = setup::own_logs_enabled(&sys);
-    let own_logs_plan = if own_logs_on {
+    let agent_ssh = args
+        .agent_ssh
+        .unwrap_or_else(|| !sys.exists(setup::NO_AGENT_SSH));
+    let own_logs_plan = if own_logs_on || !agent_ssh {
         None
     } else {
         match setup::own_logs(&sys, true, true, lang) {

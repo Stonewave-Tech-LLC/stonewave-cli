@@ -303,6 +303,8 @@ pub struct Enrol<'a> {
     pub yes: bool,
     /// Admin device keys to trust right away (until Wave hands them over, from `--trust-file`).
     pub trust: Vec<crate::setup::TrustKey>,
+    /// `--no-agent-ssh` / `--agent-ssh`, see [`crate::setup::Config::agent_ssh`].
+    pub agent_ssh: Option<bool>,
 }
 
 pub fn load_trust_files(
@@ -771,7 +773,20 @@ fn enrol_and_set_up(
         ),
     ));
     let pc = machine.pc.is_some();
+    let door = enrol
+        .agent_ssh
+        .unwrap_or_else(|| !machine.sys.exists(setup::NO_AGENT_SSH));
     let lines: [&str; 3] = match (pc, lang.is_de()) {
+        (false, true) if !door => [
+            "Das macht einen Schlüssel für diesen Server und meldet ihn bei Wave an. Danach richtet es den Agenten-Benutzer,",
+            "den Stonewave-Dienst und das Protokoll ein, ohne SSH-Zugang für Agenten (siehe `stonewave setup --dry-run --no-agent-ssh`).",
+            "Der Dienst baut die Verbindung nur nach außen auf und meldet den Zustand. Ein Agent bekommt auf diesem Server keine Shell.",
+        ],
+        (false, false) if !door => [
+            "Makes a key for this server and registers it with Wave, then sets up the agent user,",
+            "the daemon and the audit log, with no SSH for agents (see `stonewave setup --dry-run --no-agent-ssh`).",
+            "The daemon only connects outbound and reports. No agent gets a shell on this server.",
+        ],
         (false, true) => [
             "Das macht einen Schlüssel für diesen Server und meldet ihn bei Wave an. Danach richtet es den Agenten-Benutzer,",
             "einen SSH-Zugang, der nur von diesem Server selbst erreichbar ist, den Stonewave-Dienst und das Protokoll ein (siehe `stonewave setup --dry-run`).",
@@ -931,6 +946,7 @@ fn enrol_and_set_up(
         version: crate::VERSION,
         trust: enrol.trust.clone(),
         restart_daemon: true,
+        agent_ssh: enrol.agent_ssh,
     };
     let checks = (machine.checks)();
     let result = setup::run_steps(machine.sys, false, &cfg, &checks, |_| {});
@@ -1806,6 +1822,7 @@ mod tests {
             http: &relay_http,
             yes,
             trust: Vec::new(),
+            agent_ssh: None,
         };
         let mut term = Term::capture();
         let out = connect_on(
@@ -2112,6 +2129,7 @@ mod tests {
             http: &relay_http,
             yes,
             trust: Vec::new(),
+            agent_ssh: None,
         };
         let mut term = Term::capture();
         let out = connect_on(
@@ -2389,6 +2407,7 @@ mod tests {
                 http: &relay_http,
                 yes: true,
                 trust: Vec::new(),
+                agent_ssh: None,
             };
             let mut term = Term::capture();
             let out = connect_pc_again(&mut term, &host_pc(), &enrol, lang, &machine).unwrap();
@@ -2415,6 +2434,7 @@ mod tests {
                     http: &relay_http,
                     yes: false,
                     trust: Vec::new(),
+                    agent_ssh: None,
                 }
             };
             let mut term = Term::capture();
@@ -2471,6 +2491,7 @@ mod tests {
             http: &relay_http,
             yes: true,
             trust: Vec::new(),
+            agent_ssh: None,
         };
         let mut term = Term::capture();
         let out = connect_pc_again(&mut term, &host_pc(), &enrol, Lang::En, &machine).unwrap();
@@ -2560,6 +2581,7 @@ mod tests {
                 http: &relay_http,
                 yes: true,
                 trust: Vec::new(),
+                agent_ssh: None,
             };
             let mut term = Term::capture();
             let out = connect_pc_again(&mut term, &host_pc(), &enrol, lang, &machine).unwrap();

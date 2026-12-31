@@ -25,6 +25,8 @@ pub const DAEMON_USER: &str = "stonewave";
 /// The usual port of the agent sshd. Where somebody else holds it, setup takes another one (see [`crate::sshport`]).
 pub const AGENT_PORT: u16 = 2222;
 
+/// Root's note that this server has no SSH for agents (`setup --no-agent-ssh`). Only root can write the folder.
+pub const NO_AGENT_SSH: &str = "/etc/stonewave/ssh/no_agent_ssh";
 pub const TRUST: &str = "/etc/stonewave/ssh/trusted_admin_cas";
 pub const SSHD_CONFIG: &str = "/etc/stonewave/ssh/sshd_config";
 pub const PRINCIPALS_DIR: &str = "/etc/stonewave/ssh/principals";
@@ -638,6 +640,8 @@ pub struct Config<'a> {
     pub trust: Vec<TrustKey>,
     /// The server key or identity was just replaced (`connect`): a running daemon has the old ones in memory and must restart.
     pub restart_daemon: bool,
+    /// `--no-agent-ssh` is `Some(false)`, `--agent-ssh` is `Some(true)`; `None` keeps what this server was set up with.
+    pub agent_ssh: Option<bool>,
 }
 
 pub const STEP_NAMES: [&str; 8] = [
@@ -935,8 +939,62 @@ fn choose_port(sys: &dyn Sys, had: Option<u16>, lang: Lang) -> R<(u16, Option<St
     Ok((free, Some(holder)))
 }
 
+/// The daemon reads how to reach the agent sshd when it starts: one that runs already has to start again.
+fn daemon_starts_again(ctx: &mut Ctx<'_>) -> R<()> {
+    if !ctx.sys.exists(DAEMON_UNIT) {
+        return Ok(());
+    }
+    ctx.act(
+        ctx.lang.pick(
+            "stonewaved neu starten, falls er läuft (anderer SSH-Zugang)",
+            "restart stonewaved if it runs (the agent SSH changed)",
+        ),
+        "systemctl",
+        &["try-restart", "stonewaved"],
+    )
+}
+
+/// Step 3 on a server without SSH for agents: nothing is set up, and what an earlier run set up is switched off.
+fn no_agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+    let mut ctx = Ctx::new(sys, dry, lang);
+    let name = "stonewave-sshd";
+    let note_is_new = ctx.file(
+        NO_AGENT_SSH,
+        "# Written by `stonewave setup --no-agent-ssh`: this server has no SSH for agents. `stonewave setup --agent-ssh` brings it back.\n",
+        0o644,
+        ("root", "root"),
+    )?;
+    let was_on = is_active(sys, name) || is_enabled(sys, name);
+    if was_on {
+        ctx.act(
+            lang.pick(format!("{name} ausschalten"), format!("switch {name} off")),
+            "systemctl",
+            &["disable", "--now", name],
+        )?;
+    }
+    if note_is_new {
+        daemon_starts_again(&mut ctx)?;
+    }
+    // A session that is open would outlive the door it came through. Looked at on every run: one that would not end is tried again.
+    match end_agent_sessions(sys, dry, lang).outcome {
+        Outcome::Changed(changes) => ctx.changes.extend(changes),
+        Outcome::Attention(why) => return Ok(Outcome::Attention(why)),
+        Outcome::Kept(_) => {}
+    }
+    Ok(finish(
+        ctx,
+        lang.pick(
+            "kein SSH-Zugang für Agenten auf diesem Server (so eingerichtet)",
+            "no agent SSH on this server (set up this way)",
+        ),
+    ))
+}
+
 /// Step 3: the agent sshd on 127.0.0.1, with its own host key, principals file, revocation list and unit.
-pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
+pub fn agent_ssh(sys: &dyn Sys, dry: bool, wanted: Option<bool>, lang: Lang) -> R<Outcome> {
+    if !wanted.unwrap_or_else(|| !sys.exists(NO_AGENT_SSH)) {
+        return no_agent_ssh(sys, dry, lang);
+    }
     let mut ctx = Ctx::new(sys, dry, lang);
     if !sys.exists(SSHD_BIN) {
         return Ok(Outcome::Attention(
@@ -946,6 +1004,16 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
             )
             .into(),
         ));
+    }
+    if sys.exists(NO_AGENT_SSH) {
+        ctx.note(lang.pick(
+            "SSH-Zugang der Agenten wieder einschalten",
+            "switch the agent SSH on again",
+        ));
+        if !dry {
+            sys.remove(NO_AGENT_SSH);
+        }
+        daemon_starts_again(&mut ctx)?;
     }
     ctx.dir(PRINCIPALS_DIR, 0o755, ("root", "root"))?;
     ctx.file(
@@ -1000,16 +1068,8 @@ pub fn agent_ssh(sys: &dyn Sys, dry: bool, lang: Lang) -> R<Outcome> {
         ("root", "root"),
         &|path| sys.run(SSHD_BIN, &["-t", "-f", path]),
     )?;
-    // The daemon reads the port when it starts: one that runs already has to start again.
-    if port != before && sys.exists(DAEMON_UNIT) {
-        ctx.act(
-            lang.pick(
-                "stonewaved neu starten, falls er läuft (anderer Port)",
-                "restart stonewaved if it runs (other port)",
-            ),
-            "systemctl",
-            &["try-restart", "stonewaved"],
-        )?;
+    if port != before {
+        daemon_starts_again(&mut ctx)?;
     }
     let unit_changed = ctx.file(SSHD_UNIT, &sshd_unit(), 0o644, ("root", "root"))?;
     if unit_changed {
@@ -1369,8 +1429,9 @@ fn listens_soon(sys: &dyn Sys, port: u16) -> bool {
 /// Step 7: does it work? Reads only (it only waits for the port).
 pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
     let mut problems = Vec::new();
+    let door = !sys.exists(NO_AGENT_SSH);
     for unit in ["stonewave-sshd", "stonewaved"] {
-        if !is_active(sys, unit) {
+        if (door || unit != "stonewave-sshd") && !is_active(sys, unit) {
             problems.push(lang.pick(
                 format!("{unit} läuft nicht"),
                 format!("{unit} is not running"),
@@ -1378,13 +1439,13 @@ pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
         }
     }
     let port = agent_port(sys);
-    if !listens_soon(sys, port) {
+    if door && !listens_soon(sys, port) {
         problems.push(lang.pick(
             format!("nichts lauscht auf 127.0.0.1:{port}"),
             format!("nothing listens on 127.0.0.1:{port}"),
         ));
     }
-    if !sys.run(SSHD_BIN, &["-t", "-f", SSHD_CONFIG]).ok {
+    if door && !sys.run(SSHD_BIN, &["-t", "-f", SSHD_CONFIG]).ok {
         problems.push(
             lang.pick(
                 "die Konfiguration des SSH-Zugangs für Agenten besteht sshd -t nicht",
@@ -1403,10 +1464,17 @@ pub fn health(sys: &dyn Sys, checks: &[Check], lang: Lang) -> Outcome {
     }
     if problems.is_empty() {
         Outcome::Kept(
-            lang.pick(
-                "SSH-Zugang der Agenten und Stonewave-Dienst laufen · Festplatte und Uhr in Ordnung",
-                "agent sshd and daemon run · disk and clock fine",
-            )
+            if door {
+                lang.pick(
+                    "SSH-Zugang der Agenten und Stonewave-Dienst laufen · Festplatte und Uhr in Ordnung",
+                    "agent sshd and daemon run · disk and clock fine",
+                )
+            } else {
+                lang.pick(
+                    "Stonewave-Dienst läuft, ohne SSH-Zugang für Agenten · Festplatte und Uhr in Ordnung",
+                    "the daemon runs, without agent SSH · disk and clock fine",
+                )
+            }
             .into(),
         )
     } else {
@@ -1449,7 +1517,7 @@ pub fn run_steps(
             0 => Ok(precheck(checks, lang)),
             1 => users(sys, dry, lang),
             2 => admin_keys(sys, dry, &cfg.trust, lang),
-            3 => agent_ssh(sys, dry, lang),
+            3 => agent_ssh(sys, dry, cfg.agent_ssh, lang),
             4 => daemon(sys, dry, cfg.version, cfg.restart_daemon, lang),
             5 => Ok(firewall(sys, lang)),
             6 => logbook(sys, dry, lang),
@@ -2501,11 +2569,82 @@ mod tests {
             version: "0.2.0",
             trust,
             restart_daemon: false,
+            agent_ssh: None,
         }
     }
 
     fn run(fake: &Fake, dry: bool, trust: Vec<TrustKey>) -> Vec<StepReport> {
         run_steps(fake, dry, &cfg(trust), &checks(Level::Ok), |_| {}).expect("setup runs")
+    }
+
+    fn run_with(fake: &Fake, agent_ssh: Option<bool>) -> Vec<StepReport> {
+        let cfg = Config {
+            agent_ssh,
+            ..cfg(vec![])
+        };
+        run_steps(fake, false, &cfg, &checks(Level::Ok), |_| {}).expect("setup runs")
+    }
+
+    fn fine(reports: &[StepReport]) {
+        for r in reports {
+            assert!(
+                !matches!(r.outcome, Outcome::Attention(_)),
+                "{}: {:?}",
+                r.name,
+                r.outcome
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_set_up_without_agent_ssh_gets_no_door_and_stays_so() {
+        let fake = Fake::new();
+        let first = run_with(&fake, Some(false));
+        fine(&first);
+        assert!(fake.exists(NO_AGENT_SSH));
+        assert!(!fake.exists(SSHD_CONFIG), "no sshd is configured");
+        assert!(!is_enabled(&fake, "stonewave-sshd"));
+        assert!(
+            is_active(&fake, "stonewaved"),
+            "the daemon reports all the same"
+        );
+        let said = format!("{first:?}");
+        assert!(
+            said.contains("the daemon runs, without agent SSH"),
+            "{said}"
+        );
+
+        // setup run again, as connect does, without any of the two options
+        let again = run_with(&fake, None);
+        fine(&again);
+        assert!(!has_changes(&again), "{again:?}");
+        assert!(!fake.exists(SSHD_CONFIG));
+    }
+
+    #[test]
+    fn the_agent_ssh_can_be_switched_off_and_on_again() {
+        let fake = Fake::new();
+        run(&fake, false, vec![]);
+        assert!(is_active(&fake, "stonewave-sshd"));
+
+        let off = run_with(&fake, Some(false));
+        fine(&off);
+        assert!(!is_active(&fake, "stonewave-sshd"));
+        assert!(!is_enabled(&fake, "stonewave-sshd"));
+        assert!(
+            format!("{off:?}").contains("switch stonewave-sshd off"),
+            "{off:?}"
+        );
+        assert!(format!("{off:?}").contains("restart stonewaved"), "{off:?}");
+        assert!(!has_changes(&run_with(&fake, None)));
+
+        let on = run_with(&fake, Some(true));
+        fine(&on);
+        assert!(!fake.exists(NO_AGENT_SSH));
+        assert!(is_active(&fake, "stonewave-sshd"));
+        assert!(is_enabled(&fake, "stonewave-sshd"));
+        assert!(format!("{on:?}").contains("restart stonewaved"), "{on:?}");
+        assert!(!has_changes(&run_with(&fake, None)));
     }
 
     #[test]

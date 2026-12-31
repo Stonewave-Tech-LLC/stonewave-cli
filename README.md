@@ -401,7 +401,7 @@ With `sudo stonewave connect` that sign-in is the first step of the whole connec
    machine; the account of Stonewave goes with the relay of Stonewave only), proving with a signature that the key is ours and for this sign-in only,
 3. run the base setup (below), which starts the daemon,
 4. the daemon holds one **outbound** HTTPS line to Wave, reports health once a minute, reports which services run on the server
-   (as `server services` finds them) and hands byte streams to the agent SSH on `127.0.0.1:2222` (or the port setup took instead). A new server starts with no rights for the agent. See [docs/relay-protocol.md](docs/relay-protocol.md).
+   (as `server services` finds them) and hands byte streams to the agent SSH on `127.0.0.1:2222` (or the port setup took instead). A new server starts with no rights for the agent. With `--no-agent-ssh` (on `connect` or `setup`) a server has no agent SSH at all and only reports; `sudo stonewave setup --agent-ssh` brings it back. See [docs/relay-protocol.md](docs/relay-protocol.md).
 
 Nothing on the machine changes before Wave has accepted the key. `--trust-file <file>` trusts admin device keys right away
 (until Wave hands them over); `--yes` skips the question. `stonewave status` shows the line, the agent SSH and the last

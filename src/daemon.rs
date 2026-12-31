@@ -116,10 +116,15 @@ impl Mode {
             tunnel_file: PathBuf::from(TUNNEL_FILE),
             settings: Settings {
                 // setup takes another port where the usual one is taken, and writes it into the configuration of the agent sshd
-                agent_addr: Some(SocketAddr::from((
-                    [127, 0, 0, 1],
-                    sshport::in_config(std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref()),
-                ))),
+                // none where the server was set up without SSH for agents: every `open` is then refused
+                agent_addr: (!Path::new(setup::NO_AGENT_SSH).exists()).then(|| {
+                    SocketAddr::from((
+                        [127, 0, 0, 1],
+                        sshport::in_config(
+                            std::fs::read_to_string(setup::SSHD_CONFIG).ok().as_deref(),
+                        ),
+                    ))
+                }),
                 ..Settings::default()
             },
             pc: None,
